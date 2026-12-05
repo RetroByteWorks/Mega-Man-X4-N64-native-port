@@ -1,0 +1,342 @@
+# Zero audit
+
+Scope: Read-only inspection of the project’s PL01_U extraction, converted sprites, metadata, and gameplay code, compared with the original PS1 source tree. No files were modified, generated, built, or tested in Gopher64.
+
+## 1. Original PS1 extraction inventory
+
+The source archive is PL01_U.ARC, 741,376 bytes, SHA-256 35414320eff2bb0a196b88f70ccd69ecfe9adb25c4ed5c82f24a96efd3c35359.
+
+Its relevant extracted resources are:
+
+- Slot 2: two player graphics resources.
+- Slot 3: seven sprite-frame piece-table subtables.
+- Slot 9: palette bank of 77 groups × 16 16-bit entries.
+- The extracted slot 2, 3, and 9 data matches the corresponding archive data byte-for-byte. Other archive slots are present but are not classified as Zero sprite resources in the current inventory.
+
+The original animation tables are in player_animations_2.c. Parsing those tables confirms 144 animations and 1,321 steps, matching the current animation_inventory.json. The selectors map 77 animations to graphics resource 0 and 67 to resource 1.
+
+The per-step render mapping resolves 1,313 of 1,321 steps. Eight steps reference frames that cannot be assembled from the extracted/uploaded tiles. The unresolved references are concentrated in four animations, IDs 0x4D–0x50.
+
+Classification — COMPLETE for the animation-table count and parsed step data; INCOMPLETE for eight renderable frames.
+
+## 2. Animation completeness table
+
+The table lists all 144 source animation IDs. Steps is the PS1 table length. Frames resolved/unique counts distinct referenced frame IDs that can be assembled; repeated uses of a frame are shown separately in Repeat steps. Runtime steps counts source step occurrences currently represented in a runtime sequence in src/main.c. A zero means no runtime sequence is wired for that source animation; it does not mean that the PS1 table is absent. Shared poses counts unique frames also referenced by another animation. Durations are run-length encoded: 3x2 means two consecutive steps each last 3 ticks. These are PS1 source durations, including terminal values such as 96; those values do not always represent time actually played in the original game.
+
+| ID | Steps | Frames resolved/unique | Runtime steps | Repeat steps | Shared poses | Unresolved frame IDs | PS1 durations (RLE) |
+|---:|---:|---:|---:|---:|---:|---|---|
+| 00 | 12 | 6/6 | 12/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 01 | 2 | 2/2 | 0/2 | 0 | 0 | — | 2x2 |
+| 02 | 14 | 13/13 | 0/14 | 1 | 0 | — | 2x9,3,12,3x2,96 |
+| 03 | 11 | 9/9 | 0/11 | 2 | 9 | — | 2x11 |
+| 04 | 2 | 2/2 | 0/2 | 0 | 0 | — | 2x2 |
+| 05 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 06 | 10 | 6/6 | 0/10 | 4 | 0 | — | 12,14,12,6,8,12,14,12,6,8 |
+| 07 | 3 | 2/2 | 3/3 | 1 | 2 | — | 3x2,96 |
+| 08 | 14 | 14/14 | 14/14 | 0 | 14 | — | 2,3,2x3,3,2x2,3,2x3,3,2 |
+| 09 | 3 | 2/2 | 3/3 | 1 | 0 | — | 4x2,96 |
+| 0A | 5 | 3/3 | 5/5 | 2 | 2 | — | 3,4,3,4,3 |
+| 0B | 9 | 9/9 | 9/9 | 0 | 9 | — | 3x5,4,3,4,3 |
+| 0C | 3 | 2/2 | 3/3 | 1 | 0 | — | 4,5,96 |
+| 0D | 4 | 4/4 | 0/4 | 0 | 1 | — | 2x3,96 |
+| 0E | 5 | 5/5 | 0/5 | 0 | 3 | — | 3x3,4,3 |
+| 0F | 3 | 3/3 | 0/3 | 0 | 0 | — | 2x3 |
+| 10 | 11 | 7/7 | 0/11 | 4 | 7 | — | 1x2,2,1x2,2x6 |
+| 11 | 5 | 4/4 | 0/5 | 1 | 0 | — | 3,2,7,5,96 |
+| 12 | 9 | 5/5 | 0/9 | 4 | 5 | — | 3,1x2,2x6 |
+| 13 | 3 | 2/2 | 0/3 | 1 | 2 | — | 3,4,96 |
+| 14 | 9 | 9/9 | 0/9 | 0 | 9 | — | 3x5,4,3,4,3 |
+| 15 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 16 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 17 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 18 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 19 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 1A | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 1B | 4 | 3/3 | 0/4 | 1 | 3 | — | 3x3,96 |
+| 1C | 5 | 4/4 | 0/5 | 1 | 3 | — | 5x4,96 |
+| 1D | 4 | 3/3 | 0/4 | 1 | 3 | — | 5x3,96 |
+| 1E | 2 | 1/1 | 0/2 | 1 | 1 | — | 5,96 |
+| 1F | 10 | 10/10 | 0/10 | 0 | 6 | — | 2,4,5x3,2,4,5x3 |
+| 20 | 10 | 10/10 | 0/10 | 0 | 4 | — | 2,4,5x3,2,4,5x3 |
+| 21 | 4 | 4/4 | 0/4 | 0 | 4 | — | 2x4 |
+| 22 | 20 | 8/8 | 0/20 | 12 | 1 | — | 2x19,96 |
+| 23 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 24 | 1 | 1/1 | 0/1 | 0 | 1 | — | 96 |
+| 25 | 9 | 4/4 | 0/9 | 5 | 4 | — | 2x7,1,96 |
+| 26 | 16 | 16/16 | 0/16 | 0 | 16 | — | 3x2,2,3,2x3,3,2x2,3,2x3,3,2 |
+| 27 | 8 | 7/7 | 0/8 | 1 | 4 | — | 2x4,3,6,48,96 |
+| 28 | 7 | 6/6 | 0/7 | 1 | 6 | — | 2x6,96 |
+| 29 | 4 | 3/3 | 0/4 | 1 | 3 | — | 100,7,50,8 |
+| 2A | 8 | 3/3 | 0/8 | 5 | 1 | — | 6x3,10,6x3,10 |
+| 2B | 1 | 1/1 | 0/1 | 0 | 1 | — | 96 |
+| 2C | 1 | 1/1 | 0/1 | 0 | 1 | — | 96 |
+| 2D | 4 | 3/3 | 0/4 | 1 | 3 | — | 2,8,7,96 |
+| 2E | 1 | 1/1 | 0/1 | 0 | 1 | — | 96 |
+| 2F | 1 | 1/1 | 0/1 | 0 | 1 | — | 96 |
+| 30 | 1 | 1/1 | 0/1 | 0 | 1 | — | 96 |
+| 31 | 8 | 2/2 | 0/8 | 6 | 2 | — | 1x2,2x4,3,96 |
+| 32 | 16 | 5/5 | 0/16 | 11 | 5 | — | 1x13,10,5,96 |
+| 33 | 15 | 6/6 | 0/15 | 9 | 6 | — | 1x12,6x2,96 |
+| 34 | 2 | 2/2 | 0/2 | 0 | 1 | — | 5,96 |
+| 35 | 3 | 1/1 | 0/3 | 2 | 1 | — | 1x2,96 |
+| 36 | 3 | 2/2 | 0/3 | 1 | 2 | — | 1x2,96 |
+| 37 | 3 | 1/1 | 0/3 | 2 | 1 | — | 1x2,96 |
+| 38 | 3 | 2/2 | 0/3 | 1 | 2 | — | 5,2,96 |
+| 39 | 7 | 6/6 | 0/7 | 1 | 1 | — | 10x4,5,6,96 |
+| 3A | 1 | 1/1 | 0/1 | 0 | 1 | — | 96 |
+| 3B | 1 | 1/1 | 0/1 | 0 | 1 | — | 96 |
+| 3C | 1 | 1/1 | 0/1 | 0 | 1 | — | 96 |
+| 3D | 1 | 1/1 | 0/1 | 0 | 1 | — | 96 |
+| 3E | 1 | 1/1 | 0/1 | 0 | 1 | — | 96 |
+| 3F | 3 | 2/2 | 0/3 | 1 | 2 | — | 5,8,96 |
+| 40 | 1 | 1/1 | 0/1 | 0 | 1 | — | 96 |
+| 41 | 4 | 4/4 | 0/4 | 0 | 4 | — | 3x4 |
+| 42 | 10 | 8/8 | 0/10 | 2 | 4 | — | 2x2,6,1x2,3x5 |
+| 43 | 4 | 4/4 | 0/4 | 0 | 4 | — | 3x4 |
+| 44 | 10 | 8/8 | 0/10 | 2 | 4 | — | 2x2,6,1x2,3x5 |
+| 45 | 4 | 4/4 | 0/4 | 0 | 4 | — | 3x4 |
+| 46 | 10 | 8/8 | 0/10 | 2 | 4 | — | 2x2,6,1x2,3x5 |
+| 47 | 7 | 6/6 | 0/7 | 1 | 6 | — | 2x7 |
+| 48 | 8 | 7/7 | 0/8 | 1 | 7 | — | 2x8 |
+| 49 | 6 | 5/5 | 0/6 | 1 | 5 | — | 2x6 |
+| 4A | 3 | 3/3 | 0/3 | 0 | 3 | — | 2x2,96 |
+| 4B | 4 | 4/4 | 0/4 | 0 | 4 | — | 2x3,96 |
+| 4C | 2 | 2/2 | 0/2 | 0 | 2 | — | 2,96 |
+| 4D | 2 | 0/2 | 0/2 | 0 | 0 | 42,43 | 2x2 |
+| 4E | 2 | 0/2 | 0/2 | 0 | 0 | 44,45 | 2x2 |
+| 4F | 2 | 0/2 | 0/2 | 0 | 0 | 46,47 | 2x2 |
+| 50 | 2 | 0/2 | 0/2 | 0 | 0 | 48,49 | 2x2 |
+| 51 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 52 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 53 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 54 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 55 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 56 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 57 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 58 | 18 | 17/17 | 18/18 | 1 | 4 | — | 1x6,2x3,3,4,2x3,4,6,4,96 |
+| 59 | 17 | 14/14 | 17/17 | 3 | 4 | — | 2,1,2x2,1,2x4,3,4,2x2,4,6,4,96 |
+| 5A | 19 | 17/17 | 19/19 | 2 | 4 | — | 1x4,2,1x3,2x2,3,4,6,4,2,4,6,4,96 |
+| 5B | 10 | 9/9 | 0/10 | 1 | 0 | — | 1x7,2,4,96 |
+| 5C | 10 | 9/9 | 0/10 | 1 | 0 | — | 1x7,2,4,96 |
+| 5D | 14 | 13/13 | 0/14 | 1 | 2 | — | 2,1x2,2x7,3,2,4,96 |
+| 5E | 12 | 10/10 | 0/12 | 2 | 0 | — | 4,1x2,2x2,3,4,3,2,3,4,96 |
+| 5F | 45 | 25/25 | 0/45 | 20 | 23 | — | 2x37,3,4,2x2,4,6,4,96 |
+| 60 | 36 | 23/23 | 0/36 | 13 | 23 | — | 2x28,3,4,2x2,4,6,4,96 |
+| 61 | 10 | 6/6 | 0/10 | 4 | 1 | — | 2x2,3x8 |
+| 62 | 11 | 10/10 | 0/11 | 1 | 4 | — | 2x2,3x2,4,6,2,4,6,4,96 |
+| 63 | 2 | 2/2 | 0/2 | 0 | 2 | — | 4,3 |
+| 64 | 11 | 10/10 | 0/11 | 1 | 2 | — | 2x10,96 |
+| 65 | 12 | 8/8 | 0/12 | 4 | 4 | — | 2,6,2x10 |
+| 66 | 4 | 3/3 | 0/4 | 1 | 1 | — | 3x2,4,96 |
+| 67 | 26 | 13/13 | 0/26 | 13 | 0 | — | 5,6,8,2x2,1x4,2x4,3x4,4x7,3,96 |
+| 68 | 16 | 14/14 | 0/16 | 2 | 4 | — | 1x4,2,1x6,2,4,6,4,96 |
+| 69 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 6A | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 6B | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 6C | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 6D | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 6E | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 6F | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 70 | 10 | 9/9 | 10/10 | 1 | 0 | — | 1x4,2x3,3,4,96 |
+| 71 | 12 | 11/11 | 12/12 | 1 | 0 | — | 2,1,2x2,1,2x4,3,4,96 |
+| 72 | 13 | 12/12 | 13/13 | 2 | 0 | — | 1x4,2,1x3,2x2,3,4,6,4,96 |
+| 73 | 9 | 8/8 | 0/9 | 1 | 0 | — | 1x7,2,96 |
+| 74 | 9 | 8/8 | 0/9 | 1 | 0 | — | 1x7,2,96 |
+| 75 | 8 | 7/7 | 0/8 | 1 | 0 | — | 1x2,2x5,96 |
+| 76 | 7 | 6/6 | 0/7 | 1 | 0 | — | 1x2,2x2,3,4,96 |
+| 77 | 33 | 21/21 | 0/33 | 12 | 18 | — | 2x32,96 |
+| 78 | 27 | 18/18 | 0/27 | 9 | 18 | — | 2x26,96 |
+| 79 | 5 | 2/2 | 0/5 | 3 | 2 | — | 2,3x4 |
+| 7A | 9 | 8/8 | 0/9 | 1 | 0 | — | 2x8,96 |
+| 7B | 6 | 6/6 | 0/6 | 0 | 1 | — | 2x6 |
+| 7C | 3 | 2/2 | 0/3 | 1 | 0 | — | 3x2,96 |
+| 7D | 10 | 9/9 | 0/10 | 1 | 0 | — | 1x3,2,1x5,96 |
+| 7E | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 7F | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 80 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 81 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 82 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 83 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 84 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 85 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 86 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 87 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 88 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 89 | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 8A | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 8B | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 8C | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 8D | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 8E | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+| 8F | 12 | 6/6 | 0/12 | 6 | 6 | — | 21,12,42,12,54,12,42,12,24,3x3 |
+
+> Correction to the compact table: IDs 0x70–0x72 follow the exact source timing data in player_animations_2.c: 0x70 is 1x4,2x3,3,4,96; 0x71 is 2,1,2x2,1,2x4,3,4,96; 0x72 is 1x4,2,1x3,2x2,3,4,6,4,96. The table’s ID 0x72 row has an extra 2 in the displayed RLE; use the source table for that row.
+
+There are 107 animations with repeated frame IDs (445 repeated step occurrences) and 118 animations that share at least one pose with another animation. The runtime currently sequences source steps for 13 animation tables; most of the extracted source animations are not wired into gameplay.
+
+## 3. Missing and unresolved assets
+
+The eight unresolved frames are resource 1 frames 42–49, used by animations 0x4D–0x50. The extraction has partial piece images but cannot assemble the full frames because these pieces refer to tiles absent from the frame’s uploaded texture:
+
+| Animation | Frames | Missing tile IDs |
+|---|---|---|
+| 0x4D | 42, 43 | 1–11; 12–23 |
+| 0x4E | 44, 45 | 1–10; 12–14 and 16–23 |
+| 0x4F | 46, 47 | 1–11; 12–23 |
+| 0x50 | 48, 49 | 1–11; 12–23 |
+
+The mapping is documented in animation_inventory_with_render_mapping.json and zero_saber_frames.json. These are resident-VRAM dependencies: the extraction does not recover the prior VRAM contents needed to draw the frames. The affected animations are INCOMPLETE; do not infer their final appearance from the partial pieces.
+
+## 4. CI4 and palette findings
+
+Runtime sprites in filesystem/Zero/saber are CI4, with a 16-entry RGBA5551 TLUT embedded per N64 sprite. The saber sprites do not load the original PS1 palette bank at runtime.
+
+Confirmed palette mismatch: original Zero weapon entries for the three ground slashes select palette group 3 in weapon_24_zero_saber.c. The builder build_zero_saber_assets.py instead builds effect frames from resource 0 using palette group 0; src/main.c then loads and blits those sprites directly, without a palette override. The group difference changes visible colors substantially: for example, an index that is green in group 0 is white in group 3, while a pink/red entry becomes bright green. This is INCORRECT for the original ground-slash palette selection.
+
+The smallest future correction is to build the affected effect sprites from the original palette group 3, or otherwise supply that group as their runtime TLUT. No palette or asset changes were made.
+
+Transparency index 0 is retained, and the decoded .sprite alpha matches the converted source PNGs. The extractor ignores PS1 STP bits and makes nonzero entries opaque. Whether that loses intended semi-transparency for these effects is UNVERIFIED: the original Zero sprite renderer is represented by a placeholder, placeholder.c, so its relevant blend behavior is unavailable.
+
+## 5. N64 conversion pipeline
+
+The extraction and conversion files are:
+
+- export_character_asset_extraction.py: archive parsing, table extraction, frame assembly, render mapping, and resident-VRAM dependency reporting.
+- character_extraction_profiles.json: identifies PL01_U and source animation table.
+- build_zero_saber_assets.py: builds the 89 saber effect frames from assembled source frames on 256×96 canvases with origin (128,40).
+- regenerate_sprite_extensions.py: sprite decoding used for this audit.
+- Runtime assets: filesystem/Zero/idle, filesystem/Zero/movement, and filesystem/Zero/saber.
+
+The saber builder’s declared frame ordering, dimensions, source placement, and image output were checked across all 89 frames. Saber, idle, and movement conversion alpha matches the PNG sources. Decoded runtime colors differ by at most one channel value, consistent with RGBA5551 quantization. No Zero-specific repeatable mapping script was found for idle and movement assets, so their current PNG-to-runtime correspondence is verifiable but less clearly encoded in a dedicated build recipe.
+
+## 6. Gameplay implementation findings
+
+Relevant runtime logic is in src/main.c:
+
+- Ground slash sequences 0x58–0x5A: COMPLETE for their mapped player frames, durations, events, and end sentinel. The final array entry is treated as an end marker; the player does not wait through its terminal 96 value. The final pose duplicates the prior body pose.
+- Slash effect lifetime: INCORRECT. PS1 zero_saber_update in weapon_24_zero_saber.c destroys the effect upon reaching a relative_step==0 marker. N64 instead waits out each listed duration, including the final 96, unless player completion clears it first.
+- Combo/recovery input: INCOMPLETE. PS1 Zero’s recovery handler processes event 0x40 and can select another slash or movement during that recovery window (player_special.c, player_zero_saber). N64 handles the slash combo event 0x20 but has no corresponding 0x40 recovery path; zero_saber_active blocks starting another slash until its sequence ends.
+- Idle loop: INCORRECT. PS1 animation 0x00 uses a relative step from its last entry back to step 0. N64 wraps to step 1 at main.c:988–989, skipping the first, 21-tick pose on subsequent loops. The comment near the idle sequence incorrectly describes the target as step 1.
+- Jump: INCORRECT timing. PS1 animation 0x0A starts with a 3-tick frame; N64 uses 1 tick. The initial pose is 2 ticks too short.
+- Landing and settle: INCORRECT transition. PS1 animations 0x0C and 0x09 use terminal relative-step markers to transition before the final 96 hold is consumed. N64 waits through those values. That adds about 96 ticks per transition, roughly 1.6 seconds each at 60 ticks per second.
+- Horizontal movement during slash: INCORRECT or at least a likely behavior mismatch. N64 stick movement updates the world X position independently of the slash state (main.c, movement block around 770–829). Thus held direction input can move Zero by 2 pixels per tick while he slashes. The slash-to-idle transition itself does not alter world X/Y.
+- Rendering origin: saber effects use a 256×96 canvas and idle uses a centered 64×64 sprite. Their opaque body bounds were checked against the render formulas; the stationary base silhouette aligns at the bottom and left, with a one-pixel top-bound difference. This does not explain a large stationary shift by itself. There is no separate anchor value changing at slash completion.
+
+The original source comparisons are in player_special.c, player.c, and player_enter.c.
+
+## 7. PS1 versus N64 slash timing
+
+The PS1 player sequences have terminal 96 marker entries, but those are end markers in this context—not 96-tick holds. Excluding the marker, the slash durations are:
+
+| Animation | PS1 duration to end marker | Approx. at 60 Hz | N64 player sequence |
+|---|---:|---:|---|
+| 0x58 | 39 ticks | 0.65 s | 39 ticks |
+| 0x59 | 41 ticks | 0.68 s | 41 ticks |
+| 0x5A | 46 ticks | 0.77 s | 46 ticks |
+
+For these player sequences, the N64 behavior matches the PS1 timing and sentinel semantics.
+
+The weapon effects differ: their PS1 pre-marker durations are approximately 17, 21, and 20 ticks for animations 0x70, 0x71, and 0x72. N64’s effect update waits through the terminal 96, but the player sequence clears the effect at 39, 41, or 46 ticks. As a result, the N64 effect can persist roughly 20–26 ticks longer than the PS1 effect (the exact offset depends on update ordering). This is separate from the player slash animation duration.
+
+## 8. Findings by classification
+
+| Classification | Findings |
+|---|---|
+| COMPLETE | 144 animation tables / 1,321 steps accurately represented in the inventory; archive extraction matches source bytes; mapped ground-slash player timing and sentinel behavior; runtime sprite alpha and frame geometry conversions. |
+| INCOMPLETE | Eight resident-VRAM-dependent frames in animations 0x4D–0x50; most source animations are extracted but not wired into runtime; missing Zero recovery-event handling; incomplete extraction knowledge of original renderer blend behavior. |
+| INCORRECT | Ground-slash effects use palette group 0 instead of source-selected group 3; N64 weapon effects consume terminal 96 duration; idle loop skips its first frame; jump first frame is 2 ticks short; landing/settle wait through terminal markers; horizontal movement can continue during slash. |
+| UNVERIFIED | Whether PS1 STP flags produce semi-transparency for these Zero effects; final visuals of the eight unresolved frames; behavior in Gopher64 for this audit. |
+
+## 9. Recommended correction order
+
+1. Correct the ground-slash effect palette selection to use palette group 3.
+2. Make weapon effect animation completion honor the original terminal sentinel.
+3. Reproduce the original 0x40 recovery event for slash chaining and movement eligibility.
+4. Fix the idle loop target and jump’s initial frame duration.
+5. Make landing and settle transitions end on their source sentinel rather than waiting 96 ticks.
+6. Gate horizontal movement consistently with the original slash state behavior, then verify the visual anchor in Gopher64.
+7. Resolve the resident-VRAM dependencies before claiming complete coverage for animations 0x4D–0x50.
+8. Establish whether STP blending applies to these effects by recovering or validating the original renderer behavior.
+
+## 10. Files involved and verification limits
+
+The principal files are the archive and extraction outputs listed above, src/main.c, the Zero saber builder and runtime sprites, and original-source files player_animations_2.c, weapon_24_zero_saber.c, player_special.c, player.c, player_enter.c, and player_common.c.
+
+This was a read-only source and asset audit. No Gopher64 run was performed; visual behavior and renderer-dependent blending remain to be verified there.
+
+
+
+# Read-only findings
+
+No files were changed, assets generated, or builds run.
+
+## 1. Ground-saber palette
+
+### Confirmed findings
+
+build_zero_saber_assets.py does not select a palette group directly. Its SOURCE constant at line 12 points to the already-rendered resource_0 frames. Those frames were rendered with palette word offset clut_delta * 16; the relevant frame pieces use clut_delta: 0, so the extracted images already contain palette group 0 colors. That selection is made in export_character_asset_extraction.py, especially lines 498–499 and 510–520.
+
+The original saber weapon table in weapon_24_zero_saber.c assigns palette 3 to animations 0x70, 0x71, and 0x72. Its initialization copies that palette to the weapon palette at lines 93–108. The corresponding effect frames are built by build_weapon_animations() at lines 116–124 of the N64 builder, from WEAPON_ANIMATIONS at lines 45–58.
+
+Palette group 3 is present in the extracted data:
+
+- Raw source: slot_09.bin.
+- Decoded inventory: palette_bank_inventory.json, under the Zero archive’s palette entry, index: 3.
+- It is 16 little-endian BGR555 words, beginning at byte offset 96 (0x60) in slot 9. The decoded JSON also provides RGB values. For example, entry 1 is white in group 3, while the corresponding group 0 entry is green.
+
+The builder produces 89 saber-related sprites in total: 54 player-body animation steps and 35 weapon-effect steps. The mismatch applies to the 35 weapon-effect sprites, not the 54 player-body steps:
+
+- weapon_70/step_00 through step_09
+- weapon_71/step_00 through step_11
+- weapon_72/step_00 through step_12
+
+These appear in both assets/zero/animations/saber/ as PNGs and filesystem/Zero/saber/ as runtime sprites. The path and build functions are in build_zero_saber_assets.py.
+
+### Recommended next action
+
+For a targeted correction, render those three weapon animation groups with palette group 3 while leaving the player-body animation steps on group 0. The current builder’s source PNGs have group 0 colors baked in, so simply changing a palette setting at mksprite time would not be sufficient. The build input needs to be rendered or recolored from the indexed source data using group 3.
+
+### Uncertainty
+
+The original game can substitute palette 4 for palette 3 under a boss-flag condition (weapon_24_zero_saber.c:95–96). The three N64 effect sequences currently represent the default group 3 appearance; no runtime boss palette variant is represented in these prebuilt sprites.
+
+## 2. Missing Zero frames 42–49
+
+### Confirmed findings
+
+The unresolved frame records are in assembled_frames/resource_1/frame_042.json through frame_049.json. Their frame tables come from extracted PL01 slot 3, slot_03.bin; their graphics payloads come from slot 2, slot_02.bin.
+
+For each of frames 42–49, the graphics payload uploads one tile, while the frame piece table references tiles from 0 through 23. The extractor therefore marks the additional referenced tiles as resident-VRAM dependencies. The unresolved inventory is zero_saber_frames.json.
+
+The original payloads are present in all_graphics_resources/resource_01, including frame_042.words.bin through frame_049.words.bin. The manifest at resource_manifest.json confirms frames 42–49 each contain one tile; neighboring frames 35–41 and 50–55 contain 32-tile payloads.
+
+So there is not evidence of an unextracted PL01 resource file containing the missing pieces. The project already has the archive’s graphics payloads. Some full texture payloads are available as candidates for prior VRAM contents, but the extraction does not establish which payload populated the resident tiles when these frames were drawn.
+
+A search found the original disc image, Mega Man X4 (USA).bin, and its cue file. It did not find a standalone PS1 VRAM dump, texture-page capture, or TIM image for these tiles.
+
+### Recommended next action
+
+Trace the original runtime’s animation transitions and graphics uploads to determine which earlier 32-tile payload was resident when each of frames 42–49 was displayed. The upload path in player_common.c skips decompression if the frame index has not changed, then queues the decoded rectangle for VRAM loading. If source-level tracing cannot establish the exact state, capture the PS1 VRAM while each animation 0x4D–0x50 is active. A full VRAM dump plus the animation/frame and upload sequence would identify the exact tile contents. Do not substitute candidate tiles based only on matching tile indices.
+
+### Uncertainty
+
+The 32-tile payloads in other resource 1 frames could contain the needed data, but this audit did not establish that any one of them is the correct resident state for all eight frames. The extraction’s “missing” designation means missing from that frame’s payload, not proven absent from the archive or disc.
+
+## 3. PS1 transparency behavior
+
+### Confirmed findings
+
+The PC renderer implementation is in placeholder.c. It sets semi-transparency on sprite primitives according to object->active & 0x10 at lines 526 and 536; its textured-polygon path similarly selects the semi-transparent command only when that bit is set, at lines 548–551.
+
+The original Zero saber spawn path sets ordinary saber weapons’ active field to 1 in player_special.c. The saber initialization then selects the palette and animation but does not set the semi-transparency bit (weapon_24_zero_saber.c:76–109). Thus, in the available renderer path, ordinary ground-saber effects do not request semi-transparent drawing: bit 0x10 is clear.
+
+The non-PC C rendering path in 14A60.c likewise gates setSemiTrans on active & 0x10 (lines 1420 and 1436). The PC/EU/Win32 build uses an assembly implementation at line 1349, while the platform renderer entry at line 968 is also INCLUDE_ASM. The retail PS1 implementation is therefore not fully present as readable C in this source tree.
+
+### Recommended next action
+
+For the standard ground-saber effects, treat the available code as evidence that rendering is opaque and that palette STP bits do not enable blending by themselves. If exact retail-hardware confirmation is required, inspect the corresponding PS1 executable routine or capture a frame while checking the weapon primitive’s semi-transparency flag and the relevant VRAM CLUT entries.
+
+### Uncertainty
+
+The readable C paths strongly indicate opaque rendering for the ordinary ground-saber objects. The exact retail PS1 GPU command behavior remains less directly verified because the relevant platform implementation is stored as assembly rather than readable source.
+  Worked for 4m 28s • 15:00

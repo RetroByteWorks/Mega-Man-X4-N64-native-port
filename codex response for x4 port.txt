@@ -1,0 +1,641 @@
+## 1. Controller input becomes game buttons
+
+The N64 frame loop polls input through the PSY-Z compatibility layer:
+
+1. func_80012024 in deps/mmx4/src/main/2824.c waits for vertical sync and calls func_80012328.
+2. The N64 build of func_80012328 calls mmx4_pc_input_update, defined in n64/jogo/n64_input_jogo.c.
+3. That calls n64_pad_ps1 in n64/plataforma/n64_input.c, which polls libdragon’s joypad state and translates N64 buttons to PS1 pad bits. The source’s mapping comment identifies D-pad directions and the stick as movement inputs.
+4. mmx4_pc_input_update writes a PS1-style controller packet. The game’s func_80012328 decodes it into controller_input.held, .previous, and .pressed; pressed is computed as held & (held ^ previous).
+
+Later, player_read_input in deps/mmx4/src/main/player_common.c maps those controller masks to player-specific bits via player_map_buttons. Normally it copies held, previous, and pressed values into g_Player. If a clone is controlled, it clears the player’s input and assigns the input to g_Entity.
+
+## 2. The game dispatches input to X’s walking state
+
+The game’s engine-state dispatch in deps/mmx4/src/main/102FC.c invokes gameplay update func_80021158 for the appropriate gameplay state.
+
+In deps/mmx4/src/main/object_update.c, func_80021158 runs this relevant sequence:
+
+player_read_input()
+func_80021C14()
+player_update()
+...
+CollisionRelated(&g_Player)
+...
+decompress_player_gfx(...)
+
+player_update in deps/mmx4/src/main/player.c selects the current high-level player state through player_state_funcs[g_Player.state]. In the normal state, player_update_normal prepares the input/collision/action fields and dispatches by the locomotion/action field through player_normal_state_funcs[self->unk5].
+
+For ordinary standing or walking, player_idle and player_walk_start check for script, ladder, shooting, character-specific techniques, dash/jump input, and then walking input. The field unk5 is used as the normal-state table index; symbols and enum names identify entries such as idle, walk start, and walk.
+
+## 3. Walking begins
+
+The transition from idle to walking is split into a check and an entry function:
+
+1. player_check_walk_start in deps/mmx4/src/main/player_check.c returns false if input is locked or neither horizontal direction is held.
+2. If right is held, it sets facing right, checks PLAYER_COLLIDE_RIGHT, and—if clear—sets x_vel to FIXED(0.5). If left is held, it checks PLAYER_COLLIDE_LEFT and sets x_vel to FIXED(-0.5).
+3. The caller (player_idle or player_walk_start in player.c) calls player_enter_walk_start in deps/mmx4/src/main/player_enter.c.
+4. player_enter_walk_start selects the walk-start animation, zeroes vertical velocity and the acceleration/gravity fields (unk28, unk2C), applies one move_object step, then changes unk5 to PLAYER_WALK_START.
+
+Once the walk-start animation reaches its transition condition, player_walk_start calls player_enter_walk. That entry function selects the walking animation, resets vertical velocity and acceleration/gravity, applies one movement step, and sets the state to PLAYER_WALK.
+
+## 4. Walking speed and stopping
+
+While in the walk state, player_walk in player.c asks player_check_walk in player_check.c whether horizontal movement can continue.
+
+- If input is locked, no direction is held, or the player is blocked in the chosen direction, the check fails. player_walk then calls player_enter_stand, which transitions to idle (or a settle state for the other character).
+- If direction input is valid, player_check_walk sets facing and sets horizontal velocity to FIXED(2) or FIXED(-2). Then player_walk advances the animation and calls move_object.
+
+move_object in deps/mmx4/src/main/object_motion.c applies the current velocities directly:
+
+x_pos += x_vel
+y_pos += y_vel
+
+In the actual function, the vertical expression is y_pos.val += y_vel.val; the gravity helper uses a different sign convention. The normal walk path uses move_object, not move_with_gravity.
+
+Walking acceleration: for ordinary walking, the source sets velocity to a fixed target (±0.5 at walk-start and ±2 during walk). There is no gradual horizontal acceleration in this walk path. The dash path uses acceleration, but it is not part of normal walking.
+
+## 5. Gravity and collision
+
+Gravity: Normal ground walking does not call move_with_gravity. Its entry functions clear y_vel, unk28, and unk2C; its per-frame movement uses move_object. Gravity affects airborne and other physics states that call move_with_gravity, such as jump/fall. In object_motion.c, that helper applies velocity, adjusts horizontal velocity using unk28 according to facing, changes vertical velocity using unk2C, and clamps it at FIXED(-6.5).
+
+Collision: Collision has two roles in this pipeline.
+
+- Before movement, player_check_walk_start and player_check_walk consult unk88.bytes.collision_flags to refuse movement toward a blocked side.
+- After the player and world objects update, func_80021158 calls CollisionRelated(&g_Player). In deps/mmx4/src/main/collision.c, CollisionRelated resets collision outputs, checks whether collision bounds are available, compares current position with the previous position (unk18, unk1C), and dispatches horizontal and vertical collision handling. Helpers such as func_8002CB58, func_8002CA18, func_8002CDD4, and func_8002CC98 process directional movement/contact; response helpers then resolve contact and update collision-related state.
+
+The code therefore checks existing collision flags when deciding whether to initiate the next walking step, and separately resolves collisions after movement. The exact tile tests and position corrections are implemented in the func_8002C... helpers in collision.c.
+
+## 6. Updated position reaches rendering
+
+After gameplay updates and collision resolution, func_80021158 calls decompress_player_gfx(GRAPHICS_OBJECT(&g_Player), 0x140, 0). In deps/mmx4/src/main/animation.c, that function selects the compressed graphics associated with the player’s current animation frame, decompresses it if the frame changed, and queues rectangles for VRAM loading.
+
+The next rendering traversal draws the player object:
+
+1. func_80024334 in deps/mmx4/src/pc/placeholder.c is called with &g_Player from deps/mmx4/src/main/144A4.c.
+2. It reads the player’s current position and animation frame, obtains the frame’s sprite-piece data, and emits drawing work. In the N64 build, the patched path batches multi-piece sprites and routes the batch through the N64 graphics core.
+3. n64/plataforma/gfx_core.c adapts PS1-style drawing/VRAM state, texture data, and primitives. n64/plataforma/n64_gfx.c emits libdragon RDP commands and presents the frame.
+
+func_80012024 calls DrawOTag at the start of its loop before the later gameplay update sequence, using the current draw buffer and then switching buffers. Rendering and simulation are therefore interleaved through a buffered frame loop: the position used to prepare one draw list is presented through the subsequent draw-buffer submission, rather than being drawn immediately inside player_update.
+
+## Verified call sequence, summarized
+
+N64 joypad poll
+  n64_pad_ps1
+  mmx4_pc_input_update
+  func_80012328                 decode controller packet / held+pressed
+  ...
+engine state dispatch
+  func_80021158
+    player_read_input           map controller bits to g_Player
+    player_update
+      player_state_funcs[...]
+        player_update_normal
+          player_normal_state_funcs[...]
+            player_idle / player_walk_start / player_walk
+              player_check_walk_start / player_check_walk
+              player_enter_walk_start / player_enter_walk
+              move_object           update g_Player position
+    CollisionRelated(&g_Player)    resolve contacts and refresh collision state
+    decompress_player_gfx          prepare changed animation frame
+  ...
+draw traversal
+  func_80024334(&g_Player)          consume position/frame and emit sprite work
+  gfx_core / n64_gfx                translate and present on N64
+
+This sequence is specific to the standard ground-walk path. Jumping, falling, dash, hurt, scripted movement, and Zero’s character-specific mechanics branch through different state handlers.
+  Worked for 1m 23s • 07:24
+
+# Normal X ground dash lifecycle
+
+This follows the standard X ground-dash path in the checked-out N64 build. It excludes air dash and Zero-specific actions. The cited files are source references; no files were modified.
+
+## 1. Input detection and dash eligibility
+
+The N64 pad path ultimately supplies g_Player’s held and newly pressed button fields:
+
+- n64/plataforma/n64_input.c: read_buttons maps N64 controls to PS1-style pad bits; n64_pad_ps1 polls the joypad.
+- n64/jogo/n64_input_jogo.c: mmx4_pc_input_update places those bits into a PS1-format pad packet.
+- deps/mmx4/src/pc/placeholder.c: func_80012328 decodes the packet and updates controller held, previous, and pressed masks.
+- deps/mmx4/src/main/player_common.c: player_read_input maps controller masks to player input bits.
+- deps/mmx4/src/main/player_check.c: player_update_double_tap can set double_tap_dash. It remembers a newly pressed direction for a 0xC-tick window and recognizes a second press in that direction.
+
+The normal ground-state checks call player_check_dash_input before considering jump or walk:
+
+- player_check_dash_jump is used by states such as idle.
+- player_check_dash_jump_walk is used in transitions that also allow walking.
+
+Both are in player_check.c. They call player_enter_dash when player_check_dash_input succeeds.
+
+player_check_dash_input considers a dash request valid if input is not locked and either PLAYER_INPUT_DASH was newly pressed or double_tap_dash was set. The dash bit is 0x100, defined in deps/mmx4/include/main/player_check.h.
+
+It then selects direction from held right/left input, updating facing (unk15) if either direction is held. If neither is held, the previously stored facing determines direction. A collision flag on the facing side rejects the dash. On success, this function itself sets horizontal velocity to FIXED(6.5) or FIXED(-6.5) and returns true. Those are signed 16.16 fixed-point values: 6.5 × 65536 = 0x68000.
+
+## 2. State transition and dash startup
+
+player_check_dash_jump or player_check_dash_jump_walk hands off to player_enter_dash in deps/mmx4/src/main/player_enter.c.
+
+player_enter_dash:
+
+- Sets dash_momentum = 1 and air_action = 1.
+- If jump was pressed in the same frame, it enters jump immediately instead.
+- Otherwise selects dash animation 0x10 through player_set_animation_shooting.
+- Sets unk28 = FIXED(-0.1875) and clears vertical velocity and unk2C.
+- Sets dash_timer = 0x1E (30).
+- Sets unk5 = PLAYER_DASH and unk6 = 0.
+
+The player_dash_funcs table in deps/mmx4/src/main/player.c maps unk6 values to player_dash_start, player_dash_move, and player_dash_end. player_dash advances the animation and dispatches through that table.
+
+unk28 acts as horizontal acceleration in move_with_gravity; the entry function initializes it, while the eligibility check has already initialized the initial velocity. The source’s fixed-point macro is FIXED(x) = x * 0x10000, from deps/mmx4/include/common.h. Thus FIXED(-0.1875) is -0x3000.
+
+## 3. Startup animation and transition to dash movement
+
+player_dash_start in player.c first allows shooting and Zero-specific technique checks to run. If jump is newly pressed, it transitions into jump.
+
+Otherwise it consumes dash animation event bits:
+
+- Event 0x20 spawns a dash spark through player_spawn_dash_spark.
+- Event 0x80 triggers a sound, enables afterimage, increments unk6, and returns. That increment moves the dispatch table from player_dash_start to player_dash_move.
+- func_80038568(self, 0x10) handles X’s shooting-animation variant during dash.
+
+The function waits for the animation event to signal the transition; the timer is initialized on entry but is decremented later by player_dash_should_end, during the movement phase.
+
+## 4. Dash movement, acceleration, and timer
+
+player_dash_move handles shooting and technique checks, and permits a newly pressed jump to interrupt the dash. Otherwise it calls player_dash_should_end.
+
+That function, in player_check.c, performs the active dash step in this order:
+
+1. Checks the collision flag on the facing side. If set, it returns “end” before applying another movement step.
+2. Calls move_with_gravity.
+3. Enforces a minimum horizontal speed magnitude of FIXED(4.125) (approximately 4.125 position units per update).
+4. Decrements dash_timer.
+5. Ends if the timer reaches zero.
+6. Ends if no horizontal direction and no dash button are held.
+7. Ends if the player holds the direction opposite the current facing.
+
+move_with_gravity in deps/mmx4/src/main/object_motion.c first applies the current velocity to position, then updates velocity. For a right-facing player, it adds unk28 (negative 0.1875) to x_vel, reducing speed. For left-facing, it subtracts that negative acceleration, moving the negative velocity back toward zero. Since unk2C is zero during ground dash, gravity does not alter vertical velocity in this dash step; vertical position is updated by the helper, but the dash entry cleared vertical speed.
+
+The timer is stored in dash_timer, declared as s8 in deps/mmx4/include/obj.h, and initialized to 30. It is decremented once per call to player_dash_should_end, so its unit is a dash-movement update, not a wall-clock second. Exact elapsed time depends on when the startup animation transitions to movement and how often the gameplay update runs.
+
+The min-speed condition is asymmetric in code:
+
+- Facing right: if velocity is at or below FIXED(4.125) - 1, it is set to FIXED(4.125).
+- Facing left: if velocity is greater than FIXED(-4.125), it is set to FIXED(-4.125).
+
+So it enforces the minimum signed speed in the expected direction, including small fixed-point rounding differences.
+
+## 5. Animation and effects during movement
+
+After player_dash_should_end reports the dash continues, player_dash_move handles effects:
+
+- Animation event 0x40 spawns dash dust.
+- When dash_timer & 3 is zero, it spawns dash splash.
+- func_80038568(self, 0x10) maintains the normal X dash animation, or its attacking variant.
+
+If player_dash_should_end returns true, player_dash_move immediately calls player_enter_dash_end instead, so the movement-phase effects for that call are skipped.
+
+## 6. Collision handling
+
+Dash eligibility checks the already available collision flags before setting dash velocity. During movement, player_dash_should_end also checks the collision flag in the direction of travel before calling the movement integrator.
+
+Separately, gameplay collision resolution runs after player movement. func_80021158 in deps/mmx4/src/main/object_update.c calls CollisionRelated(&g_Player). In deps/mmx4/src/main/collision.c, CollisionRelated compares the player’s current position to the prior position, dispatches directional collision tests, and calls resolution helpers. In a later player update, player_update_normal combines collision outputs into the flags used by dash checks.
+
+This makes collision part of both the ongoing movement loop and the termination decision: movement generates a new position, world collision processing updates contact state, and dash logic consults the facing-side flag on a subsequent update.
+
+## 7. Dash termination and post-dash momentum
+
+player_dash_should_end can end the moving phase because of:
+
+- A collision on the facing side.
+- Timer expiration.
+- Releasing all of left, right, and dash.
+- Holding the direction opposite the dash’s facing.
+
+player_dash_move then calls player_enter_dash_end in player_enter.c. That function selects animation 0x11, stops the dash sound, sets horizontal velocity to +FIXED(4.125) or -FIXED(4.125) according to facing, resets unk28 to FIXED(-0.1875), clears dash_momentum and air_action, disables afterimage, and sets unk6 = 2, which selects player_dash_end.
+
+player_dash_end in player.c checks for other actions and consumes animation events. When event 0x40 is present and dash_timer == 0, it checks for a wall, may zero horizontal velocity, and otherwise calls move_with_gravity. It then clamps velocity if it has reversed relative to the facing direction. When the dash-end animation completes (relative_step < 0), it enters idle.
+
+A useful distinction: the code sets ±4.125 velocity at dash-end entry regardless of why the moving phase ended. But the extra post-dash movement in player_dash_end is guarded by both animation event 0x40 and a zero timer. Therefore, the source does not show that this additional movement step always occurs after early release or a wall-triggered end.
+
+## Constants and units
+
+| Value | Meaning in this path | Units / qualification |
+|---|---|---|
+| PLAYER_INPUT_DASH = 0x100 | Dash input bit | Bit flag |
+| 0xC | Double-tap window initialized in player_update_double_tap | Player updates/ticks |
+| FIXED(6.5) | Initial dash velocity set by player_check_dash_input | 6.5 position units per update in signed 16.16 |
+| FIXED(-0.1875) | Horizontal acceleration field unk28 during dash | −0.1875 velocity units per update, applied by move_with_gravity |
+| 0x1E | Ground dash timer at entry | 30 dash-movement updates; countdown begins in player_dash_should_end |
+| FIXED(4.125) | Minimum active speed and dash-end velocity | 4.125 position units per update in signed 16.16 |
+| Animation 0x10, 0x11 | Dash and dash-end animation IDs passed to animation selection | Table indices; not durations themselves |
+| Events 0x20, 0x40, 0x80 | Dash spark, dust/splash timing, and startup/end transitions | Animation event bits |
+
+The position-unit and per-update interpretations follow from the fixed-point macro and the integrator’s position += velocity pattern. The code does not document a named world-unit scale, so those values should not be converted to pixels or seconds without further evidence.
+
+## Call handoff summary
+
+n64_pad_ps1
+  → mmx4_pc_input_update
+  → func_80012328                   controller held/pressed masks
+  → player_read_input               player-specific mapped bits
+  → player_update_normal
+  → player_check_dash_jump / player_check_dash_jump_walk
+  → player_check_dash_input         eligibility, direction, initial ±6.5 velocity
+  → player_enter_dash               animation 0x10, accel −0.1875, timer 30, state
+  → player_dash
+  → player_dash_start               waits for animation event 0x80
+  → player_dash_move
+  → player_dash_should_end          facing collision, integration, timer/input checks
+  → move_with_gravity               position then velocity/acceleration update
+  → CollisionRelated(&g_Player)     contact tests/resolution after gameplay update
+  → player_enter_dash_end           animation 0x11, signed ±4.125 exit velocity
+  → player_dash_end                 animation event handling, possible tail movement
+  → player_enter_idle               dash-end animation completion
+
+All function and symbol references above were verified in the checked-out source files.
+  Worked for 1m 46s • 07:29
+
+
+
+## Findings
+
+Normal X’s walking animation is animation-table entry 8, a looping sequence of 14 animation steps. Each step selects a sprite-frame index and has its own duration. The sequence runs according to player updates, not horizontal velocity.
+
+The character check is confirmed in deps/mmx4/src/main/player_common.c: player_spawn assigns X (unk2 == 0) the table D_80119DF0. In deps/mmx4/src/main/player_animations.c, D_80119DF0[8] points to D_80119608.
+
+### The 14 walk steps
+
+Each row below gives the initializer fields in declared order: duration, event, relative step, frame index. AnimationStep defines these fields in deps/mmx4/include/common.h.
+
+| Step | Duration (updates) | Event byte | Relative step | Sprite frame index |
+|---:|---:|---:|---:|---:|
+| 0 | 2 | 0 | +1 | 0x1D |
+| 1 | 2 | 1 | +1 | 0x1F |
+| 2 | 2 | 2 | +1 | 0x05 |
+| 3 | 3 | 3 | +1 | 0x07 |
+| 4 | 2 | 4 | +1 | 0x09 |
+| 5 | 2 | 5 | +1 | 0x0B |
+| 6 | 3 | 6 | +1 | 0x0D |
+| 7 | 2 | 7 | +1 | 0x0F |
+| 8 | 2 | 8 | +1 | 0x11 |
+| 9 | 2 | 9 | +1 | 0x13 |
+| 10 | 3 | 10 | +1 | 0x15 |
+| 11 | 2 | 11 | +1 | 0x17 |
+| 12 | 2 | 12 | +1 | 0x19 |
+| 13 | 3 | 13 | −13 | 0x1B |
+
+These are the exact entries of D_80119608[14] at lines 360–375. They total 32 player updates per complete cycle: ten 2-update steps and four 3-update steps.
+
+## Rate and cycle duration
+
+player_walk in deps/mmx4/src/main/player.c calls animate_object once per walk-state update. In deps/mmx4/src/main/animation.c, animate_object decrements the current step’s duration and advances the animation cursor when it reaches zero.
+
+The game loop in deps/mmx4/src/main/2824.c waits for VSync each iteration. The project README states that game logic continues at 60 updates per second, even when some drawing frames are skipped. At that stated rate:
+
+32 updates ÷ 60 updates/second = 0.5333 seconds per walk cycle
+
+That is the nominal uninterrupted cycle time. Walking must remain in the walk state for a full cycle; pauses, transitions, or other actions interrupt it.
+
+## Speed dependence and acceleration
+
+The walk animation runs at a fixed rate per player update, not in proportion to movement speed. player_walk advances the animation independently of the velocity value.
+
+player_check_walk in deps/mmx4/src/main/player_check.c sets X’s walking velocity directly to FIXED(2) or FIXED(-2) while a valid direction remains held. It does not gradually accelerate during normal walking. When walking begins, player_check_walk_start sets the initial speed to FIXED(0.5) or FIXED(-0.5), but that uses a separate walk-start animation; it does not scale the walk cycle rate. Releasing or blocking movement transitions out of the walk state rather than slowing the animation in proportion to velocity.
+
+## Transitions into and out of walking
+
+The transition is a three-stage animation/state sequence:
+
+1. Idle → walk start: player_idle calls player_check_walk_start. On success, player_enter_walk_start selects animation 7 and sets the state to PLAYER_WALK_START.
+2. Walk start → walk: animation 7 is D_801195FC[3], with frame indices 1, 3, 3, durations 3, 3, 96, and the final entry’s relative step −1. player_walk_start advances it and enters PLAYER_WALK when it sees a negative relative step. Thus the 96-update entry is a transition marker; the handler sees the negative relative step and changes state instead of waiting out that duration.
+3. Walk → idle/stand: if player_check_walk fails—such as when horizontal input is released or movement is blocked—player_walk calls player_enter_stand. For X, player_enter_stand calls player_enter_idle, which selects the idle animation.
+
+player_set_idle_animation in deps/mmx4/src/main/player_common.c selects idle animation 5 when HP is at least one third of maximum and 6 otherwise. So the walk-to-idle transition does not always select the same idle table entry.
+
+## Looping and events
+
+The walk sequence loops. The first 13 entries have relative_step = +1; the last has relative_step = −13, which returns the cursor from entry 13 to entry 0. This behavior follows from animate_object, which adds relative_step to the animation cursor after a duration expires.
+
+The sequence’s event field is populated with values 0 through 13. animate_object copies those values into animation_step.fields.event as the cursor advances. However, the ordinary player_walk handler does not branch on or consume those values to trigger walking-cycle actions. The normal-state frame-hitbox update uses the current frame_index instead. Therefore, the data contains per-step event-byte values, but the walking path shows no event-triggered gameplay side effect from them.
+
+For X while attacking, player_set_animation_shooting can add 0x70 to the requested animation ID, and func_80038568 manages that attack-animation variant. That is a separate variant; the 14-step sequence above describes normal, non-attacking X walking.
+
+# Normal X animation system
+
+## Animation table format
+
+X’s player animation table is D_80119DF0[144] in deps/mmx4/src/main/player_animations.c. During player_spawn, deps/mmx4/src/main/player_common.c assigns it to the player when unk2 == 0—the X character.
+
+Each entry points to a sequence of union AnimationStep records. The record is four bytes:
+
+s8 duration;
+s8 event;
+s8 relative_step;
+u8 frame_index;
+
+This layout is declared in deps/mmx4/include/common.h. The fields mean:
+
+- duration: number of calls to animate_object before advancing.
+- event: signed byte used as event bits/values by some gameplay handlers.
+- relative_step: cursor increment after the duration expires. Positive values advance; negative values can loop or mark a transition.
+- frame_index: index into the player sprite-frame data; also used to select X’s frame hitbox.
+
+set_animation in deps/mmx4/src/main/animation.c selects the sequence pointer, stores the animation ID in unk17, and copies its first step into animation_step. set_animation_frame selects a particular step within a sequence. animate_object decrements the current duration and, at zero, advances the cursor by relative_step and copies the next record.
+
+## Idle
+
+player_enter_idle in deps/mmx4/src/main/player_enter.c calls player_set_idle_animation for X. In player_common.c, that selects:
+
+- Animation 5 (D_80119584) when HP is at least one third of maximum.
+- Animation 6 (D_801195BC) below that threshold.
+
+Both sequences loop: animation 5 has 14 records and the last relative step is −13; animation 6 has 16 records and ends with −15. Their event fields are zero. player_idle_animate in deps/mmx4/src/main/player_special.c advances the idle animation once per idle update, unless it changes to a shooting or other animation.
+
+When the player is idle at low HP and then reaches the higher-HP threshold, player_idle_animate switches from animation 6 to animation 5.
+
+## Walking
+
+Ground movement begins with animation 7 (D_801195FC). player_enter_walk_start selects it, and player_walk_start advances it until it reaches a step with negative relative_step; that condition triggers the transition to walking.
+
+player_enter_walk then selects animation 8, which is D_80119608[14]. Its sprite-frame indices are:
+
+1D, 1F, 05, 07, 09, 0B, 0D, 0F, 11, 13, 15, 17, 19, 1B
+
+Durations are:
+
+2, 2, 2, 3, 2, 2, 3, 2, 2, 2, 3, 2, 2, 3
+
+The final step has relative step −13, returning the sequence to its start. Total duration is 32 player updates, or about 0.533 seconds at the project-documented 60 updates per second.
+
+player_walk in deps/mmx4/src/main/player.c calls animate_object once per successful walk update. The walk animation is therefore fixed to gameplay updates, not scaled by movement speed. The event field in this sequence takes values 0 through 13, but the ordinary walk handler does not use those values to trigger gameplay effects.
+
+If X is attacking, player_set_animation_shooting in deps/mmx4/src/main/player_weapon.c can add 0x70 to the selected animation ID. func_80038568 maintains that shooting variant or returns to the base animation. Thus the table entries below describe the non-attacking animations.
+
+## Jumping
+
+player_enter_jump in player_enter.c selects animation 0x0A, which maps to D_801196C4[4] in player_animations.c:
+
+| Step | Duration | Event byte | Relative step | Sprite-frame index |
+|---:|---:|---:|---:|---:|
+| 0 | 2 | 0 | +1 | 0x21 |
+| 1 | 4 | −127 (0x81) | +1 | 0x23 |
+| 2 | 6 | 2 | +1 | 0x25 |
+| 3 | 96 | 3 | 0 | 0x27 |
+
+In player_jump, player.c, the animation advances each jump update. When event bit 0x80 is present, the handler clears the high event bits and calls func_8001540C(1, 1, self). The state also checks for ceiling contact and jump-button release. When vertical velocity becomes non-positive, it selects animation 0x0B and changes to the fall state. So the jump animation can be replaced by the fall animation before its final 96-duration entry completes.
+
+## Ground dash
+
+player_enter_dash in player_enter.c selects animation 0x10, mapped to D_80119764[11]. The table’s event byte values, in order, are:
+
+0, 1, 34 (0x22), 3, −124 (0x84), 69 (0x45), 6, 7, 8, 9, 10
+
+Durations are:
+
+1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1
+
+The last record’s relative step is −2, so the cursor cycles over the final three records when it reaches them. The dash state uses the event bits:
+
+- In player_dash_start, event bit 0x20 spawns a dash spark.
+- Event bit 0x80 triggers a sound, enables afterimage, and advances the dash substate from startup to movement.
+- In player_dash_move, event bit 0x40 spawns dash dust. The handler also spawns dash splash based on the dash timer.
+
+When the dash ends, player_enter_dash_end selects animation 0x11, mapped to D_80119790[5]. Its event bytes are 64 (0x40), 65 (0x41), −62 (0xC2), 3, and 4; durations are 3, 2, 7, 5, and 96. In player_dash_end, event 0x80 triggers the end sound. Event 0x40, when the dash timer is zero, gates the post-dash movement/collision handling. The final record’s negative relative step is used by the handler to transition back to idle.
+
+## How events affect gameplay
+
+Events are not all treated as generic one-shot callbacks. The table stores an event byte, and the current state handler decides which bits or values matter:
+
+- Jump explicitly looks for bit 0x80.
+- Dash startup looks for 0x20 and 0x80; dash movement looks for 0x40.
+- Dash end looks for 0x80 and 0x40.
+- Ordinary walking does not branch on its event values.
+
+Negative initializer values represent signed bytes; for example −127 is 0x81, so its 0x80 bit is set. Handlers may clear consumed bits so an event does not repeat on every update that the step remains current.
+
+## Sprite graphics loading and caching
+
+The current animation step’s frame_index serves both gameplay and rendering:
+
+1. player_update_normal calls player_update_frame_hitbox in player_common.c, which uses X’s D_801193F0[frame_index] mapping to select the matching hitbox.
+2. At the end of func_80021158, in deps/mmx4/src/main/object_update.c, the game calls decompress_player_gfx with &g_Player.
+3. decompress_player_gfx in animation.c skips work when previous_animation_index already equals the current frame_index. Otherwise it indexes the compressed player graphics data using that frame index, calls decompress_gfx, and queues VRAM rectangles.
+4. Later in the frame loop, load_vram_rect_ptrs submits those queued image rectangles through LoadImage.
+5. The visual-object drawing path reads the selected sprite frame and emits rendering work through func_80024334 in deps/mmx4/src/pc/placeholder.c. In the N64 build, the patched path batches sprite pieces and sends them through the local graphics core.
+
+So there are two relevant forms of reuse: the player-frame check avoids decompressing the same frame repeatedly, and the N64 graphics layer maintains texture/page caches for converted data. The frame-index cache is in the original animation path; the N64 page cache is platform rendering support.
+
+## Main references
+
+- Animation record layout: deps/mmx4/include/common.h, union AnimationStep.
+- Table selection and frame advancement: deps/mmx4/src/main/animation.c, set_animation, set_animation_frame, animate_object.
+- X table and records: deps/mmx4/src/main/player_animations.c, D_80119DF0, D_80119584, D_801195BC, D_801195FC, D_80119608, D_801196C4, D_80119764, D_80119790.
+- State-to-animation assignments and event handling: deps/mmx4/src/main/player_enter.c, deps/mmx4/src/main/player.c, deps/mmx4/src/main/player_special.c, and deps/mmx4/src/main/player_weapon.c.
+- Frame hitbox and graphics upload: deps/mmx4/src/main/player_common.c, deps/mmx4/src/main/animation.c, deps/mmx4/src/main/object_update.c, and deps/mmx4/src/pc/placeholder.c.
+
+## Collision update order
+
+Normal X’s collision data is produced in a frame-based pass after the player’s gameplay update:
+
+1. func_80021158 reads input and calls player_update(). player_update saves the current fixed-point position into unk18 and unk1C, then dispatches the player’s state function.
+2. The state function updates movement and position. The main update then calls object updates and, later in the same frame, CollisionRelated(&g_Player).
+3. CollisionRelated compares the resulting position with the saved position, checks terrain in the directions X moved, resolves contact by adjusting position, then calls func_8002C808 to produce contact flags.
+4. On the next player update, player_update_normal copies unk70 | unk71 into unk88.bytes.collision_flags. State logic and checks such as player_check_fall use that snapshot.
+
+So the player’s state logic generally consumes contact results from the preceding collision pass; the collision pass after movement produces the flags for the next update. See object_update.c and player.c.
+
+## Structures and flags
+
+The terrain collision box pointer is PlayerObj.unk68 (named terrain_box in the shared object fields). Its four-byte structure, Unk_unk68, has fields unk0 through unk3; the source uses them to derive the player’s side and vertical probe coordinates. The field names themselves do not document their meaning. Normal X’s descriptor is {0, 2, 0x0B, 0x13}; player_set_collision_bounds assigns it unless X is riding an object. See obj.h and player_common.c.
+
+The directional flags are:
+
+| Flag | Value | Meaning |
+|---|---:|---|
+| PLAYER_COLLIDE_RIGHT | 0x1 | Contact on the right side |
+| PLAYER_COLLIDE_LEFT | 0x2 | Contact on the left side |
+| PLAYER_COLLIDE_CEILING | 0x4 | Contact above |
+| PLAYER_COLLIDE_GROUND | 0x8 | Contact below |
+
+unk70 holds terrain contacts from CollisionRelated; unk71 can accumulate contacts from object interactions. unk88.bytes.collision_flags is the combined snapshot gameplay checks read. wall_climbable and touching_spikes carry additional contact information. The flag definitions are in player.h; the fields are in obj.h.
+
+## How the contacts are detected
+
+CollisionRelated clears the terrain result (unk70) and spike-contact state, sets up probe coordinates with func_8002C760, and uses position deltas to choose which directions to check. Positive horizontal movement calls func_8002CB58; negative movement calls func_8002CA18. A nonnegative vertical delta calls func_8002CDD4 (the lower/ground side), while a negative delta calls func_8002CC98 (the upper/ceiling side). It then applies corrections based on the contacts found and runs func_8002C808 for the final contact flags. See collision.c.
+
+The probes operate on a tile map. func_8002D724 and func_8002D7E4 translate pixel coordinates into 16×16 tile coordinates, locate the containing map block, and retrieve that tile’s attribute. The latter also records within-tile coordinates in unk6C and unk6E, which correction code uses. See 1CF60.c.
+
+- Ground contact: func_8002CDD4 samples beneath the player at left, center, and right points. func_8002CF98 handles sloped surface attributes; func_8002D1F8 handles listed solid ground attributes. func_8002D180 sets the ground bit in unk70, clears the low position fraction, and adjusts the player’s vertical position to the surface. func_8002C808 also performs the final lower-side probe and sets unk70 |= 8.
+- Ceiling contact: func_8002CC98 samples above the player at three horizontal positions. func_8002CD70 recognizes the solid attribute cases, records a ceiling contact in the temporary contact bits, and computes a vertical correction. func_8002D25C applies that correction; the final probe in func_8002C808 sets unk70 |= 4.
+- Wall contact: func_8002CA18 probes the leading side during leftward motion; func_8002CB58 does so during rightward motion. Their attribute handlers set temporary left/right contact bits and calculate an X correction. func_8002D490 checks the corrected edge and applies the horizontal snap. The final side probes in func_8002C808 set unk70 |= 2 for left and unk70 |= 1 for right.
+- Landing: Collision detection itself reports ground contact; gameplay turns that into a landing state. player_fall checks PLAYER_COLLIDE_GROUND and calls player_enter_land. player_enter_land resets air_state, clears dash state, and enters the land animation/state unless another action takes priority. See player.c and player_enter.c.
+- Falling: player_check_fall transitions a grounded character to falling when the ground flag is absent, subject to checks for beam-in/out, hurt, ride, and capsule states. player_enter_fall selects the fall animation, resets relevant velocity fields, sets gravity, and changes the player state. See player_check.c and player_enter.c.
+- Movement obstruction: Walking checks use the directional flags to refuse movement into a detected wall. player_check_walk_start and player_check_walk check the flag for the direction held before setting horizontal velocity. Collision correction also constrains a position that has already moved into terrain. See player_check.c.
+
+The attribute switch cases are the confirmed engine classifications. Some values also feed spike and climbable-wall behavior: func_8002D6BC sets wall_climbable for selected wall attributes and handles spike attributes. This is separate from the four directional contact bits.
+
+## Engine-specific and reusable parts
+
+Tied to this codebase and its original engine: the unk structure layout and global scratch values (D_8013B7D8 onward); the tile-map memory symbols (SP_BG_TILEMAP, SP_BG_TILE_PIXELS, SP_BG_TILE_ATTRS); the 16-pixel tile and 256-pixel block lookup scheme; the specific tile attribute values; and the order in which movement, collision resolution, and next-frame state checks occur. These are implementation details to preserve only if the target engine needs equivalent behavior.
+
+General gameplay concepts: a character collision shape, directional contact results, terrain probing, position correction, grounded/falling state transitions, and using wall contact to prevent movement or permit wall actions. Those concepts can inform a native libdragon implementation, but the source does not establish that its PS1-oriented data layout, tile system, or collision algorithm should be copied.
+
+These findings describe the collision code in the PSYZ reference port; they do not prescribe a native N64 collision architecture. No files were modified.
+
+
+# PSYZ port compared with a native libdragon implementation
+
+The repository is a port built from the Mega Man X4 decompilation, PSY-Z’s PlayStation compatibility layer, and libdragon. Its N64-specific code adapts N64 services to the game’s PS1-oriented interfaces. A completely native libdragon implementation would keep the game behavior while replacing those interfaces and their underlying data models.
+
+The distinction matters: a controller mapping or an animation sequence is a gameplay behavior to preserve; a PS1 pad packet, VRAM upload, or SPU voice is an implementation detail.
+
+## Input
+
+PSYZ port. N64 controller input is polled in n64_input.c. That code maps buttons to PS1 pad bits. n64_input_jogo.c packages those bits as a PS1-style input packet for the game. The game then calls player_read_input and player_map_buttons in player_common.c to build held, previous, and newly pressed gameplay inputs. The map function also resolves simultaneous opposing directions.
+
+Preserve. Preserve which actions each control invokes, the distinction between held and newly pressed buttons, and the player’s input rules, including directional conflict handling.
+
+Discard. A native implementation does not need PS1 pad bit definitions, packet format, or PSY-Z’s pad interface.
+
+Native N64 needs. A controller polling layer that provides the game with normalized gameplay actions and tracks held, pressed, and previous states. N64 input can be read directly rather than translated into a PS1 packet first.
+
+## Movement
+
+PSYZ port. Player states in player.c handle idle, walk start, walk, jump, and fall. They call checks such as player_check_walk_start and player_check_walk in player_check.c and move the object with move_object in object_motion.c. Positions and velocities use fixed-point fields. move_with_gravity applies velocity to position, changes velocity by acceleration, and caps downward speed.
+
+Preserve. Preserve the game’s directional response, walking speed and acceleration behavior, jump arc, air steering, gravity, and state transitions. Those are gameplay rules; the current fixed-point representation is one way to implement them.
+
+Discard. Native code need not retain the original object layouts, decompilation-era unk fields, or PS1 engine’s movement helper interfaces.
+
+Native N64 needs. A consistent simulation update that reads normalized input, updates velocity and position, and produces results for collision resolution. The original movement code can serve as behavioral reference, but its data representation does not have to carry over.
+
+## Physics
+
+PSYZ port. Physics parameters are stored in fields such as x_vel, y_vel, unk28, and unk2C. move_with_gravity in object_motion.c applies horizontal acceleration and gravity, with a terminal vertical velocity cap. Other states set or change these fields as they enter jumps, falls, or dashes.
+
+Preserve. Preserve the relative behavior and timing of acceleration, gravity, jumping, and stopping, including the relevant caps and state-dependent changes.
+
+Discard. The field names, fixed-point layout, and any assumptions that come from PS1 object structures can be replaced.
+
+Native N64 needs. A chosen numeric representation and update rate, plus tuning that reproduces the intended movement. The repository’s README describes its current port as keeping gameplay logic at 60 updates per second even where rendering may skip frames; that separation is a useful behavior to retain if the native design also allows rendering load to vary. It is a project-specific stated property, not proof that every original game subsystem is independent of timing. See README.md.
+
+## Collision
+
+PSYZ port. CollisionRelated in collision.c checks the player against tile attributes, corrects position, and writes directional contact flags. Its helpers in 1CF60.c set probe coordinates, sample walls, ground, and ceiling, and finalize contact flags. Gameplay reads those results in later updates: for example, player_check_fall in player_check.c detects loss of ground, while player_fall and player_enter_land handle landing in player.c and player_enter.c.
+
+Preserve. Preserve the effective collision shape, solid and slope behavior, ground/ceiling/wall outcomes, position correction, landing and falling transitions, and any gameplay uses of spikes or climbable walls.
+
+Discard. The original 16-pixel tile and 256-pixel block lookup scheme, PlayStation-oriented tile memory symbols, engine scratch globals, attribute numbers, and collision flags’ exact storage layout are not requirements for a native engine.
+
+Native N64 needs. A terrain representation and collision queries compatible with the native level format, plus a clear order for movement, collision resolution, and state transitions. Directional contact results remain a useful concept, but a native implementation can compute and store them differently. The existing collision routines are reference behavior, not a mandated N64 collision architecture.
+
+## Animation
+
+PSYZ port. Animation data is stored in tables addressed through an animated object. set_animation_frame selects a table and frame; animate_object decrements that frame’s duration and advances by its relative step when the duration expires. These functions are in animation.c. Player states choose animations and advance them: walking and jumping do so in player.c. Animation events are read by state code for gameplay effects, such as the jump sound.
+
+Preserve. Preserve the animation sequences, per-frame timing, looping and transitions, and any event timing that affects gameplay or sound.
+
+Discard. A native system need not use the original packed frame representation, relative-step encoding, or PS1 animation-object layout.
+
+Native N64 needs. An animation representation that maps gameplay states to frames, advances frames according to the intended simulation timing, and exposes timed events. Frame advancement should be coordinated with game updates rather than accidentally tied to how often a sprite is drawn.
+
+## Sprite rendering
+
+PSYZ port. The game’s decompress_player_gfx in animation.c decompresses the current player frame into buffers and queues rectangles to be uploaded with PS1 LoadImage calls. The N64 adaptation has rendering layers in gfx_core.c and n64_gfx.c that translate the game’s PS1-style drawing data to libdragon/RDP operations. The project comments in gfx_core.c describe handling PS1 sprite packets as N64-side rectangles.
+
+Preserve. Preserve sprite appearance, frame-to-graphic selection, palette and transparency behavior, mirroring, layering, and positioning.
+
+Discard. PS1 texture pages, CLUT placement, VRAM coordinates, ordering-table primitives, and the PS1 drawing packet format can be replaced.
+
+Native N64 needs. A renderer built around N64 rendering resources and commands. Sprite assets can be represented in a form suited to that renderer, with explicit rules for palette/color format, transparency, depth/order, and texture residency. The current conversion layer is evidence of what the compatibility port must translate, not a recommended native representation.
+
+## Memory and asset handling
+
+PSYZ port. The game expects data to be loaded through its original asset and graphics paths. The compatibility port and build scripts extract data from the user’s disc into the N64 filesystem; the README identifies mmx4.pak, converted music, and video assets as generated outputs. The current project requires an Expansion Pak according to README.md. Player frame graphics are decompressed into buffers and scheduled for VRAM upload by decompress_player_gfx.
+
+Preserve. Preserve asset identity and lookup, decompression results, cache invalidation when an animation frame changes, and memory lifetime rules that prevent assets from being overwritten while rendering still needs them.
+
+Discard. Native code need not reproduce PS1 VRAM addresses, PS1 load-image queues, or the original disc-sector access model.
+
+Native N64 needs. An asset packaging and loading scheme suited to the target ROM and N64 memory budget, plus explicit management of decompressed or cached textures. The project’s existing ROM filesystem and extraction pipeline provide useful inputs and assets, but they remain part of the compatibility port’s organization. A native renderer should define its own resource format and residency policy rather than depend on PS1 addresses.
+
+## Audio
+
+PSYZ port. Gameplay requests sounds through calls such as func_8001540C in 55C4.c. That code’s PlayStation path consults the original sound archive and controls SPU sequence/voice playback. The current N64 audio layer in n64_audio.c explicitly mirrors PSY-Z SPU state into libdragon’s mixer for sound effects, and uses converted XA music assets. This keeps the emulated game audio state as the source of playback decisions.
+
+Preserve. Preserve which gameplay events trigger sounds, sound priority and overlap behavior, music selection and looping, and synchronization with game events.
+
+Discard. A native implementation need not reproduce SPU registers, voice state, CD/XA sector position, or PSY-Z’s audio callbacks.
+
+Native N64 needs. A native asset and playback system, with defined channels or voices, mixing, priorities, music transitions, and timing. It can use converted or re-authored assets, provided gameplay events still produce the intended audio behavior.
+
+## Cross-system lessons for a native port
+
+- Keep gameplay state and platform services separated: input, movement, collision, animation, rendering, asset loading, and sound should communicate through explicit data and events.
+- Preserve behavior rather than PS1 machinery. Contact results, timed animation events, and action transitions are useful; PS1 packets, VRAM upload calls, and SPU state are not prerequisites.
+- Establish a fixed simulation cadence and let the renderer consume the resulting state. The README’s stated 60 Hz gameplay behavior is a concrete reference point for this project.
+- Treat rendering and audio as N64-native systems with their own memory and timing constraints, rather than as destinations for PS1 data structures.
+- Use the PSYZ port as a behavioral reference. Its N64-specific layers demonstrate the work required to translate a PS1-shaped interface; they do not show that the same architecture should be used in a native implementation.
+
+## How to read the tables
+
+Normal X uses animation table D_80119DF0: player_spawn assigns it when player->unk2 == 0 in player_common.c. The table maps animation IDs to step arrays in player_animations.c.
+
+Each step is {duration, event, relative_step, frame_index}. These are signed 8-bit fields except frame_index, which is unsigned; the layout is defined by union AnimationStep in common.h. I show event values as raw bytes in hex, so for example the signed event -127 is 0x81.
+
+“Step” below means the step’s ordinal position in the animation table, starting at zero. frame_index is the sprite frame identifier. relative_step is the signed number of table entries the animation cursor advances when the duration expires. Durations are in calls to animate_object; they are not necessarily the time a frame remains visible, because gameplay states can change animations before the duration runs out.
+
+## Animation data
+
+Tuples are sprite frame / duration / event / relative step.
+
+| ID | Animation and table | Steps in playback order |
+|---:|---|---|
+| 5 | Idle — D_80119584 | 0: 00 / 11 / 00 / +1; 1: 73 / 13 / 00 / +1; 2: 00 / 11 / 00 / +1; 3: 77 / 13 / 00 / +1; 4: 00 / 11 / 00 / +1; 5: 73 / 13 / 00 / +1; 6: 00 / 11 / 00 / +1; 7: 77 / 13 / 00 / +1; 8: 00 / 11 / 00 / +1; 9: 74 / 4 / 00 / +1; 10: 75 / 5 / 00 / +1; 11: 76 / 4 / 00 / +1; 12: 00 / 11 / 00 / +1; 13: 77 / 13 / 00 / -13 |
+| 6 | Low-health idle — D_801195BC | 0: 7A / 12 / 00 / +1; 1: 78 / 14 / 00 / +1; 2: 7A / 12 / 00 / +1; 3: 7C / 14 / 00 / +1; 4: 7A / 12 / 00 / +1; 5: 78 / 14 / 00 / +1; 6: 7A / 12 / 00 / +1; 7: 7C / 14 / 00 / +1; 8: 7B / 12 / 00 / +1; 9: 79 / 14 / 00 / +1; 10: 7B / 12 / 00 / +1; 11: 7D / 14 / 00 / +1; 12: 7B / 12 / 00 / +1; 13: 79 / 14 / 00 / +1; 14: 7B / 12 / 00 / +1; 15: 7D / 14 / 00 / -15 |
+| 7 | Walk startup — D_801195FC | 0: 01 / 3 / 00 / +1; 1: 03 / 3 / 01 / +1; 2: 03 / 96 / 02 / -1 |
+| 8 | Walking — D_80119608 | 0: 1D / 2 / 00 / +1; 1: 1F / 2 / 01 / +1; 2: 05 / 2 / 02 / +1; 3: 07 / 3 / 03 / +1; 4: 09 / 2 / 04 / +1; 5: 0B / 2 / 05 / +1; 6: 0D / 3 / 06 / +1; 7: 0F / 2 / 07 / +1; 8: 11 / 2 / 08 / +1; 9: 13 / 2 / 09 / +1; 10: 15 / 3 / 0A / +1; 11: 17 / 2 / 0B / +1; 12: 19 / 2 / 0C / +1; 13: 1B / 3 / 0D / -13 |
+| 0x0A | Jump — D_801196C4 | 0: 21 / 2 / 00 / +1; 1: 23 / 4 / 81 / +1; 2: 25 / 6 / 02 / +1; 3: 27 / 96 / 03 / 0 |
+| 0x0B | Fall — D_801196D4 | 0: 29 / 4 / 00 / +1; 1: 2B / 4 / 01 / +1; 2: 2D / 4 / 02 / +1; 3: 2F / 96 / 03 / 0 |
+| 0x10 | Dash — D_80119764 | 0: 01 / 1 / 00 / +1; 1: 03 / 1 / 01 / +1; 2: 43 / 2 / 22 / +1; 3: 45 / 1 / 03 / +1; 4: 45 / 1 / 84 / +1; 5: 47 / 1 / 45 / +1; 6: 4B / 1 / 06 / +1; 7: 49 / 1 / 07 / +1; 8: 47 / 1 / 08 / +1; 9: 4B / 1 / 09 / +1; 10: 49 / 1 / 0A / -2 |
+| 0x11 | Dash ending — D_80119790 | 0: 4D / 3 / 40 / +1; 1: 4F / 2 / 41 / +1; 2: 51 / 7 / C2 / +1; 3: 53 / 5 / 03 / +1; 4: 53 / 96 / 04 / -1 |
+
+These entries and the table’s ID-to-array mapping are in player_animations.c and player_animations.c.
+
+## State selection, advancement, and transitions
+
+- Idle, ID 5 or 6: player_set_idle_animation selects ID 5 when HP is at least one third of maximum, otherwise ID 6 (player_common.c). player_idle calls player_idle_animate, which advances the animation unless another idle action takes priority (player.c, player_special.c). Both tables loop: their final relative steps return the cursor to step 0. Their full stored cycles are 144 and 208 update calls, respectively.
+- Walk startup, ID 7: player_enter_walk_start selects ID 7. player_walk_start advances it and enters ID 8 when the current step has a negative relative step (player_enter.c, player.c). Thus step 2’s stored duration of 96 is a sentinel value, not a 96-update visible hold: the state exits when that step is reached.
+- Walking, ID 8: player_enter_walk selects ID 8; player_walk advances it while directional input remains valid, otherwise enters the standing/idle path (player_enter.c, player.c). The final step loops to step 0, giving a stored cycle of 32 update calls.
+- Jump, ID 0x0A: player_enter_jump selects ID 0x0A; player_jump advances it. When upward velocity reaches zero or less, the state selects the fall animation and changes to PLAYER_FALL (player_enter.c, player.c). The final jump step has relative step 0, so it stays on that step if the gameplay state has not already changed.
+- Fall, ID 0x0B: player_enter_fall selects ID 0x0B. player_fall advances it until ground contact causes player_enter_land (player_enter.c, player.c). Its final relative step is 0, so the table holds the last pose while the character remains in the fall state.
+- Dash, ID 0x10: player_enter_dash selects ID 0x10. player_dash advances the animation before dispatching the dash substate function. Startup and movement handle different event bits; the dash state transitions to dash ending when player_dash_should_end says it should (player_enter.c, player.c). The final relative step -2 points from step 10 back to step 8, forming a three-step tail loop while the dash continues.
+- Dash ending, ID 0x11: player_enter_dash_end selects ID 0x11. player_dash_end advances it and enters idle when it reaches a step with a negative relative step (player_enter.c, player.c). The final step’s duration 96 is therefore also a transition sentinel; it does not mean the state waits 96 updates before ending.
+
+set_animation loads the first step from the chosen animation table; animate_object decrements its duration and follows relative_step when the duration expires (animation.c). Most player states call animate_object once per permitted state update. Actual wall-clock time therefore depends on the game’s update cadence, and state checks can preempt a table’s stored duration.
+
+## Event behavior
+
+Events are state-specific, not a universal animation callback system.
+
+- Idle: all listed event fields are zero. player_idle_animate has no special handling for these entries.
+- Walk startup and walking: the nonzero values are not directly acted on by those state functions. They do serve as selectors for the corresponding shooting animation: func_80038568 uses event & 0x3F as the frame offset when switching to the shooting variant (player_weapon.c). The routine’s exact branch also depends on attack state.
+- Jump: event 0x81 has its high bit checked by player_jump; that handler clears high event bits and plays sound (1, 1). The other listed jump events have no direct handling in player_jump. See player.c.
+- Fall: the listed values are not directly handled by player_fall; func_80038568 can use their low six bits when switching to an attack animation.
+- Dash: event 0x22 contains bit 0x20, which player_dash_start uses to spawn dash sparks. Event 0x84 contains bit 0x80, used to play dash sound (1, 5), enable afterimages, and advance the dash substate. In dash movement, events with bit 0x40 spawn dust. See player.c.
+- Dash ending: event 0xC2 contains bit 0x80, which triggers sound (1, 6) and is cleared by the handler; its remaining 0x40 bit can trigger the dash-end movement logic when the dash timer is zero. Event 0x40 on the first step also participates in that movement logic. The final negative relative step ends the state. See player.c.
+
+The signed event field is sometimes mutated by these handlers. The values in the reference table are the values initialized from the animation data, before a gameplay handler modifies them.
+
+## Animation frame indices and rendered sprites
+
+The table’s frame_index is distinct from the step ordinal. For example, walking step 0 uses sprite frame 0x1D, and later steps use other frame IDs; these IDs are not simply “walk frame 0, walk frame 1,” etc.
+
+For Normal X, player_set_animation resolves the animation table entry and sets graphics metadata. At the end of the gameplay update, decompress_player_gfx uses the current frame_index to look up the compressed graphic, decompresses it when the frame differs from the cached previous index, and schedules the corresponding graphics upload. See player_common.c, object_update.c, and animation.c.
+
+The same frame index also feeds Normal X’s frame-hitbox lookup: player_update_frame_hitbox indexes D_801193F0 with it, then uses the resulting entry to select a hitbox in D_801194F0 (player_common.c). So the animation step selects a frame ID that is meaningful to both the graphics lookup and, for X, the hitbox mapping.
+
+Verified scope: the table values, listed state advancement, event checks, and frame-index lookups above are directly confirmed in source. The intended visual meaning of each numeric sprite frame ID (what pose it depicts) is not established by these tables alone; verifying that would require inspecting the extracted frame graphics.
+  Worked for 4m 27s • 07:47
+
+
