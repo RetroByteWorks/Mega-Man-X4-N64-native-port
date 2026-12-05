@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "profiles": [
+    {
+      "id": "x_normal",
+      "character": "X",
+      "configuration": "normal",
+      "archive": "/home/ricardo/mmx4-disc-research/archives/PL00_U.ARC",
+      "source_animation_table": "D_80119DF0[144]",
+      "renderer": "x_four_subtable_assembly",
+      "arm_type": 0,
+      "arm_clut": "0x7843"
+    },
+    {
+      "id": "x_fourth_armor",
+      "character": "X",
+      "configuration": "fourth_armor",
+      "archive": "/home/ricardo/mmx4-disc-research/archives/PL00_U.ARC",
+      "source_animation_table": "D_80119DF0[144]",
+      "renderer": "x_four_subtable_assembly",
+      "arm_type": 2,
+      "arm_clut": "0x7844"
+    },
+    {
+      "id": "x_alternate_resources",
+      "character": "X",
+      "configuration": "alternate_resources_unclassified",
+      "archive": "/home/ricardo/mmx4-disc-research/extracted/ARC/PL02_U.ARC",
+      "source_animation_table": "D_80119DF0[144] (candidate; resource relationship unverified)",
+      "renderer": "unclassified",
+      "classification": "unclassified; retain archive identity"
+    },
+    {
+      "id": "zero",
+      "character": "Zero",
+      "configuration": "PL01 resources",
+      "archive": "/home/ricardo/mmx4-disc-research/extracted/ARC/PL01_U.ARC",
+      "source_animation_table": "D_8011AFF0[144]",
+      "renderer": "zero_renderer_decompilation_missing",
+      "normal_gfx_resource_slot": 0,
+      "saber_gfx_resource_slot": 1,
+      "saber_animation_selector": "D_8011AF60"
+    }
+  ]
+}
