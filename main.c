@@ -1,0 +1,2705 @@
+#include <libdragon.h>
+#include <stdio.h>
+#include <stdint.h>
+#include "../output/fourth_armor_new_atlas/fourth_armor_atlas_frames.h"
+#include "../output/fourth_armor_pl00_component_atlas_native_20261203/fourth_armor_pl00_component_atlas.h"
+
+// ============================================================================
+// STAGE 1: CONSTANTS, TYPES, AND SPRITE COORDINATE TABLES
+// ============================================================================
+// #define creates named constants so magic numbers aren't scattered through code.
+#define IDLE_FRAME_COUNT 10
+#define WALK_FRAME_COUNT 16
+#define WALK_ANIMATION_STEP_COUNT 16
+#define WALK_START_STEP_COUNT 2
+#define WALK_LOOP_STEP_COUNT 14
+#define NORMAL_X_WALK_SHOOT_FRAME_COUNT 16
+#define NORMAL_X_WALK_SHOOT_START_STEP_COUNT 3
+#define NORMAL_X_WALK_SHOOT_LOOP_STEP_COUNT 14
+#define NORMAL_X_WALK_SHOOT_GRACE_VBLANKS 30
+#define NORMAL_X_WALK_SHEET_WIDTH 214
+#define NORMAL_X_WALK_SHEET_HEIGHT 218
+#define NORMAL_X_WALK_CANVAS_SIZE 60
+#define NORMAL_X_WALK_VISIBLE_LEFT 13
+#define JUMP_FRAME_COUNT 4
+#define FALL_FRAME_COUNT 4
+#define SHOOT_FRAME_COUNT 7
+#define FULL_CHARGE_FRAME_COUNT 7
+#define DASH_FRAME_COUNT 9
+#define ZERO_IDLE_FRAME_COUNT 6
+#define ZERO_IDLE_STEP_COUNT 12
+#define ZERO_MOVEMENT_FRAME_COUNT 32
+#define ZERO_DASH_FRAME_FIRST 44
+#define ZERO_DASH_FRAME_COUNT 9
+#define SHOOT_ATTACK_POSE_TICKS 20
+#define PARTIAL_SHOOT_ATTACK_POSE_TICKS 25
+#define FULL_SHOOT_ATTACK_POSE_TICKS 34
+#define BUSTER_CHARGE_MAX_TICKS 99
+#define BUSTER_CHARGE_PARTIAL_TICKS 25
+#define BUSTER_CHARGE_FULL_TICKS 90
+#define NORMAL_X_PROJECTILE_COUNT 8
+#define NORMAL_X_PROJECTILE_SPEED_PIXELS 4
+#define NORMAL_X_BUSTER_FRAME_COUNT 4
+#define NORMAL_X_BUSTER_FRAME_WIDTH 32
+#define NORMAL_X_BUSTER_FRAME_HEIGHT 32
+// Animation 0x15 uses 0x77, 0x78, 0x79, then 0x7A.  The event on the
+// fourth animation step releases the shot from the muzzle.
+#define NORMAL_X_PROJECTILE_LAUNCH_TICKS 4
+#define IDLE_FRAME_TICKS 8
+#define PHYSICS_ONE 256
+#define JUMP_FALL_ATLAS_SOURCE_Y 548
+// An enum gives human-readable names to small sets of states (0, 1, 2...).
+typedef enum {
+    AIR_ANIMATION_NONE,
+    AIR_ANIMATION_JUMP,
+    AIR_ANIMATION_FALL,
+} AirAnimationState;
+
+typedef enum {
+    DASH_ANIMATION_NONE,
+    DASH_ANIMATION_START,
+    DASH_ANIMATION_LOOP,
+    DASH_ANIMATION_END,
+} DashAnimationState;
+
+typedef enum {
+    CHARACTER_NORMAL_X,
+    CHARACTER_FOURTH_ARMOR,
+    CHARACTER_ZERO,
+} Character;
+
+typedef enum {
+    FOURTH_ANIMATION_IDLE,
+    FOURTH_ANIMATION_WALK,
+    FOURTH_ANIMATION_JUMP,
+    FOURTH_ANIMATION_FALL,
+    FOURTH_ANIMATION_DASH,
+    FOURTH_ANIMATION_DASH_END,
+} FourthArmorAnimation;
+
+// A struct groups related variables together into one single record.
+typedef struct {
+    int x;
+    int y;
+    int width;
+    int height;
+} SpriteRect;
+
+typedef struct {
+    int active;
+    int launched;
+    int launch_ticks;
+    int animation_frame;
+    int facing_left;
+    int muzzle_x;
+    int muzzle_y;
+    int x_fp;
+    int y_fp;
+    int velocity_x_fp;
+} NormalXBusterProjectile;
+
+typedef struct {
+    int source_frame;
+    int left_x;
+    int right_x;
+    int y;
+} NormalXBusterMuzzleOffset;
+
+// D_8011B230 supplies (-21,-9) for the PS1 basic-shot frames 0x55, 0x56,
+// 0x55, 0x57, and 0x5C.  These native values are the measured cannon-tip
+// pixels in the tight shooting-pose crops, relative to the native player
+// canvas (P=player_x, Q=player_y).  The right values are the mirrored tip;
+// keeping both values avoids deriving a second anchor from the projectile.
+static const NormalXBusterMuzzleOffset normal_x_buster_muzzle_offsets[] = {
+    { 0x55,  4, 43, 17 },
+    { 0x56,  3, 43, 17 },
+    { 0x55,  4, 43, 17 },
+    { 0x57,  5, 42, 15 },
+    { 0x5C,  7, 40, 17 },
+};
+
+// The cleaned 32x32 projectile frames have these measured cannon-facing
+// edges: frame 0x77 starts at x=2 (or x=29 after mirroring), while frames
+// 0x78-0x7A start at x=1 (or x=30 after mirroring).  These are artwork
+// bounds, not gameplay movement constants.
+static const int normal_x_buster_art_front_x_right[] = { 2, 1, 1, 1 };
+static const int normal_x_buster_art_front_x_left[] = { 29, 30, 30, 30 };
+#define NORMAL_X_BUSTER_ART_CENTER_Y 19
+static const int normal_x_buster_art_center_y[] = { 19, 19, 19, 16 };
+
+typedef struct {
+    SpriteRect rect;
+    int origin_x;
+    int origin_y;
+} ChargedShotFrame;
+
+typedef struct {
+    uint8_t tile_index;
+    int8_t dx;
+    int8_t dy;
+    uint8_t flags;
+    uint8_t draw_order;
+    uint16_t clut;
+    const char *path;
+    sprite_t *sprite;
+} FourthBusterPiece;
+
+typedef struct {
+    int frame_id;
+    int piece_count;
+    FourthBusterPiece pieces[3];
+} FourthBusterFrame;
+
+typedef struct {
+    int frame_id;
+    int width;
+    int height;
+    int origin_x;
+    int origin_y;
+    int mirror_origin_x;
+    const char *before_path;
+    const char *after_path;
+    sprite_t *before_sprite;
+    sprite_t *after_sprite;
+} FourthBusterLayerFrame;
+
+// PL00 subtable 7 metadata; original offsets and piece order are unchanged.
+static FourthBusterFrame fourth_buster_frames[] = {
+    { 85, 2, { { 9,-27,-17,0,6,0x7844,"rom:/X/Fourth Armor/Buster debug/frame_85_piece_00.sprite",NULL }, { 10,-11,-17,0,7,0x7844,"rom:/X/Fourth Armor/Buster debug/frame_85_piece_01.sprite",NULL } } },
+    { 86, 2, { { 9,-27,-17,0,6,0x7844,"rom:/X/Fourth Armor/Buster debug/frame_86_piece_00.sprite",NULL }, { 10,-11,-17,0,7,0x7844,"rom:/X/Fourth Armor/Buster debug/frame_86_piece_01.sprite",NULL } } },
+    { 87, 2, { { 9,-26,-17,0,6,0x7844,"rom:/X/Fourth Armor/Buster debug/frame_87_piece_00.sprite",NULL }, { 10,-10,-17,0,7,0x7844,"rom:/X/Fourth Armor/Buster debug/frame_87_piece_01.sprite",NULL } } },
+    { 88, 1, { { 12,6,-28,0,6,0x7844,"rom:/X/Fourth Armor/Buster debug/frame_88_piece_00.sprite",NULL } } },
+    { 89, 1, { { 12,7,-28,0,6,0x7844,"rom:/X/Fourth Armor/Buster debug/frame_89_piece_00.sprite",NULL } } },
+    { 90, 2, { { 11,-10,-33,0,6,0x7844,"rom:/X/Fourth Armor/Buster debug/frame_90_piece_00.sprite",NULL }, { 12,-10,-17,0,7,0x7844,"rom:/X/Fourth Armor/Buster debug/frame_90_piece_01.sprite",NULL } } },
+    { 91, 2, { { 11,-13,-15,0,6,0x7844,"rom:/X/Fourth Armor/Buster debug/frame_91_piece_00.sprite",NULL }, { 10,-21,-23,0,7,0x7844,"rom:/X/Fourth Armor/Buster debug/frame_91_piece_01.sprite",NULL } } },
+    { 92, 3, { { 8,-20,-15,0,6,0x7844,"rom:/X/Fourth Armor/Buster debug/frame_92_piece_00.sprite",NULL }, { 9,-4,-15,0,7,0x7844,"rom:/X/Fourth Armor/Buster debug/frame_92_piece_01.sprite",NULL }, { 10,-4,1,0,8,0x7844,"rom:/X/Fourth Armor/Buster debug/frame_92_piece_02.sprite",NULL } } },
+};
+
+// Full-canvas base layers retain the shared PL00 origin. They are submitted
+// around the independent subtable 7 Buster: subtable 8/5, then 7, then 6.
+static FourthBusterLayerFrame fourth_buster_layer_frames[] = {
+    { 85,48,48,27,25,1,"rom:/X/Fourth Armor/Buster layers/frame_85_before.sprite","rom:/X/Fourth Armor/Buster layers/frame_85_after.sprite",NULL,NULL },
+    { 86,48,48,27,25,1,"rom:/X/Fourth Armor/Buster layers/frame_86_before.sprite","rom:/X/Fourth Armor/Buster layers/frame_86_after.sprite",NULL,NULL },
+    { 87,48,48,27,25,1,"rom:/X/Fourth Armor/Buster layers/frame_87_before.sprite","rom:/X/Fourth Armor/Buster layers/frame_87_after.sprite",NULL,NULL },
+    { 88,49,51,26,28,1,"rom:/X/Fourth Armor/Buster layers/frame_88_before.sprite","rom:/X/Fourth Armor/Buster layers/frame_88_after.sprite",NULL,NULL },
+    { 89,49,51,25,28,1,"rom:/X/Fourth Armor/Buster layers/frame_89_before.sprite","rom:/X/Fourth Armor/Buster layers/frame_89_after.sprite",NULL,NULL },
+    { 90,48,56,26,33,1,"rom:/X/Fourth Armor/Buster layers/frame_90_before.sprite","rom:/X/Fourth Armor/Buster layers/frame_90_after.sprite",NULL,NULL },
+    { 91,48,48,26,25,1,"rom:/X/Fourth Armor/Buster layers/frame_91_before.sprite","rom:/X/Fourth Armor/Buster layers/frame_91_after.sprite",NULL,NULL },
+    { 92,48,48,26,25,1,"rom:/X/Fourth Armor/Buster layers/frame_92_before.sprite","rom:/X/Fourth Armor/Buster layers/frame_92_after.sprite",NULL,NULL },
+};
+
+// Tracks which optional Fourth Armor overlays are currently active
+// (0 = off, 1 = on). These flags are intentionally independent. They only
+// affect draw_fourth_armor_overlays(); the complete Fourth Armor atlas and
+// complete shooting-pose branches remain separate rendering paths.
+typedef struct {
+    int head;
+    int body;
+    int arm;
+    int leg;
+} FourthArmorFlags;
+
+// display_show presents queued buffers on VI interrupts. Count those VBlanks
+// so walking animation time follows display refreshes instead of loop speed.
+static volatile uint32_t display_vblank_count;
+
+static void count_display_vblank(void) {
+    display_vblank_count++;
+}
+
+static const NormalXBusterMuzzleOffset *normal_x_buster_muzzle_offset(
+    int shoot_step)
+{
+    int index = shoot_step;
+    if (index < 0) index = 0;
+    if (index >= (int)(sizeof(normal_x_buster_muzzle_offsets) /
+                       sizeof(normal_x_buster_muzzle_offsets[0]))) {
+        index = (int)(sizeof(normal_x_buster_muzzle_offsets) /
+                      sizeof(normal_x_buster_muzzle_offsets[0])) - 1;
+    }
+    return &normal_x_buster_muzzle_offsets[index];
+}
+
+static void normal_x_projectile_place_at_muzzle(
+    NormalXBusterProjectile *projectile,
+    int player_x_fp, int player_y_fp,
+    int facing_left)
+{
+    int animation_frame = projectile->animation_frame;
+    if (animation_frame < 0 || animation_frame >= 4) {
+        animation_frame = 0;
+    }
+    int projectile_front_x = facing_left
+        ? normal_x_buster_art_front_x_left[animation_frame]
+        : normal_x_buster_art_front_x_right[animation_frame];
+    projectile->x_fp = player_x_fp +
+        (projectile->muzzle_x - projectile_front_x) * PHYSICS_ONE;
+    projectile->y_fp = player_y_fp +
+        (projectile->muzzle_y - NORMAL_X_BUSTER_ART_CENTER_Y) * PHYSICS_ONE;
+}
+
+static int spawn_normal_x_projectile(
+    NormalXBusterProjectile *projectiles,
+    int player_x_fp, int player_y_fp,
+    int shoot_step, int facing_left, int walking_shooting)
+{
+    for (int i = 0; i < NORMAL_X_PROJECTILE_COUNT; i++) {
+        NormalXBusterProjectile *projectile = &projectiles[i];
+        if (projectile->active) {
+            continue;
+        }
+
+        projectile->active = 1;
+        projectile->launched = 0;
+        projectile->launch_ticks = 0;
+        projectile->animation_frame = 0;
+        projectile->facing_left = facing_left;
+        const NormalXBusterMuzzleOffset *offset =
+            normal_x_buster_muzzle_offset(shoot_step);
+        projectile->muzzle_x = facing_left ? offset->left_x : offset->right_x;
+        projectile->muzzle_y = walking_shooting ? 12 : offset->y;
+        projectile->velocity_x_fp = (facing_left ? -1 : 1) *
+            NORMAL_X_PROJECTILE_SPEED_PIXELS * PHYSICS_ONE;
+        normal_x_projectile_place_at_muzzle(
+            projectile, player_x_fp, player_y_fp,
+            facing_left);
+        return 1;
+    }
+    return 0;
+}
+
+static void update_normal_x_projectiles(
+    NormalXBusterProjectile *projectiles, uint32_t elapsed_vblanks,
+    int player_x_fp, int player_y_fp)
+{
+    if (elapsed_vblanks == 0) {
+        return;
+    }
+
+    for (int i = 0; i < NORMAL_X_PROJECTILE_COUNT; i++) {
+        NormalXBusterProjectile *projectile = &projectiles[i];
+        if (!projectile->active) {
+            continue;
+        }
+
+        if (!projectile->launched) {
+            projectile->launch_ticks += (int)elapsed_vblanks;
+            if (projectile->launch_ticks < 2) {
+                projectile->animation_frame = 0;
+            } else if (projectile->launch_ticks < 3) {
+                projectile->animation_frame = 1;
+            } else {
+                // Animation steps 2 and 3 both use source frame 0x79.  The
+                // event on step 3 releases the shot, but 0x7A is not shown
+                // until the next update when independent motion begins.
+                projectile->animation_frame = 2;
+                if (projectile->launch_ticks >= NORMAL_X_PROJECTILE_LAUNCH_TICKS) {
+                    projectile->launched = 1;
+                }
+            }
+            normal_x_projectile_place_at_muzzle(
+                projectile, player_x_fp, player_y_fp,
+                projectile->facing_left);
+            continue;
+        }
+
+        projectile->animation_frame = 3;
+        projectile->x_fp += projectile->velocity_x_fp * (int)elapsed_vblanks;
+        int x = projectile->x_fp / PHYSICS_ONE;
+        if (x + NORMAL_X_BUSTER_FRAME_WIDTH < 0 || x > 320) {
+            projectile->active = 0;
+        }
+    }
+}
+
+static void draw_normal_x_projectiles(
+    const NormalXBusterProjectile *projectiles,
+    sprite_t *const *buster_frames)
+{
+    rdpq_set_mode_standard();
+    rdpq_mode_alphacompare(1);
+    for (int i = 0; i < NORMAL_X_PROJECTILE_COUNT; i++) {
+        const NormalXBusterProjectile *projectile = &projectiles[i];
+        sprite_t *frame;
+        if (!projectile->active) {
+            continue;
+        }
+        frame = buster_frames[projectile->animation_frame];
+        if (!frame) {
+            continue;
+        }
+        // Frame 0x7A's extracted artwork is three pixels higher within its
+        // 32x32 canvas.  Keep its visible center on the same muzzle anchor;
+        // this changes only the render offset, not projectile movement.
+        int frame_y = normal_x_buster_art_center_y[projectile->animation_frame];
+        rdpq_sprite_blit(frame, projectile->x_fp / PHYSICS_ONE,
+                         projectile->y_fp / PHYSICS_ONE +
+                             NORMAL_X_BUSTER_ART_CENTER_Y - frame_y,
+                         &(rdpq_blitparms_t){
+                             .flip_x = projectile->facing_left,
+                         });
+    }
+}
+
+// Visible-pixel bounds for each pose in assets/X/idle/idle sheet/X idle.png.
+static const SpriteRect idle_frame_rects[IDLE_FRAME_COUNT] = {
+    {   0, 2, 35, 45 },
+    {  49, 3, 35, 44 },
+    {  98, 2, 35, 45 },
+    { 147, 1, 35, 46 },
+    { 198, 2, 35, 45 },
+    { 247, 3, 35, 44 },
+    { 296, 3, 35, 44 },
+    { 345, 3, 35, 44 },
+    { 394, 2, 35, 45 },
+    { 443, 1, 35, 46 },
+};
+
+// Legacy walk-atlas crops retained as a fallback if the dash atlas is missing.
+static const SpriteRect walk_frame_rects[WALK_FRAME_COUNT] = {
+    {   1, 6, 33, 45 },
+    {  51, 5, 31, 46 },
+    {  85, 4, 32, 46 },
+    { 119, 0, 40, 49 },
+    { 168, 6, 48, 43 },
+    { 267, 6, 39, 44 },
+    { 267, 6, 39, 44 },
+    { 341, 4, 27, 46 },
+    { 372, 4, 35, 45 },
+    { 409, 5, 40, 45 },
+    { 453, 6, 42, 44 },
+    { 505, 7, 42, 44 },
+    { 566, 6, 38, 45 },
+    { 611, 5, 32, 46 },
+    { 654, 4, 27, 47 },
+};
+
+// Tight alpha bounds in the row-major 3x3 Normal X dash atlas.
+static const SpriteRect dash_frame_rects[DASH_FRAME_COUNT] = {
+    { 15,  18, 34, 42 }, { 72,  24, 47, 36 }, { 133, 29, 53, 31 },
+    {  5,  93, 53, 31 }, { 67,  93, 57, 31 }, { 141, 81, 38, 43 },
+    { 17, 144, 30, 44 }, { 75, 145, 41, 43 }, { 143,145, 34, 43 },
+};
+
+// PS1 animation 0x10's available atlas startup poses: frames 67, 69, 69.
+static const int dash_start_frames[] = { 0, 1, 1 };
+static const int dash_start_durations[] = { 2, 1, 1 };
+static const int dash_loop_frames[] = { 2, 4, 3 };
+static const int dash_loop_durations[] = { 1, 1, 1 };
+// PS1 animation 0x11 dash-end frames 77,79,81,83.
+static const int dash_end_frames[] = { 5, 6, 7, 8 };
+static const int dash_end_durations[] = { 3, 2, 7, 5 };
+#define DASH_START_LEN ((int)(sizeof(dash_start_frames) / sizeof(dash_start_frames[0])))
+#define DASH_LOOP_LEN ((int)(sizeof(dash_loop_frames) / sizeof(dash_loop_frames[0])))
+#define DASH_END_LEN ((int)(sizeof(dash_end_frames) / sizeof(dash_end_frames[0])))
+
+static const int walk_frame_sequence[WALK_ANIMATION_STEP_COUNT] = {
+    0, 1, 2, 3, 4, 5, 6, 7,
+    8, 9, 10, 11, 12, 13, 14, 15
+};
+
+static const int walk_frame_durations[WALK_ANIMATION_STEP_COUNT] = {
+    2, 2,                 // Experimental starting poses
+    2, 2, 2, 3, 2, 2, 3, // PS1 walking loop
+    2, 2, 2, 3, 2, 2, 3
+};
+
+// Tight alpha bounds for sheet poses 3-16, preserving the existing PS1 order.
+// The source sheet is a 4x4 grid with 54x55 cell pitch; the pose 4 rect also
+// retains its isolated source pixel above the character.
+static const SpriteRect normal_x_walk_sheet_rects[WALK_ANIMATION_STEP_COUNT] = {
+    {   0,   0, 32, 46 }, // frame 0
+    {  54,   0, 32, 46 }, // frame 1
+    { 108,   0, 32, 46 }, // frame 2
+    { 162,   0, 40, 49 }, // frame 3
+    {   0,  55, 48, 43 }, // frame 4
+    {  54,  55, 48, 43 }, // frame 5
+    { 108,  55, 39, 44 }, // frame 6
+    { 162,  55, 30, 45 }, // frame 7
+    {   0, 110, 27, 46 }, // frame 8
+    {  54, 110, 35, 45 }, // frame 9
+    { 108, 110, 40, 45 }, // frame 10
+    { 162, 110, 42, 44 }, // frame 11
+    {   0, 165, 42, 44 }, // frame 12
+    {  54, 165, 38, 45 }, // frame 13
+    { 108, 165, 32, 46 }, // frame 14
+    { 162, 165, 27, 47 }, // frame 15
+};
+
+// Normal X PS1 walking-while-shooting frames.  The frame IDs are kept
+// explicit because they are PS1 AnimationStep frame IDs, not local pose
+// indices.  The startup's final frame-004 entry is a terminal transition
+// marker, not an additional visible hold.
+static const int normal_x_walk_shoot_source_frame_ids[
+    NORMAL_X_WALK_SHOOT_FRAME_COUNT
+] = {
+    2, 4, 6, 8, 10, 12, 14, 16,
+    18, 20, 22, 24, 26, 28, 30, 32,
+};
+// Crop bounds measured from the RGBA source copies.  These are kept separate
+// from the player anchor because the extracted sprites retain frame-specific
+// transparent margins.
+static const SpriteRect normal_x_walk_shoot_visible_rects[
+    NORMAL_X_WALK_SHOOT_FRAME_COUNT
+] = {
+    { 0, 3, 45, 45 },  // 002
+    { 0, 2, 44, 46 },  // 004
+    { 1, 2, 54, 43 },  // 006
+    { 0, 3, 53, 43 },  // 008
+    { 0, 1, 48, 44 },  // 010
+    { 0, 0, 43, 45 },  // 012
+    { 1, 1, 39, 46 },  // 014
+    { 0, 1, 46, 45 },  // 016
+    { 0, 0, 49, 45 },  // 018
+    { 0, 4, 53, 44 },  // 020
+    { 0, 1, 52, 44 },  // 022
+    { 0, 1, 50, 45 },  // 024
+    { 0, 1, 44, 46 },  // 026
+    { 0, 1, 41, 47 },  // 028
+    { 1, 1, 45, 46 },  // 030
+    { 3, 1, 50, 44 },  // 032
+};
+// Provisional torso-proxy anchors measured from the existing organized PNG
+// artwork. Values are relative to player_x/player_y and intentionally do not
+// depend on each frame's alpha bounds.
+static const int normal_x_walk_shoot_anchor_x[
+    NORMAL_X_WALK_SHOOT_FRAME_COUNT
+] = {
+    2,  2,  0,  2,  1,  2,  1, -1,
+   -1,  0, -1, -1,  0,  0,  0, -4,
+};
+static const int normal_x_walk_shoot_anchor_y[
+    NORMAL_X_WALK_SHOOT_FRAME_COUNT
+] = {
+   -1, -1, -2, -2, -2,  2,  2,  0,
+    2,  0,  1,  1,  3,  0, -1, -2,
+};
+static const int normal_x_walk_shoot_start_frame_indices[3] = { 0, 1, 1 };
+static const int normal_x_walk_shoot_start_durations[3] = { 3, 3, 96 };
+static const int normal_x_walk_shoot_loop_frame_indices[14] = {
+    14, 15, 2, 3, 4, 5, 6,
+    7,  8,  9, 10, 11, 12, 13,
+};
+static const int normal_x_walk_shoot_loop_durations[14] = {
+    2, 2, 2, 3, 2, 2, 3,
+    2, 2, 2, 3, 2, 2, 3,
+};
+
+// Coordinates refer to assets/MMX4 X.png; subtract JUMP_FALL_ATLAS_SOURCE_Y
+// when blitting from the cropped runtime atlas.
+static const SpriteRect jump_frame_rects[JUMP_FRAME_COUNT] = {
+    {   4, 572, 25, 48 },
+    {  39, 565, 23, 51 },
+    {  81, 565, 23, 53 },
+    { 124, 561, 23, 57 },
+};
+
+static const SpriteRect fall_frame_rects[FALL_FRAME_COUNT] = {
+    { 157, 556, 27, 53 },
+    { 197, 557, 34, 50 },
+    { 236, 565, 32, 52 },
+    { 277, 566, 29, 54 },
+};
+
+// Visible-pixel bounds from the seven poses in the Normal X idle-shoot sheet.
+// The sheet lays poses 1-4 across the top, then poses 7-5 across the bottom.
+static const SpriteRect shoot_frame_rects[SHOOT_FRAME_COUNT] = {
+    {  15, 15, 34, 45 }, // idle_01
+    {  77, 16, 38, 44 }, // idle_02
+    { 139, 16, 41, 44 }, // idle_03
+    { 204, 16, 40, 44 }, // idle_04
+    { 143, 79, 34, 45 }, // idle_07
+    {  77, 80, 38, 44 }, // idle_06
+    {  11, 80, 41, 44 }, // idle_05
+};
+
+// PS1 Normal X buster animation 0x58: frames 0x55, 0x56, 0x55, 0x57, 0x5C.
+// The atlas cells map those poses to idle_04, idle_03, idle_04, idle_02, idle_01.
+static const int shoot_seq[] = { 3, 2, 3, 1, 0 };
+static const int shoot_seq_ticks[] = { 2, 4, 6, 4, 96 };
+static const int partial_shoot_seq_ticks[] = { 2, 3, 12, 4, 96 };
+static const int full_shoot_seq_ticks[] = { 2, 5, 3, 8, 7, 5, 96 };
+// Partial follows the five-step Normal X shot sequence. Full follows the
+// seven-step PS1 animation 0x5B using the prepared sheet's crop anchors.
+static const int partial_shoot_frame_indices[5] = { 3, 2, 3, 1, 0 };
+// PS1 Normal X animation 0x5B mapped by pose to cells in the prepared 4x4
+// full-charge sheet. Each 48x48 cell uses a centered bottom origin.
+static const ChargedShotFrame full_shoot_frames[FULL_CHARGE_FRAME_COUNT] = {
+    { {   0,  0, 48, 48 }, 24, 48 }, // frame 85: cell 0
+    { {  48,  0, 48, 48 }, 24, 48 }, // frame 86: cell 1
+    { { 144, 48, 48, 48 }, 24, 48 }, // frame 88: cell 7
+    { {   0, 96, 48, 48 }, 24, 48 }, // frame 89: cell 8
+    { {  48, 96, 48, 48 }, 24, 48 }, // frame 90: cell 9
+    { {  96, 96, 48, 48 }, 24, 48 }, // frame 91: cell 10
+    { { 144, 96, 48, 48 }, 24, 48 }, // frame 92: cell 11
+};
+#define SHOOT_SEQ_LEN ((int)(sizeof(shoot_seq) / sizeof(shoot_seq[0])))
+
+// Zero PS1 animation 0x00 (D_8011A2F8); step 11 loops to step 1.
+static const int zero_idle_frame_indices[ZERO_IDLE_STEP_COUNT] = {
+    0, 1, 2, 3, 0, 1, 2, 3, 0, 4, 5, 4,
+};
+static const int zero_idle_frame_durations[ZERO_IDLE_STEP_COUNT] = {
+    21, 12, 42, 12, 54, 12, 42, 12, 24, 3, 3, 3,
+};
+
+// PL01 animation IDs and durations from output/character_asset_extraction.
+// Negative relative_step terminal rows are state transitions, not visible holds.
+static const int zero_walk_start_frames[] = { 3, 4 };
+static const int zero_walk_start_durations[] = { 3, 3 };
+static const int zero_walk_frames[] = { 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
+static const int zero_walk_durations[] = { 2, 3, 2, 2, 2, 3, 2, 2, 3, 2, 2, 2, 3, 2 };
+static const int zero_jump_frames[] = { 21, 22, 23, 22, 23 };
+static const int zero_jump_durations[] = { 1, 4, 3, 4, 3 };
+static const int zero_fall_frames[] = { 24, 25, 26, 27, 28, 29, 30, 31, 32 };
+static const int zero_fall_durations[] = { 3, 3, 3, 3, 3, 4, 3, 4, 3 };
+static const int zero_land_frames[] = { 33, 34 };
+static const int zero_land_durations[] = { 4, 5 };
+static const int zero_settle_frames[] = { 5, 6 };
+static const int zero_settle_durations[] = { 4, 4 };
+
+// Zero PS1 ground dash animations 0x10 and 0x11 (D_8011A454/ D_8011A480).
+static const int zero_dash_start_loop_frames[] = {
+    3, 4, 44, 45, 45, 46, 47, 48, 46, 47, 48,
+};
+static const int zero_dash_start_loop_durations[] = {
+    1, 1, 2, 1, 1, 2, 2, 2, 2, 2, 2,
+};
+static const int zero_dash_end_frames[] = { 49, 50, 51, 52 };
+static const int zero_dash_end_durations[] = { 3, 2, 7, 5 };
+
+typedef struct {
+    int min_x;
+    int min_y;
+    int max_x;
+    int max_y;
+} ZeroDashFrameBounds;
+
+// PS1-relative canvas_bounds for extracted frames 44-52. The player anchor
+// convention is (24,40) on Zero's existing 64x64 movement canvas.
+static const ZeroDashFrameBounds zero_dash_frame_bounds[] = {
+    {-20, -24, 28, 28}, {-33, -32, 31, 32}, {-32, -26, 32, 26},
+    {-32, -26, 32, 26}, {-32, -26, 32, 26}, {-20, -24, 28, 24},
+    {-26, -24, 22, 24}, {-23, -22, 25, 26}, {-24, -22, 24, 26},
+};
+
+static void zero_animation_sequence(int animation_id, const int **frames,
+                                   const int **durations, int *count) {
+    switch (animation_id) {
+        case 0x07: *frames = zero_walk_start_frames; *durations = zero_walk_start_durations; *count = 2; break;
+        case 0x08: *frames = zero_walk_frames; *durations = zero_walk_durations; *count = 14; break;
+        case 0x0A: *frames = zero_jump_frames; *durations = zero_jump_durations; *count = 5; break;
+        case 0x0B: *frames = zero_fall_frames; *durations = zero_fall_durations; *count = 9; break;
+        case 0x0C: *frames = zero_land_frames; *durations = zero_land_durations; *count = 2; break;
+        case 0x09: *frames = zero_settle_frames; *durations = zero_settle_durations; *count = 2; break;
+        default: *frames = NULL; *durations = NULL; *count = 0; break;
+    }
+}
+
+#define ZERO_SABER_ANIMATION_COUNT 3
+#define ZERO_SABER_MAX_PLAYER_STEPS 19
+#define ZERO_SABER_MAX_WEAPON_STEPS 13
+#define ZERO_SABER_CANVAS_WIDTH 256
+#define ZERO_SABER_CANVAS_HEIGHT 96
+#define ZERO_SABER_CANVAS_ORIGIN_X 128
+#define ZERO_SABER_CANVAS_ORIGIN_Y 40
+#define ZERO_SABER_BASE_CANVAS_ORIGIN_X 24
+
+static const int zero_saber_animation_ids[ZERO_SABER_ANIMATION_COUNT] = {
+    0x58, 0x59, 0x5A,
+};
+static const int zero_saber_player_step_counts[ZERO_SABER_ANIMATION_COUNT] = {
+    18, 17, 19,
+};
+static const int zero_saber_weapon_animation_ids[ZERO_SABER_ANIMATION_COUNT] = {
+    0x70, 0x71, 0x72,
+};
+static const int zero_saber_weapon_step_counts[ZERO_SABER_ANIMATION_COUNT] = {
+    10, 12, 13,
+};
+
+// PL01 D_8011A898, D_8011A8E0, and D_8011A924.
+static const int zero_saber_58_durations[18] = {
+    1, 1, 1, 1, 1, 1, 2, 2, 2, 3, 4, 2, 2, 2, 4, 6, 4, 96,
+};
+static const uint8_t zero_saber_58_events[18] = {
+    0, 0, 0x80, 0, 0, 0, 0, 0x20, 0x20, 0x20, 0x20, 0,
+    0x40, 0x40, 0x40, 0x40, 0x40, 0x40,
+};
+static const int zero_saber_59_durations[17] = {
+    2, 1, 2, 2, 1, 2, 2, 2, 2, 3, 4, 2, 2, 4, 6, 4, 96,
+};
+static const uint8_t zero_saber_59_events[17] = {
+    0, 0, 0, 0, 0, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0,
+    0x40, 0x40, 0x40, 0x40, 0x40,
+};
+static const int zero_saber_5a_durations[19] = {
+    1, 1, 1, 1, 2, 1, 1, 1, 2, 2, 3, 4, 6, 4, 2, 4, 6, 4, 96,
+};
+static const uint8_t zero_saber_5a_events[19] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x40, 0x40,
+    0x40, 0x40, 0x40,
+};
+static const int zero_saber_weapon_70_durations[10] = {
+    1, 1, 1, 1, 2, 2, 2, 3, 4, 96,
+};
+static const int zero_saber_weapon_71_durations[12] = {
+    2, 1, 2, 2, 1, 2, 2, 2, 2, 3, 4, 96,
+};
+static const int zero_saber_weapon_72_durations[13] = {
+    1, 1, 1, 1, 2, 1, 1, 1, 2, 2, 3, 4, 96,
+};
+
+static void zero_saber_player_timing(int animation_index, const int **durations,
+                                     const uint8_t **events, int *count) {
+    switch (animation_index) {
+        case 0: *durations = zero_saber_58_durations; *events = zero_saber_58_events; *count = 18; break;
+        case 1: *durations = zero_saber_59_durations; *events = zero_saber_59_events; *count = 17; break;
+        default: *durations = zero_saber_5a_durations; *events = zero_saber_5a_events; *count = 19; break;
+    }
+}
+
+static void zero_saber_weapon_timing(int animation_index, const int **durations,
+                                     int *count) {
+    switch (animation_index) {
+        case 0: *durations = zero_saber_weapon_70_durations; *count = 10; break;
+        case 1: *durations = zero_saber_weapon_71_durations; *count = 12; break;
+        default: *durations = zero_saber_weapon_72_durations; *count = 13; break;
+    }
+}
+
+static const int jump_frame_durations[JUMP_FRAME_COUNT] = { 2, 4, 6, 96 };
+static const int fall_frame_durations[FALL_FRAME_COUNT] = { 4, 4, 4, 96 };
+
+// Fourth Armor frame indices and durations come from the generated atlas manifest.
+// Missing standard-idle poses 10 and 11 and dash poses 58, 59, 61, and 62 are
+// deliberately excluded from the runtime sequences. Entry 9 (legacy frame 116)
+// remains skipped in the current runtime sequence.
+static const int fourth_idle_frames[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13 };
+// Steps 10 and 11 are missing. Keep their 5+4 source ticks on the last
+// available blink pose instead of shortening the idle loop by nine ticks.
+static const int fourth_idle_durations[] = { 11, 13, 11, 13, 11, 13, 11, 13, 11, 11, 13 };
+static const int fourth_walk_frames[] = {
+    30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
+};
+static const int fourth_walk_durations[] = { 2, 2, 2, 3, 2, 2, 3, 2, 2, 2, 3, 2, 2, 3 };
+static const int fourth_jump_frames[] = { 44, 45, 46, 47 };
+static const int fourth_jump_durations[] = { 2, 4, 6, 96 };
+static const int fourth_fall_frames[] = { 48, 49, 50, 51 };
+static const int fourth_fall_durations[] = { 4, 4, 4, 96 };
+static const int fourth_dash_start_frames[] = { 52, 53, 54, 55, 56, 57 };
+static const int fourth_dash_start_durations[] = { 1, 1, 2, 1, 1, 1 };
+static const int fourth_dash_loop_frames[] = { 54, 55, 56, 57 };
+static const int fourth_dash_loop_durations[] = { 2, 1, 1, 1 };
+static const int fourth_dash_end_frames[] = { 63, 64, 65, 66, 67 };
+static const int fourth_dash_end_durations[] = { 3, 2, 7, 5, 96 };
+// Fourth Armor Buster sequences use the existing manifest's global step IDs.
+static const int fourth_buster_58_frames[] = { 68, 69, 70, 71, 72 };
+static const int fourth_buster_58_durations[] = { 2, 4, 6, 4, 96 };
+static const int fourth_buster_5a_frames[] = { 76, 77, 78, 79, 80 };
+static const int fourth_buster_5a_durations[] = { 2, 3, 12, 4, 96 };
+static const int fourth_buster_5b_frames[] = { 81, 82, 83, 84, 85, 86, 87 };
+static const int fourth_buster_5b_durations[] = { 2, 5, 3, 8, 7, 5, 96 };
+static const int fourth_buster_58_source_frames[] = { 85, 86, 85, 87, 92 };
+static const int fourth_buster_5a_source_frames[] = { 85, 86, 85, 87, 92 };
+static const int fourth_buster_5b_source_frames[] = { 85, 86, 88, 89, 90, 91, 92 };
+
+// The native shooting canvases use a shared PS1 player anchor at X=27 in the
+// standard pose. Keep that world anchor fixed while allowing each frame's
+// native height and vertical origin to animate normally.
+#define FOURTH_SHOOTING_ANCHOR_X 27
+
+static int fourth_shooting_origin_x(int canvas_width, int flip_x)
+{
+    return flip_x ? canvas_width - FOURTH_SHOOTING_ANCHOR_X
+                  : FOURTH_SHOOTING_ANCHOR_X;
+}
+
+// Supplied Fourth Armor shooting canvases. These are complete pose images,
+// separate from Normal X assets and from the legacy split Buster components.
+// The atlas frame table below supplies the original canvas dimensions/origin.
+static sprite_t *fourth_buster_58_shooting_sprites[5];
+static sprite_t *fourth_buster_5a_shooting_sprites[5];
+static sprite_t *fourth_buster_5b_shooting_sprites[7];
+
+static sprite_t *fourth_buster_shooting_sprite(int animation, int step)
+{
+    if (animation == 0x58 && step >= 0 && step < 5) {
+        return fourth_buster_58_shooting_sprites[step];
+    }
+    if (animation == 0x5A && step >= 0 && step < 5) {
+        return fourth_buster_5a_shooting_sprites[step];
+    }
+    if (animation == 0x5B && step >= 0 && step < 7) {
+        return fourth_buster_5b_shooting_sprites[step];
+    }
+    return NULL;
+}
+
+static const FourthArmorAtlasFrame *fourth_buster_shooting_atlas_frame(
+    int animation, int step)
+{
+    int global_step = -1;
+    if (animation == 0x58 && step >= 0 && step < 5) {
+        global_step = fourth_buster_58_frames[step];
+    } else if (animation == 0x5A && step >= 0 && step < 5) {
+        global_step = fourth_buster_5a_frames[step];
+    } else if (animation == 0x5B && step >= 0 && step < 7) {
+        global_step = fourth_buster_5b_frames[step];
+    }
+    return global_step >= 0 ? &fourth_armor_atlas_frames[global_step] : NULL;
+}
+
+static int load_frames(sprite_t **frames, int frame_count, const char *animation) {
+    int loaded_count = 0;
+
+    for (int i = 0; i < frame_count; i++) {
+        char path[48];
+        snprintf(path, sizeof(path), "rom:/X/%s/%s %02d.sprite",
+                 animation, animation, i + 1);
+        sprite_t *frame = sprite_load(path);
+        if (!frame) {
+            continue;
+        }
+        frames[loaded_count++] = frame;
+    }
+
+    return loaded_count;
+}
+
+// Helper to draw one sprite sheet crop using alpha transparency.
+static void blit_sprite_crop(sprite_t *sheet, const SpriteRect *rect,
+                             int src_y_offset, int draw_x, int draw_y, int flip_x) {
+    if (!sheet || !rect) return;
+    surface_t surf = sprite_get_pixels(sheet);
+    rdpq_set_mode_standard();
+    rdpq_mode_alphacompare(1);
+    rdpq_tex_blit(&surf, draw_x, draw_y, &(rdpq_blitparms_t){
+        .s0     = rect->x,
+        .t0     = rect->y - src_y_offset,
+        .width  = rect->width,
+        .height = rect->height,
+        .flip_x = flip_x,
+    });
+}
+
+// Draw a metadata-defined component pose around the native player ground
+// pivot. The generated PL00 set records the conversion from its shared-origin
+// coordinates to the existing player anchor, so this helper contains no
+// pose-specific component coordinates or component-count assumptions.
+static void draw_component_pose(const CharacterSpriteSet *set,
+                                sprite_t *atlas,
+                                const SpritePoseDef *pose,
+                                int ground_x, int ground_y,
+                                int facing_left)
+{
+    if (!set || !atlas || !pose || !set->components || !pose->components) {
+        return;
+    }
+    for (int i = 0; i < pose->component_count; i++) {
+        const SpritePoseComponentDef *pose_component = &pose->components[i];
+        if (pose_component->component_id >= set->component_count) {
+            continue;
+        }
+        const SpriteComponentDef *component =
+            &set->components[pose_component->component_id];
+        if (!component->width || !component->height) {
+            continue;
+        }
+
+        int anchor_x = ground_x + set->ground_pivot_offset_x;
+        int draw_x = facing_left
+            ? anchor_x + pose_component->screen_relative_x
+            : anchor_x - pose_component->screen_relative_x - component->width;
+        int draw_y = ground_y + set->ground_pivot_offset_y +
+                     pose_component->screen_relative_y;
+        int flip_x = pose_component->horizontal_flip ^ !facing_left;
+        SpriteRect source_rect = {
+            component->atlas_x,
+            component->atlas_y,
+            component->width,
+            component->height,
+        };
+        blit_sprite_crop(atlas, &source_rect, 0, draw_x, draw_y, flip_x);
+    }
+}
+
+// Helper to layer active Fourth Armor pieces over the exact same base X frame.
+static void draw_fourth_armor_overlays(
+    sprite_t *leg_sheet, sprite_t *body_sheet,
+    sprite_t *head_sheet, sprite_t *arm_sheet,
+    const FourthArmorFlags *flags, const SpriteRect *rect,
+    int src_y_offset, int draw_x, int draw_y, int flip_x)
+{
+    if (!flags || !rect) return;
+
+    // Order matters: legs -> body -> head -> arm so upper/front pieces layer cleanly.
+    if (flags->leg && leg_sheet) {
+        blit_sprite_crop(leg_sheet, rect, src_y_offset, draw_x, draw_y, flip_x);
+    }
+    if (flags->body && body_sheet) {
+        blit_sprite_crop(body_sheet, rect, src_y_offset, draw_x, draw_y, flip_x);
+    }
+    if (flags->head && head_sheet) {
+        blit_sprite_crop(head_sheet, rect, src_y_offset, draw_x, draw_y, flip_x);
+    }
+    if (flags->arm && arm_sheet) {
+        blit_sprite_crop(arm_sheet, rect, src_y_offset, draw_x, draw_y, flip_x);
+    }
+}
+
+static void draw_fourth_buster_components(
+    FourthBusterFrame *frame, int origin_x, int origin_y, int facing_left)
+{
+    if (!frame) return;
+    for (int i = 0; i < frame->piece_count; i++) {
+        FourthBusterPiece *piece = &frame->pieces[i];
+        if (!piece->sprite) continue;
+        int draw_x = origin_x + (facing_left ? piece->dx : -piece->dx - 16);
+        int draw_y = origin_y + piece->dy;
+        int flip_x = ((piece->flags & 0x40) != 0) ^ !facing_left;
+        SpriteRect piece_rect = { 0, 0, 16, 16 };
+        blit_sprite_crop(piece->sprite, &piece_rect, 0, draw_x, draw_y, flip_x);
+    }
+}
+
+static FourthBusterFrame *find_fourth_buster_frame(int frame_id);
+
+static FourthBusterLayerFrame *find_fourth_buster_layer_frame(int frame_id)
+{
+    for (int i = 0; i < 8; i++) {
+        if (fourth_buster_layer_frames[i].frame_id == frame_id) {
+            return &fourth_buster_layer_frames[i];
+        }
+    }
+    return NULL;
+}
+
+static FourthBusterFrame *find_fourth_buster_frame(int frame_id)
+{
+    for (int i = 0; i < 8; i++) {
+        if (fourth_buster_frames[i].frame_id == frame_id) {
+            return &fourth_buster_frames[i];
+        }
+    }
+    return NULL;
+}
+
+static int current_fourth_buster_source_frame(int animation, int step)
+{
+    if (animation == 0x5B && step >= 0 && step < 7) {
+        return fourth_buster_5b_source_frames[step];
+    }
+    if (animation == 0x5A && step >= 0 && step < 5) {
+        return fourth_buster_5a_source_frames[step];
+    }
+    if (animation == 0x58 && step >= 0 && step < 5) {
+        return fourth_buster_58_source_frames[step];
+    }
+    return -1;
+}
+
+int main(void) {
+    // ========================================================================
+    // STAGE 2: HARDWARE INIT, ASSET LOADING, AND SHARED FRAME SIZE
+    // ========================================================================
+    display_init(RESOLUTION_320x240, DEPTH_16_BPP, 2,
+                 GAMMA_NONE, FILTERS_RESAMPLE);
+    register_VI_handler(count_display_vblank);
+
+    rdpq_init();
+    joypad_init();
+    dfs_init(DFS_DEFAULT_LOCATION);
+
+    // Retain the legacy walk sheet for dash rendering. Normal walking uses
+    // the packed Normal X sheet below.
+    sprite_t *walk_frames[WALK_FRAME_COUNT];
+    sprite_t *walk_master = sprite_load("rom:/X/walk/walk-sheet.sprite");
+    int walk_loaded_count = WALK_FRAME_COUNT;
+    if (!walk_master) {
+        walk_loaded_count = load_frames(walk_frames, WALK_FRAME_COUNT, "walk");
+    }
+
+    sprite_t *normal_x_walk_sheet = sprite_load(
+        "rom:/X/Normal X/walk animation/walk_sheet.sprite");
+    int normal_x_walk_sheet_available = normal_x_walk_sheet &&
+        normal_x_walk_sheet->width == NORMAL_X_WALK_SHEET_WIDTH &&
+        normal_x_walk_sheet->height == NORMAL_X_WALK_SHEET_HEIGHT;
+
+    // Walking-while-shooting uses the extracted transparent frame copies as
+    // explicit sprites.  Do not load the labeled contact sheet from assets/.
+    sprite_t *normal_x_walk_shoot_frames[
+        NORMAL_X_WALK_SHOOT_FRAME_COUNT
+    ] = { 0 };
+    int normal_x_walk_shoot_loaded_count = 0;
+    for (int i = 0; i < NORMAL_X_WALK_SHOOT_FRAME_COUNT; i++) {
+        char path[64];
+        snprintf(path, sizeof(path),
+                 "rom:/X/Normal X/walk shoot/frame_%03d.sprite",
+                 normal_x_walk_shoot_source_frame_ids[i]);
+        normal_x_walk_shoot_frames[i] = sprite_load(path);
+        if (normal_x_walk_shoot_frames[i]) {
+            normal_x_walk_shoot_loaded_count++;
+        }
+    }
+    int normal_x_walk_shoot_available =
+        normal_x_walk_shoot_loaded_count == NORMAL_X_WALK_SHOOT_FRAME_COUNT;
+
+    sprite_t *idle_master = sprite_load("rom:/X/idle/idle-sheet.sprite");
+    int idle_loaded_count = idle_master ? IDLE_FRAME_COUNT : 0;
+
+    sprite_t *jump_fall_master = sprite_load("rom:/X/jump-fall-sheet.sprite");
+
+    sprite_t *shoot_master = sprite_load(
+        "rom:/X/Normal X/idle shoot/idle_shoot_crisp.sprite");
+    sprite_t *normal_x_buster_frames[NORMAL_X_BUSTER_FRAME_COUNT] = { 0 };
+    static const char *normal_x_buster_frame_paths[NORMAL_X_BUSTER_FRAME_COUNT] = {
+        "rom:/X/Normal X/buster/cleaned/frame_077.sprite",
+        "rom:/X/Normal X/buster/cleaned/frame_078.sprite",
+        "rom:/X/Normal X/buster/cleaned/frame_079.sprite",
+        "rom:/X/Normal X/buster/cleaned/frame_07A.sprite",
+    };
+    for (int i = 0; i < NORMAL_X_BUSTER_FRAME_COUNT; i++) {
+        normal_x_buster_frames[i] = sprite_load(normal_x_buster_frame_paths[i]);
+        if (!normal_x_buster_frames[i] ||
+            normal_x_buster_frames[i]->width != NORMAL_X_BUSTER_FRAME_WIDTH ||
+            normal_x_buster_frames[i]->height != NORMAL_X_BUSTER_FRAME_HEIGHT) {
+            normal_x_buster_frames[i] = NULL;
+        }
+    }
+    sprite_t *charge_idle_master = sprite_load(
+        "rom:/X/Normal X/charge shot idle/normal_x_aligned_crisp.sprite");
+    if (!charge_idle_master || charge_idle_master->width != 256 ||
+        charge_idle_master->height != 192) {
+        charge_idle_master = NULL;
+    }
+    sprite_t *partial_charge_master = sprite_load(
+        "rom:/X/Normal X/idle shoot/idle_shoot_partial_charge.sprite");
+    if (!partial_charge_master || partial_charge_master->width != 256 ||
+        partial_charge_master->height != 128) {
+        partial_charge_master = NULL;
+    }
+    sprite_t *full_charge_master = sprite_load(
+        "rom:/X/Normal X/full charge shooting/normal_x_full_charge_atlas.sprite");
+    if (!full_charge_master || full_charge_master->width != 192 ||
+        full_charge_master->height != 192) {
+        full_charge_master = NULL;
+    }
+
+    sprite_t *dash_master = sprite_load("rom:/X/Normal X/dash/normal_dash.sprite");
+    if (!dash_master || dash_master->width != 192 || dash_master->height != 192) {
+        dash_master = NULL;
+    }
+
+    sprite_t *fourth_armor_master = sprite_load("rom:/X/x_sprite_atlas_fourth_armor.sprite");
+    if (!fourth_armor_master || fourth_armor_master->width != 504 ||
+        fourth_armor_master->height != 648) {
+        fourth_armor_master = NULL;
+    }
+
+    // The PL00 component atlas is an independent modular path. Keep the
+    // complete-pose atlas above available as the fallback for every other
+    // Fourth Armor pose and animation.
+    sprite_t *fourth_armor_pl00_component_atlas = sprite_load(
+        fourth_armor_pl00_sprite_set.atlas_asset_path);
+    if (!fourth_armor_pl00_component_atlas ||
+        fourth_armor_pl00_component_atlas->width !=
+            FOURTH_ARMOR_PL00_ATLAS_WIDTH ||
+        fourth_armor_pl00_component_atlas->height !=
+            FOURTH_ARMOR_PL00_ATLAS_HEIGHT) {
+        fourth_armor_pl00_component_atlas = NULL;
+    }
+
+    for (int frame = 0; frame < 8; frame++) {
+        FourthBusterFrame *buster_frame = &fourth_buster_frames[frame];
+        for (int piece = 0; piece < buster_frame->piece_count; piece++) {
+            FourthBusterPiece *component = &buster_frame->pieces[piece];
+            component->sprite = sprite_load(component->path);
+            if (!component->sprite || component->sprite->width != 16 ||
+                component->sprite->height != 16) {
+                component->sprite = NULL;
+            }
+        }
+    }
+    for (int frame = 0; frame < 8; frame++) {
+        FourthBusterLayerFrame *layer = &fourth_buster_layer_frames[frame];
+        layer->before_sprite = sprite_load(layer->before_path);
+        layer->after_sprite = sprite_load(layer->after_path);
+        if (!layer->before_sprite || !layer->after_sprite ||
+            layer->before_sprite->width != layer->width ||
+            layer->before_sprite->height != layer->height ||
+            layer->after_sprite->width != layer->width ||
+            layer->after_sprite->height != layer->height) {
+            layer->before_sprite = NULL;
+            layer->after_sprite = NULL;
+        }
+    }
+
+    // Load the supplied complete Fourth Armor shooting poses. The existing
+    // split component sprites remain available as a fallback if any new pose
+    // is missing or has an unexpected canvas size.
+    for (int step = 0; step < 5; step++) {
+        char path[96];
+        snprintf(path, sizeof(path),
+                 "rom:/X/Fourth Armor/shooting_corrected/animation_58/"
+                 "step_%02d_frame_%03d.sprite",
+                 step, fourth_buster_58_source_frames[step]);
+        fourth_buster_58_shooting_sprites[step] = sprite_load(path);
+
+        snprintf(path, sizeof(path),
+                 "rom:/X/Fourth Armor/shooting_corrected/animation_5a/"
+                 "step_%02d_frame_%03d.sprite",
+                 step, fourth_buster_5a_source_frames[step]);
+        fourth_buster_5a_shooting_sprites[step] = sprite_load(path);
+    }
+    for (int step = 0; step < 7; step++) {
+        char path[96];
+        snprintf(path, sizeof(path),
+                 "rom:/X/Fourth Armor/shooting_corrected/animation_5b/"
+                 "step_%02d_frame_%03d.sprite",
+                 step, fourth_buster_5b_source_frames[step]);
+        fourth_buster_5b_shooting_sprites[step] = sprite_load(path);
+    }
+
+    static const char *zero_idle_frame_paths[ZERO_IDLE_FRAME_COUNT] = {
+        "rom:/Zero/idle/frame_000.sprite",
+        "rom:/Zero/idle/frame_146.sprite",
+        "rom:/Zero/idle/frame_147.sprite",
+        "rom:/Zero/idle/frame_148.sprite",
+        "rom:/Zero/idle/frame_001.sprite",
+        "rom:/Zero/idle/frame_002.sprite",
+    };
+    sprite_t *zero_idle_frames[ZERO_IDLE_FRAME_COUNT] = { 0 };
+    for (int i = 0; i < ZERO_IDLE_FRAME_COUNT; i++) {
+        zero_idle_frames[i] = sprite_load(zero_idle_frame_paths[i]);
+        if (!zero_idle_frames[i] || zero_idle_frames[i]->width != 64 ||
+            zero_idle_frames[i]->height != 64) {
+            zero_idle_frames[i] = NULL;
+        }
+    }
+    sprite_t *zero_movement_frames[ZERO_MOVEMENT_FRAME_COUNT] = { 0 };
+    sprite_t *zero_movement_lower_frames[4] = { 0 };
+    for (int frame = 3; frame <= 34; frame++) {
+        char path[64];
+        if (frame >= 29 && frame <= 32) {
+            snprintf(path, sizeof(path), "rom:/Zero/movement/frame_%03d_top.sprite", frame);
+            char lower_path[64];
+            snprintf(lower_path, sizeof(lower_path), "rom:/Zero/movement/frame_%03d_bottom.sprite", frame);
+            zero_movement_lower_frames[frame - 29] = sprite_load(lower_path);
+        } else {
+            snprintf(path, sizeof(path), "rom:/Zero/movement/frame_%03d.sprite", frame);
+        }
+        zero_movement_frames[frame - 3] = sprite_load(path);
+    }
+    sprite_t *zero_dash_frames[ZERO_DASH_FRAME_COUNT] = { 0 };
+    for (int i = 0; i < ZERO_DASH_FRAME_COUNT; i++) {
+        char path[80];
+        snprintf(path, sizeof(path), "rom:/Zero/dash/frame_%03d.sprite",
+                 ZERO_DASH_FRAME_FIRST + i);
+        zero_dash_frames[i] = sprite_load(path);
+    }
+
+    sprite_t *zero_saber_player_sprites[ZERO_SABER_ANIMATION_COUNT][ZERO_SABER_MAX_PLAYER_STEPS] = { 0 };
+    sprite_t *zero_saber_weapon_sprites[ZERO_SABER_ANIMATION_COUNT][ZERO_SABER_MAX_WEAPON_STEPS] = { 0 };
+    for (int animation = 0; animation < ZERO_SABER_ANIMATION_COUNT; animation++) {
+        for (int step = 0; step < zero_saber_player_step_counts[animation]; step++) {
+            char path[96];
+            snprintf(path, sizeof(path), "rom:/Zero/saber/animation_%02x/step_%02d.sprite",
+                     zero_saber_animation_ids[animation], step);
+            sprite_t *sprite = sprite_load(path);
+            if (!sprite || sprite->width != ZERO_SABER_CANVAS_WIDTH ||
+                sprite->height != ZERO_SABER_CANVAS_HEIGHT) {
+                sprite = NULL;
+            }
+            zero_saber_player_sprites[animation][step] = sprite;
+        }
+        for (int step = 0; step < zero_saber_weapon_step_counts[animation]; step++) {
+            char path[96];
+            snprintf(path, sizeof(path), "rom:/Zero/saber/weapon_%02x/step_%02d.sprite",
+                     zero_saber_weapon_animation_ids[animation], step);
+            sprite_t *sprite = sprite_load(path);
+            if (!sprite || sprite->width != ZERO_SABER_CANVAS_WIDTH ||
+                sprite->height != ZERO_SABER_CANVAS_HEIGHT) {
+                sprite = NULL;
+            }
+            zero_saber_weapon_sprites[animation][step] = sprite;
+        }
+    }
+
+    // Optional Fourth Armor overlay sheets (NULL until ready; base X still draws).
+    sprite_t *armor_leg_sheet  = NULL;
+    sprite_t *armor_body_sheet = NULL;
+    sprite_t *armor_head_sheet = NULL;
+    sprite_t *armor_arm_sheet  = NULL;
+
+    int player_width = 0;
+    int player_height = 0;
+    for (int i = 0; i < idle_loaded_count; i++) {
+        if (idle_frame_rects[i].width > player_width) player_width = idle_frame_rects[i].width;
+        if (idle_frame_rects[i].height > player_height) player_height = idle_frame_rects[i].height;
+    }
+    for (int i = 0; i < walk_loaded_count; i++) {
+        int width = walk_master ? walk_frame_rects[i].width : walk_frames[i]->width;
+        int height = walk_master ? walk_frame_rects[i].height : walk_frames[i]->height;
+        if (width > player_width) player_width = width;
+        if (height > player_height) player_height = height;
+    }
+
+    int idle_frame_index = 0;
+    int walk_frame_index = 0;
+    int walk_animation_step = 0;
+    int walk_animation_ticks = 0;
+    int animation_ticks = 0;
+    uint32_t last_walk_vblank_count = display_vblank_count;
+    int was_moving = 0;
+    int was_walking_state = 0;
+    // Dedicated Normal X moving-shot animation state.  This is intentionally
+    // separate from shoot_active, which remains the finite standing-shot
+    // animation state below.
+    int normal_x_walk_shoot_active = 0;
+    int normal_x_walk_shoot_starting = 0;
+    int normal_x_walk_shoot_start_step = 0;
+    int normal_x_walk_shoot_loop_step = 0;
+    int normal_x_walk_shoot_ticks = 0;
+    int normal_x_walk_shoot_grace_vblanks = 0;
+    uint32_t last_normal_x_walk_shoot_vblank_count = display_vblank_count;
+    Character selected_character = CHARACTER_NORMAL_X;
+    FourthArmorAnimation fourth_animation = FOURTH_ANIMATION_IDLE;
+    int fourth_animation_step = 0;
+    int fourth_animation_ticks = 0;
+    int fourth_dash_looping = 0;
+    int fourth_animation_just_started = 1;
+    uint32_t last_fourth_animation_vblank_count = display_vblank_count;
+    int fourth_frame_index = fourth_idle_frames[0];
+    int zero_idle_step = 0;
+    int zero_idle_ticks = 0;
+    int zero_idle_just_started = 0;
+    uint32_t last_zero_idle_vblank_count = display_vblank_count;
+    int zero_animation_id = 0;
+    int zero_animation_step = 0;
+    int zero_animation_ticks = 0;
+    int zero_dash_animation_id = 0;
+    int zero_dash_animation_step = 0;
+    int zero_dash_animation_ticks = 0;
+    int zero_dash_animation_just_started = 0;
+    uint32_t last_zero_dash_vblank_count = display_vblank_count;
+    int zero_was_grounded = 1;
+    int zero_saber_active = 0;
+    int zero_saber_animation_index = 0;
+    int zero_saber_step = 0;
+    int zero_saber_ticks = 0;
+    int zero_saber_just_started = 0;
+    uint32_t last_zero_saber_vblank_count = display_vblank_count;
+    int zero_saber_weapon_active = 0;
+    int zero_saber_weapon_animation_index = 0;
+    int zero_saber_weapon_step = 0;
+    int zero_saber_weapon_ticks = 0;
+    int zero_saber_weapon_just_started = 0;
+    uint32_t last_zero_saber_weapon_vblank_count = display_vblank_count;
+
+    // Shoot sequence state (kept separate from walk/idle indices).
+    int shoot_active = 0;
+    int shoot_step = 0;
+    int shoot_ticks = 0;
+    int shoot_pose_ticks = 0;
+    int shoot_pose_limit = SHOOT_ATTACK_POSE_TICKS;
+    int shoot_just_started = 0;
+    uint32_t last_shoot_vblank_count = display_vblank_count;
+    int shoot_cooldown_ticks = 0;
+    int charging_buster = 0;
+    int charge_ticks = 0;
+    uint32_t last_charge_vblank_count = display_vblank_count;
+    int shoot_release_pending = 0;
+    int pending_shot_charge_ticks = 0;
+    int shoot_charge_ticks = 0;
+    uint32_t last_shoot_input_vblank_count = display_vblank_count;
+    NormalXBusterProjectile normal_x_projectiles[NORMAL_X_PROJECTILE_COUNT] = { 0 };
+    uint32_t last_normal_x_projectile_vblank_count = display_vblank_count;
+
+    // Fourth Armor has independent Buster charge, cooldown, and pose state.
+    int fourth_charging_buster = 0;
+    int fourth_charge_ticks = 0;
+    uint32_t last_fourth_charge_vblank_count = display_vblank_count;
+    int fourth_shoot_release_pending = 0;
+    int fourth_pending_shot_charge_ticks = 0;
+    int fourth_buster_shoot_active = 0;
+    int fourth_buster_shoot_animation = 0;
+    int fourth_buster_shoot_step = 0;
+    int fourth_buster_shoot_ticks = 0;
+    int fourth_buster_shoot_pose_ticks = 0;
+    int fourth_buster_shoot_pose_limit = SHOOT_ATTACK_POSE_TICKS;
+    uint32_t last_fourth_buster_shoot_vblank_count = display_vblank_count;
+    int fourth_shoot_cooldown_ticks = 0;
+    uint32_t last_fourth_shoot_input_vblank_count = display_vblank_count;
+
+    // Armor flags start at 0 (normal X).
+    FourthArmorFlags armor_flags = { 0, 0, 0, 0 };
+
+    // 8.8 fixed point: 1 pixel = PHYSICS_ONE (256).
+    int player_x_fp = 120 * PHYSICS_ONE;
+    int facing_left = 0;
+    int ground_dash_active = 0;
+    int ground_dash_direction = 1;
+    int ground_dash_started_with_direction = 0;
+    DashAnimationState dash_animation_state = DASH_ANIMATION_NONE;
+    int dash_animation_step = 0;
+    int dash_animation_ticks = 0;
+    int dash_animation_just_started = 0;
+    uint32_t last_dash_vblank_count = display_vblank_count;
+    int ground_dash_velocity_fp = 0;
+    int ground_dash_ticks = 0;
+    const int ground_y_fp = 100 * PHYSICS_ONE;
+    int player_y_fp = ground_y_fp;
+    int vertical_velocity_fp = 0;
+    int grounded = 1;
+    AirAnimationState air_animation = AIR_ANIMATION_NONE;
+    int air_frame_index = 0;
+    int air_animation_ticks = 0;
+
+    const int jump_velocity_fp = -1488;
+    const int gravity_fp = 66;
+    const int jump_cut_strength_fp = 66;
+    const int max_fall_velocity_fp = 1664;
+    const int movement_speed = 2;
+    const int ground_dash_launch_velocity_fp = 1664;
+    const int ground_dash_deceleration_fp = 48;
+    const int ground_dash_min_velocity_fp = 1056;
+    const int ground_dash_duration_ticks = 30;
+
+    while (1) {
+        // ====================================================================
+        // STAGE 3: INPUT, PHYSICS, SHOOTING, AND ARMOR TOGGLES
+        // ====================================================================
+        joypad_poll();
+        joypad_buttons_t buttons = joypad_get_buttons_held(JOYPAD_PORT_1);
+        joypad_buttons_t pressed = joypad_get_buttons_pressed(JOYPAD_PORT_1);
+        joypad_inputs_t inputs = joypad_get_inputs(JOYPAD_PORT_1);
+        uint32_t shoot_input_vblank_count = display_vblank_count;
+        uint32_t shoot_input_elapsed_vblanks =
+            shoot_input_vblank_count - last_shoot_input_vblank_count;
+        last_shoot_input_vblank_count = shoot_input_vblank_count;
+        if (shoot_input_elapsed_vblanks >= (uint32_t)shoot_cooldown_ticks) {
+            shoot_cooldown_ticks = 0;
+        } else {
+            shoot_cooldown_ticks -= (int)shoot_input_elapsed_vblanks;
+        }
+        uint32_t fourth_shoot_input_elapsed_vblanks =
+            shoot_input_vblank_count - last_fourth_shoot_input_vblank_count;
+        last_fourth_shoot_input_vblank_count = shoot_input_vblank_count;
+        if (fourth_shoot_input_elapsed_vblanks >=
+            (uint32_t)fourth_shoot_cooldown_ticks) {
+            fourth_shoot_cooldown_ticks = 0;
+        } else {
+            fourth_shoot_cooldown_ticks -=
+                (int)fourth_shoot_input_elapsed_vblanks;
+        }
+        int stick_left = inputs.stick_x < -20;
+        int stick_right = inputs.stick_x > 20;
+        int moving = stick_left || stick_right;
+
+        // C-Left cycles only the active development characters. Fourth Armor
+        // remains fully preserved in code and assets but is not selectable.
+        if (pressed.c_left) {
+            selected_character = selected_character == CHARACTER_NORMAL_X
+                ? CHARACTER_ZERO : CHARACTER_NORMAL_X;
+            if (selected_character == CHARACTER_ZERO) {
+                zero_idle_step = 0;
+                zero_idle_ticks = 0;
+                zero_idle_just_started = 1;
+                last_zero_idle_vblank_count = display_vblank_count;
+                zero_animation_id = 0;
+                zero_animation_step = 0;
+                zero_animation_ticks = 0;
+                zero_was_grounded = grounded;
+            } else if (selected_character == CHARACTER_NORMAL_X) {
+                idle_frame_index = 0;
+                walk_frame_index = 0;
+                walk_animation_step = 0;
+                walk_animation_ticks = 0;
+                animation_ticks = 0;
+                was_moving = 0;
+                was_walking_state = 0;
+                last_walk_vblank_count = display_vblank_count;
+            } else {
+                fourth_animation = FOURTH_ANIMATION_IDLE;
+                fourth_animation_step = 0;
+                fourth_animation_ticks = 0;
+                fourth_dash_looping = 0;
+                fourth_animation_just_started = 1;
+                fourth_frame_index = fourth_idle_frames[0];
+                last_fourth_animation_vblank_count = display_vblank_count;
+            }
+        }
+
+        if (stick_left) {
+            facing_left = 1;
+        }
+        if (stick_right) {
+            facing_left = 0;
+        }
+
+        // Optional modular-armor controls. D-pad buttons toggle one component
+        // at a time and remain independent from character/animation state.
+        // The complete Fourth Armor atlas and complete shooting sprites do not
+        // expose separable component pixels, so these controls affect only
+        // the split-overlay path below.
+        if (selected_character == CHARACTER_FOURTH_ARMOR) {
+            if (pressed.d_up) {
+                armor_flags.head = !armor_flags.head;
+            }
+            if (pressed.d_down) {
+                armor_flags.body = !armor_flags.body;
+            }
+            if (pressed.d_left) {
+                armor_flags.arm = !armor_flags.arm;
+            }
+            if (pressed.d_right) {
+                armor_flags.leg = !armor_flags.leg;
+            }
+        }
+
+        // Holding B charges Normal X; its release queues exactly one shot.
+        int shoot_held = buttons.b;
+        int shoot_released = charging_buster && !shoot_held;
+        uint32_t charge_vblank_count = display_vblank_count;
+        if (selected_character == CHARACTER_NORMAL_X && shoot_held) {
+            if (!charging_buster) {
+                charging_buster = 1;
+                charge_ticks = 0;
+                last_charge_vblank_count = charge_vblank_count;
+            } else {
+                uint32_t elapsed_vblanks = charge_vblank_count - last_charge_vblank_count;
+                last_charge_vblank_count = charge_vblank_count;
+                charge_ticks += (int)elapsed_vblanks;
+                if (charge_ticks > BUSTER_CHARGE_MAX_TICKS) {
+                    charge_ticks = BUSTER_CHARGE_MAX_TICKS;
+                }
+            }
+
+            // Enter the moving-shot pose once, then keep its frame/timer
+            // state across repeated B presses. Holding B refreshes the grace
+            // period; releasing B lets it expire without replaying 0x77.
+            if (moving && grounded && !ground_dash_active &&
+                normal_x_walk_shoot_available) {
+                if (!normal_x_walk_shoot_active) {
+                    normal_x_walk_shoot_active = 1;
+                    normal_x_walk_shoot_starting = 1;
+                    normal_x_walk_shoot_start_step = 0;
+                    normal_x_walk_shoot_loop_step = 0;
+                    normal_x_walk_shoot_ticks = 0;
+                    last_normal_x_walk_shoot_vblank_count = display_vblank_count;
+                }
+                normal_x_walk_shoot_grace_vblanks =
+                    NORMAL_X_WALK_SHOOT_GRACE_VBLANKS;
+            }
+        } else if (selected_character == CHARACTER_NORMAL_X && shoot_released) {
+            uint32_t elapsed_vblanks = charge_vblank_count - last_charge_vblank_count;
+            charge_ticks += (int)elapsed_vblanks;
+            if (charge_ticks > BUSTER_CHARGE_MAX_TICKS) {
+                charge_ticks = BUSTER_CHARGE_MAX_TICKS;
+            }
+            last_charge_vblank_count = charge_vblank_count;
+            shoot_release_pending = 1;
+            pending_shot_charge_ticks = charge_ticks;
+            charge_ticks = 0;
+            charging_buster = 0;
+        } else if (selected_character != CHARACTER_NORMAL_X) {
+            charge_ticks = 0;
+            charging_buster = 0;
+            shoot_release_pending = 0;
+        }
+
+        if (selected_character == CHARACTER_FOURTH_ARMOR && shoot_held) {
+            if (!fourth_charging_buster) {
+                fourth_charging_buster = 1;
+                fourth_charge_ticks = 0;
+                last_fourth_charge_vblank_count = charge_vblank_count;
+            } else {
+                uint32_t elapsed_vblanks =
+                    charge_vblank_count - last_fourth_charge_vblank_count;
+                last_fourth_charge_vblank_count = charge_vblank_count;
+                fourth_charge_ticks += (int)elapsed_vblanks;
+                if (fourth_charge_ticks > BUSTER_CHARGE_FULL_TICKS) {
+                    fourth_charge_ticks = BUSTER_CHARGE_FULL_TICKS;
+                }
+            }
+        } else if (selected_character == CHARACTER_FOURTH_ARMOR &&
+                   fourth_charging_buster) {
+            uint32_t elapsed_vblanks =
+                charge_vblank_count - last_fourth_charge_vblank_count;
+            fourth_charge_ticks += (int)elapsed_vblanks;
+            if (fourth_charge_ticks > BUSTER_CHARGE_FULL_TICKS) {
+                fourth_charge_ticks = BUSTER_CHARGE_FULL_TICKS;
+            }
+            last_fourth_charge_vblank_count = charge_vblank_count;
+            fourth_shoot_release_pending = 1;
+            fourth_pending_shot_charge_ticks = fourth_charge_ticks;
+            fourth_charge_ticks = 0;
+            fourth_charging_buster = 0;
+        } else if (selected_character != CHARACTER_FOURTH_ARMOR) {
+            fourth_charge_ticks = 0;
+            fourth_charging_buster = 0;
+            fourth_shoot_release_pending = 0;
+        }
+
+        // A release during cooldown stays queued until a shot can start.
+        // Moving releases still spawn the projectile. The moving-shot pose
+        // persists independently until its grace period expires.
+        if (selected_character == CHARACTER_NORMAL_X && shoot_release_pending &&
+            shoot_cooldown_ticks == 0 && grounded && !ground_dash_active) {
+            shoot_release_pending = 0;
+            shoot_charge_ticks = pending_shot_charge_ticks;
+            shoot_cooldown_ticks = 6;
+            last_shoot_input_vblank_count = display_vblank_count;
+
+            if (moving) {
+                spawn_normal_x_projectile(
+                    normal_x_projectiles,
+                    player_x_fp, player_y_fp, 0,
+                    facing_left, 1);
+            } else {
+                shoot_active = 1;
+                shoot_step = 0;
+                shoot_ticks = 0;
+                shoot_pose_ticks = 0;
+                shoot_pose_limit = pending_shot_charge_ticks == BUSTER_CHARGE_MAX_TICKS
+                    ? FULL_SHOOT_ATTACK_POSE_TICKS
+                    : pending_shot_charge_ticks >= BUSTER_CHARGE_PARTIAL_TICKS
+                        ? PARTIAL_SHOOT_ATTACK_POSE_TICKS
+                        : SHOOT_ATTACK_POSE_TICKS;
+                shoot_just_started = 1;
+                last_shoot_vblank_count = display_vblank_count;
+                spawn_normal_x_projectile(
+                    normal_x_projectiles,
+                    player_x_fp, player_y_fp, shoot_step,
+                    facing_left, 0);
+            }
+        }
+
+        if (selected_character == CHARACTER_ZERO && zero_saber_active && grounded &&
+            (pressed.a || pressed.z)) {
+            zero_saber_active = 0;
+            zero_saber_weapon_active = 0;
+            zero_animation_id = 0;
+            zero_animation_step = 0;
+            zero_animation_ticks = 0;
+            last_zero_idle_vblank_count = display_vblank_count;
+        }
+        if (selected_character == CHARACTER_ZERO && pressed.b && grounded &&
+            !ground_dash_active && !pressed.a && !pressed.z && !zero_saber_active) {
+            zero_saber_active = 1;
+            zero_saber_animation_index = 0;
+            zero_saber_step = 0;
+            zero_saber_ticks = 0;
+            zero_saber_just_started = 1;
+            last_zero_saber_vblank_count = display_vblank_count;
+        }
+
+        if (pressed.a && grounded) {
+            vertical_velocity_fp = jump_velocity_fp;
+            grounded = 0;
+            air_animation = AIR_ANIMATION_JUMP;
+            air_frame_index = 0;
+            air_animation_ticks = 0;
+        } else if (pressed.z && grounded && !ground_dash_active) {
+            ground_dash_direction = facing_left ? -1 : 1;
+            ground_dash_started_with_direction = moving;
+            ground_dash_active = 1;
+            ground_dash_velocity_fp = ground_dash_direction * ground_dash_launch_velocity_fp;
+            ground_dash_ticks = ground_dash_duration_ticks;
+            dash_animation_state = DASH_ANIMATION_START;
+            dash_animation_step = 0;
+            dash_animation_ticks = 0;
+            dash_animation_just_started = 1;
+            last_dash_vblank_count = display_vblank_count;
+        }
+
+        int previous_player_x_fp = player_x_fp;
+        int dash_stepped_this_tick = 0;
+        if (ground_dash_active) {
+            dash_stepped_this_tick = 1;
+            player_x_fp += ground_dash_velocity_fp;
+
+            int max_player_x_fp = (320 - player_width) * PHYSICS_ONE;
+            int hit_screen_edge = 0;
+            if (player_x_fp < 0) {
+                player_x_fp = 0;
+                hit_screen_edge = 1;
+            } else if (player_x_fp > max_player_x_fp) {
+                player_x_fp = max_player_x_fp;
+                hit_screen_edge = 1;
+            }
+
+            if (ground_dash_direction > 0) {
+                ground_dash_velocity_fp -= ground_dash_deceleration_fp;
+                if (ground_dash_velocity_fp < ground_dash_min_velocity_fp) {
+                    ground_dash_velocity_fp = ground_dash_min_velocity_fp;
+                }
+            } else {
+                ground_dash_velocity_fp += ground_dash_deceleration_fp;
+                if (ground_dash_velocity_fp > -ground_dash_min_velocity_fp) {
+                    ground_dash_velocity_fp = -ground_dash_min_velocity_fp;
+                }
+            }
+
+            ground_dash_ticks--;
+            int dash_direction_held = ground_dash_direction > 0 ? stick_right : stick_left;
+            int opposite_direction_held = ground_dash_direction > 0 ? stick_left : stick_right;
+            int direction_released = ground_dash_started_with_direction && !dash_direction_held;
+            int all_dash_inputs_released = !stick_left && !stick_right && !buttons.z;
+            if (hit_screen_edge || ground_dash_ticks <= 0 || direction_released ||
+                opposite_direction_held || all_dash_inputs_released) {
+                ground_dash_active = 0;
+                ground_dash_velocity_fp = 0;
+                dash_animation_state = DASH_ANIMATION_END;
+                dash_animation_step = 0;
+                dash_animation_ticks = 0;
+                dash_animation_just_started = 1;
+                last_dash_vblank_count = display_vblank_count;
+            }
+        } else {
+            if (stick_left) {
+                player_x_fp -= movement_speed * PHYSICS_ONE;
+            }
+            if (stick_right) {
+                player_x_fp += movement_speed * PHYSICS_ONE;
+            }
+
+            int max_player_x_fp = (320 - player_width) * PHYSICS_ONE;
+            if (player_x_fp < 0) {
+                player_x_fp = 0;
+            }
+            if (player_x_fp > max_player_x_fp) {
+                player_x_fp = max_player_x_fp;
+            }
+        }
+        int player_x = player_x_fp / PHYSICS_ONE;
+        int previous_player_x = previous_player_x_fp / PHYSICS_ONE;
+        int horizontal_position_changed = player_x != previous_player_x;
+        int dash_animation = dash_animation_state != DASH_ANIMATION_NONE ||
+                             ground_dash_active || dash_stepped_this_tick;
+        int animation_moving = moving || dash_animation;
+
+        if (!grounded) {
+            player_y_fp += vertical_velocity_fp;
+            if (!buttons.a && vertical_velocity_fp < 0) {
+                vertical_velocity_fp += jump_cut_strength_fp;
+            }
+            vertical_velocity_fp += gravity_fp;
+            if (vertical_velocity_fp > max_fall_velocity_fp) {
+                vertical_velocity_fp = max_fall_velocity_fp;
+            }
+
+            if (player_y_fp >= ground_y_fp) {
+                player_y_fp = ground_y_fp;
+                vertical_velocity_fp = 0;
+                grounded = 1;
+                air_animation = AIR_ANIMATION_NONE;
+            } else if (air_animation == AIR_ANIMATION_JUMP && vertical_velocity_fp >= 0) {
+                air_animation = AIR_ANIMATION_FALL;
+                air_frame_index = 0;
+                air_animation_ticks = 0;
+            }
+        }
+        int player_y = player_y_fp / PHYSICS_ONE;
+
+        uint32_t projectile_vblank_count = display_vblank_count;
+        uint32_t projectile_elapsed_vblanks =
+            projectile_vblank_count - last_normal_x_projectile_vblank_count;
+        last_normal_x_projectile_vblank_count = projectile_vblank_count;
+        if (selected_character == CHARACTER_NORMAL_X) {
+            update_normal_x_projectiles(
+                normal_x_projectiles, projectile_elapsed_vblanks,
+                player_x_fp, player_y_fp);
+        } else {
+            for (int i = 0; i < NORMAL_X_PROJECTILE_COUNT; i++) {
+                normal_x_projectiles[i].active = 0;
+            }
+        }
+
+        // ====================================================================
+        // STAGE 4: ANIMATION TIMERS AND LAYERED RENDERING
+        // ====================================================================
+        int zero_frame_id = -1;
+        if (selected_character == CHARACTER_ZERO) {
+            uint32_t vblank_count = display_vblank_count;
+            if (zero_saber_active) {
+                const int *durations;
+                const uint8_t *events;
+                int sequence_count;
+                if (zero_saber_just_started) {
+                    last_zero_saber_vblank_count = vblank_count;
+                    zero_saber_just_started = 0;
+                } else {
+                    uint32_t elapsed_vblanks = vblank_count - last_zero_saber_vblank_count;
+                    last_zero_saber_vblank_count = vblank_count;
+                    zero_saber_player_timing(zero_saber_animation_index, &durations,
+                                             &events, &sequence_count);
+                    while (elapsed_vblanks-- > 0 && zero_saber_active) {
+                        zero_saber_ticks++;
+                        if (zero_saber_ticks >= durations[zero_saber_step]) {
+                            zero_saber_ticks = 0;
+                            zero_saber_step++;
+                            if (zero_saber_step >= sequence_count - 1) {
+                                zero_saber_active = 0;
+                                zero_saber_weapon_active = 0;
+                                zero_animation_id = moving && !dash_animation ? 0x07 : 0;
+                                zero_animation_step = 0;
+                                zero_animation_ticks = 0;
+                                zero_idle_step = 0;
+                                zero_idle_ticks = 0;
+                                last_zero_idle_vblank_count = vblank_count;
+                                if (zero_animation_id == 0x07) {
+                                    zero_frame_id = zero_walk_start_frames[0];
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (zero_saber_active) {
+                    zero_saber_player_timing(zero_saber_animation_index, &durations,
+                                             &events, &sequence_count);
+                    if ((events[zero_saber_step] & 0x80) && !zero_saber_weapon_active) {
+                        zero_saber_weapon_active = 1;
+                        zero_saber_weapon_animation_index = 0;
+                        zero_saber_weapon_step = 0;
+                        zero_saber_weapon_ticks = 0;
+                        zero_saber_weapon_just_started = 1;
+                        last_zero_saber_weapon_vblank_count = vblank_count;
+                    }
+                    if (pressed.b && (events[zero_saber_step] & 0x20) &&
+                        zero_saber_animation_index < ZERO_SABER_ANIMATION_COUNT - 1) {
+                        zero_saber_animation_index++;
+                        zero_saber_step = 0;
+                        zero_saber_ticks = 0;
+                        zero_saber_just_started = 1;
+                        last_zero_saber_vblank_count = vblank_count;
+                        zero_saber_weapon_active = 1;
+                        zero_saber_weapon_animation_index = zero_saber_animation_index;
+                        zero_saber_weapon_step = 0;
+                        zero_saber_weapon_ticks = 0;
+                        zero_saber_weapon_just_started = 1;
+                        last_zero_saber_weapon_vblank_count = vblank_count;
+                    }
+                }
+                if (zero_saber_weapon_active) {
+                    const int *weapon_durations;
+                    int weapon_count;
+                    if (zero_saber_weapon_just_started) {
+                        last_zero_saber_weapon_vblank_count = vblank_count;
+                        zero_saber_weapon_just_started = 0;
+                    } else {
+                        uint32_t elapsed_vblanks = vblank_count - last_zero_saber_weapon_vblank_count;
+                        last_zero_saber_weapon_vblank_count = vblank_count;
+                        zero_saber_weapon_timing(zero_saber_weapon_animation_index,
+                                                 &weapon_durations, &weapon_count);
+                        while (elapsed_vblanks-- > 0 && zero_saber_weapon_active) {
+                            zero_saber_weapon_ticks++;
+                            if (zero_saber_weapon_ticks >= weapon_durations[zero_saber_weapon_step]) {
+                                zero_saber_weapon_ticks = 0;
+                                zero_saber_weapon_step++;
+                                if (zero_saber_weapon_step >= weapon_count - 1) {
+                                    zero_saber_weapon_active = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+        if (!grounded) {
+            int wanted_animation = air_animation == AIR_ANIMATION_FALL ? 0x0B : 0x0A;
+            if (zero_animation_id != wanted_animation) {
+                zero_animation_id = wanted_animation;
+                zero_animation_step = 0;
+                zero_animation_ticks = 0;
+                if (wanted_animation == 0x0A) {
+                    last_zero_idle_vblank_count = vblank_count;
+                }
+            }
+        } else if (!zero_was_grounded) {
+            zero_animation_id = moving ? 0x07 : 0;
+            zero_animation_step = 0;
+            zero_animation_ticks = 0;
+            if (!moving) {
+                zero_idle_step = 0;
+                zero_idle_ticks = 0;
+            }
+            last_zero_idle_vblank_count = vblank_count;
+        } else if (moving && !dash_animation) {
+            if (zero_animation_id == 0 || zero_animation_id == 0x09) {
+                zero_animation_id = 0x07;
+                zero_animation_step = 0;
+                zero_animation_ticks = 0;
+            }
+        } else if (!moving && (zero_animation_id == 0x07 || zero_animation_id == 0x08)) {
+            zero_animation_id = 0;
+            zero_animation_step = 0;
+            zero_animation_ticks = 0;
+        }
+
+        if (zero_animation_id == 0) {
+            if (zero_idle_just_started) {
+                last_zero_idle_vblank_count = vblank_count;
+                zero_idle_just_started = 0;
+            } else {
+                uint32_t elapsed_vblanks = vblank_count - last_zero_idle_vblank_count;
+                last_zero_idle_vblank_count = vblank_count;
+                while (elapsed_vblanks-- > 0) {
+                    zero_idle_ticks++;
+                    if (zero_idle_ticks >= zero_idle_frame_durations[zero_idle_step]) {
+                        zero_idle_ticks = 0;
+                        zero_idle_step++;
+                        if (zero_idle_step >= ZERO_IDLE_STEP_COUNT) zero_idle_step = 1;
+                    }
+                }
+            }
+        } else {
+            const int *sequence_frames, *sequence_durations;
+            int sequence_count;
+            zero_animation_sequence(zero_animation_id, &sequence_frames,
+                                    &sequence_durations, &sequence_count);
+            uint32_t elapsed_vblanks = vblank_count - last_zero_idle_vblank_count;
+            last_zero_idle_vblank_count = vblank_count;
+            while (elapsed_vblanks-- > 0) {
+                zero_animation_ticks++;
+                if (zero_animation_ticks >= sequence_durations[zero_animation_step]) {
+                    zero_animation_ticks = 0;
+                    if (zero_animation_id == 0x07 && zero_animation_step == 1) {
+                        zero_animation_id = 0x08;
+                        zero_animation_step = 0;
+                        break;
+                    }
+                    zero_animation_step++;
+                    if (zero_animation_step >= sequence_count) {
+                        if (zero_animation_id == 0x07) {
+                            zero_animation_id = 0x08;
+                            zero_animation_step = 0;
+                        } else if (zero_animation_id == 0x08) {
+                            zero_animation_step = 0;
+                        } else if (zero_animation_id == 0x0A) {
+                            zero_animation_step = 3;
+                        } else if (zero_animation_id == 0x0B) {
+                            zero_animation_step = 5;
+                        } else if (zero_animation_id == 0x0C) {
+                            zero_animation_id = 0x09;
+                            zero_animation_step = 0;
+                        } else {
+                            zero_animation_id = 0;
+                            zero_animation_step = 0;
+                            zero_idle_step = 0;
+                            zero_idle_ticks = 0;
+                        }
+                    }
+                }
+            }
+            if (zero_animation_id != 0) {
+                zero_animation_sequence(zero_animation_id, &sequence_frames,
+                                        &sequence_durations, &sequence_count);
+                zero_frame_id = sequence_frames[zero_animation_step];
+            }
+        }
+            }
+            if (ground_dash_active && zero_dash_animation_id != 0x10) {
+                zero_dash_animation_id = 0x10;
+                zero_dash_animation_step = 0;
+                zero_dash_animation_ticks = 0;
+                zero_dash_animation_just_started = 1;
+            } else if (!ground_dash_active &&
+                       dash_animation_state == DASH_ANIMATION_END &&
+                       zero_dash_animation_id != 0x11) {
+                zero_dash_animation_id = 0x11;
+                zero_dash_animation_step = 0;
+                zero_dash_animation_ticks = 0;
+                zero_dash_animation_just_started = 1;
+            }
+
+            // Pause Zero's ground-dash sequence in the air so jump/fall poses
+            // remain visible; resume the dash timing after landing if active.
+            if (!grounded) {
+                last_zero_dash_vblank_count = vblank_count;
+            } else if (zero_dash_animation_id == 0x10 ||
+                       zero_dash_animation_id == 0x11) {
+                if (zero_dash_animation_just_started) {
+                    last_zero_dash_vblank_count = vblank_count;
+                    zero_dash_animation_just_started = 0;
+                } else {
+                    uint32_t elapsed_vblanks =
+                        vblank_count - last_zero_dash_vblank_count;
+                    last_zero_dash_vblank_count = vblank_count;
+                    while (elapsed_vblanks-- > 0 &&
+                           zero_dash_animation_id != 0) {
+                        const int *durations = zero_dash_animation_id == 0x10
+                            ? zero_dash_start_loop_durations
+                            : zero_dash_end_durations;
+                        int frame_count = zero_dash_animation_id == 0x10
+                            ? (int)(sizeof(zero_dash_start_loop_frames) /
+                                    sizeof(zero_dash_start_loop_frames[0]))
+                            : (int)(sizeof(zero_dash_end_frames) /
+                                    sizeof(zero_dash_end_frames[0]));
+                        zero_dash_animation_ticks++;
+                        if (zero_dash_animation_ticks >=
+                            durations[zero_dash_animation_step]) {
+                            zero_dash_animation_ticks = 0;
+                            zero_dash_animation_step++;
+                            if (zero_dash_animation_id == 0x10 &&
+                                zero_dash_animation_step >= frame_count) {
+                                zero_dash_animation_step = 8;
+                            } else if (zero_dash_animation_id == 0x11 &&
+                                       zero_dash_animation_step >= frame_count) {
+                                zero_dash_animation_id = 0;
+                                zero_dash_animation_step = 0;
+                            }
+                        }
+                    }
+                }
+                if (grounded && zero_dash_animation_id == 0x10) {
+                    zero_frame_id = zero_dash_start_loop_frames[
+                        zero_dash_animation_step];
+                } else if (grounded && zero_dash_animation_id == 0x11) {
+                    zero_frame_id = zero_dash_end_frames[
+                        zero_dash_animation_step];
+                }
+            }
+            zero_was_grounded = grounded;
+        }
+
+        if (!grounded && air_animation != AIR_ANIMATION_NONE) {
+            const int *durations = air_animation == AIR_ANIMATION_JUMP
+                ? jump_frame_durations : fall_frame_durations;
+            int frame_count = air_animation == AIR_ANIMATION_JUMP
+                ? JUMP_FRAME_COUNT : FALL_FRAME_COUNT;
+            if (air_frame_index < frame_count - 1) {
+                air_animation_ticks++;
+                if (air_animation_ticks >= durations[air_frame_index]) {
+                    air_animation_ticks = 0;
+                    air_frame_index++;
+                }
+            }
+        }
+
+        if (animation_moving != was_moving) {
+            animation_ticks = 0;
+            was_moving = animation_moving;
+        }
+
+        int walking_state = grounded && moving && horizontal_position_changed &&
+                            !dash_animation;
+        int entering_walking_state = walking_state && !was_walking_state;
+        if (entering_walking_state) {
+            walk_animation_step = 0;
+            walk_frame_index = walk_frame_sequence[0];
+            walk_animation_ticks = 0;
+        }
+
+        if (!dash_master && dash_animation && walk_loaded_count > 0) {
+            animation_ticks++;
+            if (animation_ticks >= IDLE_FRAME_TICKS) {
+                animation_ticks = 0;
+                walk_frame_index = (walk_frame_index + 1) % walk_loaded_count;
+            }
+        } else if (!animation_moving && idle_loaded_count > 1) {
+            animation_ticks++;
+            if (animation_ticks >= IDLE_FRAME_TICKS) {
+                animation_ticks = 0;
+                idle_frame_index = (idle_frame_index + 1) % idle_loaded_count;
+            }
+        }
+        was_walking_state = walking_state;
+
+        if (dash_animation_state != DASH_ANIMATION_NONE) {
+            uint32_t vblank_count = display_vblank_count;
+            if (dash_animation_just_started) {
+                last_dash_vblank_count = vblank_count;
+                dash_animation_just_started = 0;
+            } else {
+                uint32_t elapsed_vblanks = vblank_count - last_dash_vblank_count;
+                last_dash_vblank_count = vblank_count;
+                while (elapsed_vblanks-- > 0 &&
+                       dash_animation_state != DASH_ANIMATION_NONE) {
+                    const int *durations;
+                    int frame_count;
+                    if (dash_animation_state == DASH_ANIMATION_START) {
+                        durations = dash_start_durations;
+                        frame_count = DASH_START_LEN;
+                    } else if (dash_animation_state == DASH_ANIMATION_LOOP) {
+                        durations = dash_loop_durations;
+                        frame_count = DASH_LOOP_LEN;
+                    } else {
+                        durations = dash_end_durations;
+                        frame_count = DASH_END_LEN;
+                    }
+                    dash_animation_ticks++;
+                    if (dash_animation_ticks >= durations[dash_animation_step]) {
+                        dash_animation_ticks = 0;
+                        dash_animation_step++;
+                        if (dash_animation_step >= frame_count) {
+                            if (dash_animation_state == DASH_ANIMATION_START) {
+                                dash_animation_state = DASH_ANIMATION_LOOP;
+                                dash_animation_step = 0;
+                            } else if (dash_animation_state == DASH_ANIMATION_LOOP &&
+                                       ground_dash_active) {
+                                // Keep the active poses visible until dash
+                                // physics ends and switches the phase to END.
+                                dash_animation_step = 0;
+                            } else {
+                                dash_animation_state = DASH_ANIMATION_NONE;
+                                dash_animation_step = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        dash_animation = dash_animation_state != DASH_ANIMATION_NONE ||
+                        ground_dash_active || dash_stepped_this_tick;
+
+        if (selected_character == CHARACTER_FOURTH_ARMOR && fourth_armor_master) {
+            FourthArmorAnimation next_animation;
+            if (!grounded) {
+                next_animation = air_animation == AIR_ANIMATION_JUMP
+                    ? FOURTH_ANIMATION_JUMP : FOURTH_ANIMATION_FALL;
+            } else if (dash_animation_state == DASH_ANIMATION_END) {
+                next_animation = FOURTH_ANIMATION_DASH_END;
+            } else if (dash_animation) {
+                next_animation = FOURTH_ANIMATION_DASH;
+            } else if (walking_state) {
+                next_animation = FOURTH_ANIMATION_WALK;
+            } else {
+                next_animation = FOURTH_ANIMATION_IDLE;
+            }
+
+            if (next_animation != fourth_animation) {
+                fourth_animation = next_animation;
+                fourth_animation_step = 0;
+                fourth_animation_ticks = 0;
+                fourth_dash_looping = 0;
+                fourth_animation_just_started = 1;
+            }
+
+            uint32_t vblank_count = display_vblank_count;
+            if (fourth_animation_just_started) {
+                last_fourth_animation_vblank_count = vblank_count;
+                fourth_animation_just_started = 0;
+            } else {
+                uint32_t elapsed_vblanks = vblank_count - last_fourth_animation_vblank_count;
+                last_fourth_animation_vblank_count = vblank_count;
+
+                while (elapsed_vblanks-- > 0) {
+                    const int *durations;
+                    int frame_count;
+                    int looping = 0;
+                    switch (fourth_animation) {
+                        case FOURTH_ANIMATION_IDLE:
+                            durations = fourth_idle_durations;
+                            frame_count = (int)(sizeof(fourth_idle_frames) / sizeof(fourth_idle_frames[0]));
+                            looping = 1;
+                            break;
+                        case FOURTH_ANIMATION_WALK:
+                            durations = fourth_walk_durations;
+                            frame_count = (int)(sizeof(fourth_walk_frames) / sizeof(fourth_walk_frames[0]));
+                            looping = 1;
+                            break;
+                        case FOURTH_ANIMATION_JUMP:
+                            durations = fourth_jump_durations;
+                            frame_count = (int)(sizeof(fourth_jump_frames) / sizeof(fourth_jump_frames[0]));
+                            break;
+                        case FOURTH_ANIMATION_FALL:
+                            durations = fourth_fall_durations;
+                            frame_count = (int)(sizeof(fourth_fall_frames) / sizeof(fourth_fall_frames[0]));
+                            break;
+                        case FOURTH_ANIMATION_DASH_END:
+                            durations = fourth_dash_end_durations;
+                            frame_count = (int)(sizeof(fourth_dash_end_frames) / sizeof(fourth_dash_end_frames[0]));
+                            break;
+                        default:
+                            if (fourth_dash_looping) {
+                                durations = fourth_dash_loop_durations;
+                                frame_count = (int)(sizeof(fourth_dash_loop_frames) / sizeof(fourth_dash_loop_frames[0]));
+                                looping = 1;
+                            } else {
+                                durations = fourth_dash_start_durations;
+                                frame_count = (int)(sizeof(fourth_dash_start_frames) / sizeof(fourth_dash_start_frames[0]));
+                            }
+                            break;
+                    }
+
+                    fourth_animation_ticks++;
+                    if (fourth_animation_ticks >= durations[fourth_animation_step]) {
+                        fourth_animation_ticks = 0;
+                        fourth_animation_step++;
+                        if (fourth_animation_step >= frame_count) {
+                            if (fourth_animation == FOURTH_ANIMATION_DASH && !fourth_dash_looping) {
+                                fourth_dash_looping = 1;
+                                fourth_animation_step = 0;
+                            } else if (looping) {
+                                fourth_animation_step = 0;
+                            } else {
+                                fourth_animation_step = frame_count - 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            switch (fourth_animation) {
+                case FOURTH_ANIMATION_IDLE:
+                    fourth_frame_index = fourth_idle_frames[fourth_animation_step];
+                    break;
+                case FOURTH_ANIMATION_WALK:
+                    fourth_frame_index = fourth_walk_frames[fourth_animation_step];
+                    break;
+                case FOURTH_ANIMATION_JUMP:
+                    fourth_frame_index = fourth_jump_frames[fourth_animation_step];
+                    break;
+                case FOURTH_ANIMATION_FALL:
+                    fourth_frame_index = fourth_fall_frames[fourth_animation_step];
+                    break;
+                case FOURTH_ANIMATION_DASH_END:
+                    fourth_frame_index = fourth_dash_end_frames[fourth_animation_step];
+                    break;
+                default:
+                    fourth_frame_index = fourth_dash_looping
+                        ? fourth_dash_loop_frames[fourth_animation_step]
+                        : fourth_dash_start_frames[fourth_animation_step];
+                    break;
+            }
+        }
+
+        if (shoot_active && (!grounded || moving || ground_dash_active)) {
+            shoot_active = 0;
+            shoot_step = 0;
+            shoot_ticks = 0;
+            shoot_pose_ticks = 0;
+            shoot_just_started = 0;
+        }
+        
+        if (shoot_active) {
+            uint32_t vblank_count = display_vblank_count;
+
+            if (shoot_just_started) {
+                last_shoot_vblank_count = vblank_count;
+                shoot_just_started = 0;
+            } else {
+                uint32_t elapsed_vblanks =
+                    vblank_count - last_shoot_vblank_count;
+
+                if (elapsed_vblanks > 0) {
+                    last_shoot_vblank_count = vblank_count;
+
+                    while (elapsed_vblanks-- > 0 && shoot_active) {
+                        shoot_pose_ticks++;
+                        shoot_ticks++;
+
+                        if (shoot_pose_ticks >= shoot_pose_limit) {
+                            shoot_active = 0;
+                            shoot_step = 0;
+                            shoot_ticks = 0;
+                            shoot_pose_ticks = 0;
+                            shoot_charge_ticks = 0;
+                        } else {
+                            const int *sequence_ticks = shoot_seq_ticks;
+                            int sequence_length = SHOOT_SEQ_LEN;
+                            if (shoot_charge_ticks == BUSTER_CHARGE_MAX_TICKS) {
+                                sequence_ticks = full_shoot_seq_ticks;
+                                sequence_length = 7;
+                            } else if (shoot_charge_ticks >= BUSTER_CHARGE_PARTIAL_TICKS) {
+                                sequence_ticks = partial_shoot_seq_ticks;
+                            }
+                            if (shoot_ticks >= sequence_ticks[shoot_step]) {
+                                shoot_ticks = 0;
+                                if (shoot_step < sequence_length - 1) {
+                                    shoot_step++;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+        }
+        if (selected_character == CHARACTER_FOURTH_ARMOR) {
+            if (fourth_shoot_release_pending && fourth_shoot_cooldown_ticks == 0 &&
+                grounded && !moving && !dash_animation) {
+                fourth_shoot_release_pending = 0;
+                fourth_buster_shoot_animation =
+                    fourth_pending_shot_charge_ticks >= BUSTER_CHARGE_FULL_TICKS
+                        ? 0x5B
+                        : fourth_pending_shot_charge_ticks >= BUSTER_CHARGE_PARTIAL_TICKS
+                            ? 0x5A : 0x58;
+                fourth_buster_shoot_active = 1;
+                fourth_buster_shoot_step = 0;
+                fourth_buster_shoot_ticks = 0;
+                fourth_buster_shoot_pose_ticks = 0;
+                fourth_buster_shoot_pose_limit =
+                    fourth_buster_shoot_animation == 0x5B
+                        ? FULL_SHOOT_ATTACK_POSE_TICKS
+                        : fourth_buster_shoot_animation == 0x5A
+                            ? PARTIAL_SHOOT_ATTACK_POSE_TICKS
+                            : SHOOT_ATTACK_POSE_TICKS;
+                last_fourth_buster_shoot_vblank_count = display_vblank_count;
+                fourth_shoot_cooldown_ticks = 6;
+                last_fourth_shoot_input_vblank_count = display_vblank_count;
+            }
+
+            if (fourth_buster_shoot_active &&
+                (!grounded || moving || dash_animation)) {
+                fourth_buster_shoot_active = 0;
+                fourth_buster_shoot_step = 0;
+                fourth_buster_shoot_ticks = 0;
+                fourth_buster_shoot_pose_ticks = 0;
+            }
+
+            if (fourth_buster_shoot_active) {
+                uint32_t elapsed_vblanks = display_vblank_count -
+                    last_fourth_buster_shoot_vblank_count;
+                last_fourth_buster_shoot_vblank_count = display_vblank_count;
+                const int *durations;
+                int frame_count;
+                if (fourth_buster_shoot_animation == 0x5B) {
+                    durations = fourth_buster_5b_durations;
+                    frame_count = (int)(sizeof(fourth_buster_5b_frames) /
+                                        sizeof(fourth_buster_5b_frames[0]));
+                } else if (fourth_buster_shoot_animation == 0x5A) {
+                    durations = fourth_buster_5a_durations;
+                    frame_count = (int)(sizeof(fourth_buster_5a_frames) /
+                                        sizeof(fourth_buster_5a_frames[0]));
+                } else {
+                    durations = fourth_buster_58_durations;
+                    frame_count = (int)(sizeof(fourth_buster_58_frames) /
+                                        sizeof(fourth_buster_58_frames[0]));
+                }
+                while (elapsed_vblanks-- > 0 && fourth_buster_shoot_active) {
+                    fourth_buster_shoot_pose_ticks++;
+                    if (fourth_buster_shoot_pose_ticks >=
+                        fourth_buster_shoot_pose_limit) {
+                        fourth_buster_shoot_active = 0;
+                        fourth_buster_shoot_step = 0;
+                        fourth_buster_shoot_ticks = 0;
+                        fourth_buster_shoot_pose_ticks = 0;
+                        break;
+                    }
+                    fourth_buster_shoot_ticks++;
+                    if (fourth_buster_shoot_ticks >=
+                        durations[fourth_buster_shoot_step]) {
+                        fourth_buster_shoot_ticks = 0;
+                        fourth_buster_shoot_step++;
+                        if (fourth_buster_shoot_step >= frame_count) {
+                            fourth_buster_shoot_active = 0;
+                            fourth_buster_shoot_step = 0;
+                        }
+                    }
+                }
+            }
+            if (fourth_buster_shoot_active) {
+                if (fourth_buster_shoot_animation == 0x5B) {
+                    fourth_frame_index =
+                        fourth_buster_5b_frames[fourth_buster_shoot_step];
+                } else if (fourth_buster_shoot_animation == 0x5A) {
+                    fourth_frame_index =
+                        fourth_buster_5a_frames[fourth_buster_shoot_step];
+                } else {
+                    fourth_frame_index =
+                        fourth_buster_58_frames[fourth_buster_shoot_step];
+                }
+            }
+        } else {
+            fourth_buster_shoot_active = 0;
+            fourth_buster_shoot_step = 0;
+            fourth_buster_shoot_ticks = 0;
+            fourth_buster_shoot_pose_ticks = 0;
+        }
+        surface_t *disp = display_get();
+        
+        // Normal X walking animation: 2 startup poses, then 14-pose loop.
+        // The dedicated moving-shot state owns its own timing below.
+        if (walking_state && !normal_x_walk_shoot_active) {
+            uint32_t vblank_count = display_vblank_count;
+
+            if (entering_walking_state) {
+                last_walk_vblank_count = vblank_count;
+            } else {
+                uint32_t elapsed_vblanks =
+                    vblank_count - last_walk_vblank_count;
+
+                if (elapsed_vblanks > 0) {
+                    last_walk_vblank_count = vblank_count;
+
+                    while (elapsed_vblanks-- > 0) {
+                        walk_animation_ticks++;
+
+                        if (walk_animation_ticks >=
+                            walk_frame_durations[walk_animation_step]) {
+
+                            walk_animation_ticks = 0;
+
+                            if (walk_animation_step <
+                                WALK_START_STEP_COUNT) {
+                                walk_animation_step++;
+                            } else {
+                                walk_animation_step =
+                                    WALK_START_STEP_COUNT +
+                                    ((walk_animation_step -
+                                      WALK_START_STEP_COUNT + 1) %
+                                     WALK_LOOP_STEP_COUNT);
+                            }
+
+                            walk_frame_index =
+                                walk_frame_sequence[walk_animation_step];
+                        }
+                    }
+                }
+            }
+        } else if (!normal_x_walk_shoot_active) {
+            last_walk_vblank_count = display_vblank_count;
+        }
+
+        if (normal_x_walk_shoot_active) {
+            uint32_t vblank_count = display_vblank_count;
+            uint32_t elapsed_vblanks = vblank_count -
+                last_normal_x_walk_shoot_vblank_count;
+            last_normal_x_walk_shoot_vblank_count = vblank_count;
+
+            if (!shoot_held) {
+                if (elapsed_vblanks >=
+                    (uint32_t)normal_x_walk_shoot_grace_vblanks) {
+                    normal_x_walk_shoot_grace_vblanks = 0;
+                } else {
+                    normal_x_walk_shoot_grace_vblanks -=
+                        (int)elapsed_vblanks;
+                }
+            }
+
+            if (selected_character != CHARACTER_NORMAL_X || !grounded ||
+                !moving || normal_x_walk_shoot_grace_vblanks <= 0 ||
+                ground_dash_active) {
+                // Map the dedicated sequence back onto the ordinary walking
+                // progression before leaving it.  The loop steps are
+                // phase-aligned with normal walking; startup steps clamp to
+                // the ordinary two-step startup.
+                if (normal_x_walk_shoot_starting) {
+                    walk_animation_step = normal_x_walk_shoot_start_step;
+                    if (walk_animation_step > WALK_START_STEP_COUNT) {
+                        walk_animation_step = WALK_START_STEP_COUNT;
+                    }
+                } else {
+                    walk_animation_step = WALK_START_STEP_COUNT +
+                        normal_x_walk_shoot_loop_step;
+                }
+                walk_frame_index = walk_frame_sequence[walk_animation_step];
+                walk_animation_ticks = 0;
+                normal_x_walk_shoot_active = 0;
+                normal_x_walk_shoot_starting = 0;
+                normal_x_walk_shoot_start_step = 0;
+                normal_x_walk_shoot_loop_step = 0;
+                normal_x_walk_shoot_ticks = 0;
+                normal_x_walk_shoot_grace_vblanks = 0;
+                last_normal_x_walk_shoot_vblank_count = display_vblank_count;
+            } else {
+                while (elapsed_vblanks-- > 0) {
+                    const int *durations = normal_x_walk_shoot_starting
+                        ? normal_x_walk_shoot_start_durations
+                        : normal_x_walk_shoot_loop_durations;
+                    int step_count = normal_x_walk_shoot_starting
+                        ? NORMAL_X_WALK_SHOOT_START_STEP_COUNT
+                        : NORMAL_X_WALK_SHOOT_LOOP_STEP_COUNT;
+
+                    normal_x_walk_shoot_ticks++;
+                    if (normal_x_walk_shoot_ticks <
+                        durations[normal_x_walk_shoot_starting
+                            ? normal_x_walk_shoot_start_step
+                            : normal_x_walk_shoot_loop_step]) {
+                        continue;
+                    }
+
+                    normal_x_walk_shoot_ticks = 0;
+                    if (normal_x_walk_shoot_starting) {
+                        // Animation 0x77's third entry repeats frame 004 with
+                        // duration 96 and relative_step -1.  It is the PS1
+                        // terminal transition marker: once visible startup
+                        // steps 002/004 finish, enter animation 0x78 rather
+                        // than displaying the marker as a long idle hold.
+                        if (normal_x_walk_shoot_start_step < step_count - 2) {
+                            normal_x_walk_shoot_start_step++;
+                        } else {
+                            normal_x_walk_shoot_starting = 0;
+                            normal_x_walk_shoot_loop_step = 0;
+                        }
+                    } else {
+                        normal_x_walk_shoot_loop_step =
+                            (normal_x_walk_shoot_loop_step + 1) % step_count;
+                    }
+                }
+
+                if (normal_x_walk_shoot_starting) {
+                    walk_animation_step = normal_x_walk_shoot_start_step;
+                } else {
+                    walk_animation_step = WALK_START_STEP_COUNT +
+                        normal_x_walk_shoot_loop_step;
+                }
+                walk_frame_index = walk_frame_sequence[walk_animation_step];
+            }
+        }
+
+        rdpq_attach(disp, NULL);
+        if (selected_character == CHARACTER_FOURTH_ARMOR) {
+            rdpq_clear(RGBA32(0, 0, 0, 255));
+        } else {
+            rdpq_clear((color_t){0, 0, 0, 0});
+        }
+        int selected_charge_ticks = charge_ticks;
+        if (selected_character == CHARACTER_NORMAL_X && !shoot_held) {
+            if (shoot_release_pending) {
+                selected_charge_ticks = pending_shot_charge_ticks;
+            } else if (shoot_active) {
+                selected_charge_ticks = shoot_charge_ticks;
+            }
+        }
+
+        int flip_x = !facing_left;
+        sprite_t *base_sheet = NULL;
+        const SpriteRect *active_rect = NULL;
+        const FourthArmorAtlasFrame *fourth_active_frame = NULL;
+        FourthBusterLayerFrame *fourth_buster_active_layers = NULL;
+        FourthBusterFrame *fourth_buster_active_frame = NULL;
+        int src_y_offset = 0;
+        sprite_t *fallback_single_frame = NULL;
+        sprite_t *zero_saber_weapon_sprite = NULL;
+        int zero_saber_rendering = selected_character == CHARACTER_ZERO && zero_saber_active;
+        int zero_dash_rendering = selected_character == CHARACTER_ZERO &&
+                                  !zero_saber_rendering && zero_frame_id >= 44 &&
+                                  zero_frame_id <= 52;
+        int charged_shot_origin_active = 0;
+        int charged_shot_origin_x = 0;
+        int charged_shot_origin_y = 0;
+
+        // Choose base X's sprite sheet and crop rect for this tick.
+        if (selected_character == CHARACTER_ZERO) {
+            if (zero_saber_rendering) {
+                fallback_single_frame = zero_saber_player_sprites
+                    [zero_saber_animation_index][zero_saber_step];
+                if (zero_saber_weapon_active) {
+                    zero_saber_weapon_sprite = zero_saber_weapon_sprites
+                        [zero_saber_weapon_animation_index][zero_saber_weapon_step];
+                }
+            } else if (zero_dash_rendering) {
+                fallback_single_frame = zero_dash_frames
+                    [zero_frame_id - ZERO_DASH_FRAME_FIRST];
+            } else {
+                fallback_single_frame = zero_frame_id >= 3
+                    ? zero_movement_frames[zero_frame_id - 3]
+                    : zero_idle_frames[zero_idle_frame_indices[zero_idle_step]];
+            }
+        } else if (selected_character == CHARACTER_FOURTH_ARMOR && fourth_armor_master) {
+            if (fourth_frame_index >= 0 && fourth_frame_index < 88) {
+                fourth_active_frame = &fourth_armor_atlas_frames[fourth_frame_index];
+            }
+        } else if (grounded && dash_animation && dash_master &&
+                   dash_animation_state != DASH_ANIMATION_NONE) {
+            int dash_frame = -1;
+            if (dash_animation_state == DASH_ANIMATION_START) {
+                dash_frame = dash_start_frames[dash_animation_step];
+            } else if (dash_animation_state == DASH_ANIMATION_LOOP) {
+                dash_frame = dash_loop_frames[dash_animation_step];
+            } else if (dash_animation_state == DASH_ANIMATION_END) {
+                dash_frame = dash_end_frames[dash_animation_step];
+            }
+            base_sheet = dash_master;
+            active_rect = &dash_frame_rects[dash_frame];
+        } else if (selected_character == CHARACTER_NORMAL_X &&
+                   normal_x_walk_shoot_active && moving &&
+                   normal_x_walk_shoot_available) {
+            int frame_index;
+            if (normal_x_walk_shoot_starting) {
+                frame_index = normal_x_walk_shoot_start_frame_indices[
+                    normal_x_walk_shoot_start_step];
+            } else {
+                frame_index = normal_x_walk_shoot_loop_frame_indices[
+                    normal_x_walk_shoot_loop_step];
+            }
+            fallback_single_frame = normal_x_walk_shoot_frames[frame_index];
+        } else if (selected_character == CHARACTER_NORMAL_X && charging_buster && grounded &&
+                   !shoot_active && !shoot_release_pending && !walking_state &&
+                   !dash_animation) {
+            // Keep the regular standing idle pose visible for every held charge value.
+            if (idle_master && idle_loaded_count > 0) {
+                base_sheet = idle_master;
+                active_rect = &idle_frame_rects[idle_frame_index];
+            }
+        } else if ((shoot_active || shoot_release_pending) && grounded && !walking_state &&
+                   !dash_animation) {
+            if (selected_charge_ticks == BUSTER_CHARGE_MAX_TICKS && full_charge_master) {
+                const ChargedShotFrame *frame = &full_shoot_frames[shoot_step];
+                base_sheet = full_charge_master;
+                active_rect = &frame->rect;
+                charged_shot_origin_active = 1;
+                charged_shot_origin_x = frame->origin_x;
+                charged_shot_origin_y = frame->origin_y;
+            } else if (selected_charge_ticks >= BUSTER_CHARGE_PARTIAL_TICKS &&
+                       partial_charge_master) {
+                base_sheet = partial_charge_master;
+                active_rect = &shoot_frame_rects[partial_shoot_frame_indices[shoot_step]];
+            } else if (shoot_master) {
+                int f_idx = shoot_seq[shoot_step];
+                base_sheet = shoot_master;
+                active_rect = &shoot_frame_rects[f_idx];
+            }
+        } else if (!grounded && jump_fall_master && air_animation != AIR_ANIMATION_NONE) {
+            base_sheet = jump_fall_master;
+            active_rect = (air_animation == AIR_ANIMATION_JUMP)
+                ? &jump_frame_rects[air_frame_index]
+                : &fall_frame_rects[air_frame_index];
+            src_y_offset = JUMP_FALL_ATLAS_SOURCE_Y;
+        } else if (walking_state && normal_x_walk_sheet_available) {
+            int seq_index = walk_frame_sequence[walk_animation_step];
+            if (seq_index < 0 || seq_index >= WALK_ANIMATION_STEP_COUNT) {
+                seq_index = walk_animation_step % WALK_ANIMATION_STEP_COUNT;
+            }
+            base_sheet = normal_x_walk_sheet;
+            active_rect = &normal_x_walk_sheet_rects[seq_index];
+        } else if ((dash_animation ||
+                    (walking_state && !normal_x_walk_sheet_available) ||
+                    (!grounded && !jump_fall_master && animation_moving)) &&
+                   walk_loaded_count > 0) {
+            if (walk_master) {
+                base_sheet = walk_master;
+                active_rect = &walk_frame_rects[walk_frame_index];
+            } else {
+                fallback_single_frame = walk_frames[walk_frame_index];
+            }
+        } else if ((grounded || !jump_fall_master) && idle_master && idle_loaded_count > 0 &&
+                   (!animation_moving || (grounded && !walking_state && !dash_animation))) {
+            base_sheet = idle_master;
+            active_rect = &idle_frame_rects[idle_frame_index];
+        }
+
+        // Fourth Armor shooting uses the source-frame mapping while the draw
+        // path applies one stable horizontal player anchor.
+        int fourth_shoot_source_frame = -1;
+        if (selected_character == CHARACTER_FOURTH_ARMOR &&
+            fourth_buster_shoot_active) {
+            fourth_shoot_source_frame = current_fourth_buster_source_frame(
+                fourth_buster_shoot_animation, fourth_buster_shoot_step);
+            fourth_buster_active_layers = find_fourth_buster_layer_frame(
+                fourth_shoot_source_frame);
+            fourth_buster_active_frame = find_fourth_buster_frame(
+                fourth_shoot_source_frame);
+        }
+
+        sprite_t *fourth_supplied_shooting_sprite = NULL;
+        const FourthArmorAtlasFrame *fourth_supplied_shooting_frame = NULL;
+        const SpritePoseDef *fourth_pl00_idle_pose = NULL;
+        if (selected_character == CHARACTER_FOURTH_ARMOR &&
+            fourth_armor_pl00_component_atlas &&
+            !fourth_buster_shoot_active &&
+            fourth_animation == FOURTH_ANIMATION_IDLE &&
+            fourth_frame_index == 0) {
+            // The generated pose table is ordered by standard idle step;
+            // entry zero is the validated PL00 frame-0 pose.
+            fourth_pl00_idle_pose = &fourth_armor_pl00_sprite_set.poses[0];
+        }
+        if (selected_character == CHARACTER_FOURTH_ARMOR &&
+            fourth_buster_shoot_active) {
+            fourth_supplied_shooting_sprite = fourth_buster_shooting_sprite(
+                fourth_buster_shoot_animation, fourth_buster_shoot_step);
+            fourth_supplied_shooting_frame = fourth_buster_shooting_atlas_frame(
+                fourth_buster_shoot_animation, fourth_buster_shoot_step);
+        }
+
+        // Standalone reconstructed poses are eligible only when their loaded
+        // surface dimensions match the atlas metadata used for the crop.
+        // Otherwise let the existing split-component/original-atlas fallback
+        // render the pose instead of requesting texels outside the sprite.
+        int fourth_supplied_shooting_dimensions_match =
+            fourth_supplied_shooting_sprite &&
+            fourth_supplied_shooting_frame &&
+            fourth_supplied_shooting_sprite->width ==
+                fourth_supplied_shooting_frame->width &&
+            fourth_supplied_shooting_sprite->height ==
+                fourth_supplied_shooting_frame->height;
+
+        if (fourth_pl00_idle_pose) {
+            draw_component_pose(
+                &fourth_armor_pl00_sprite_set,
+                fourth_armor_pl00_component_atlas,
+                fourth_pl00_idle_pose,
+                player_x + player_width / 2,
+                player_y + player_height,
+                facing_left);
+        } else if (fourth_supplied_shooting_dimensions_match) {
+            // The supplied frame is a complete Fourth Armor pose. Preserve
+            // its native canvas while keeping its bottom edge on the player
+            // ground anchor.
+            int origin_x = fourth_shooting_origin_x(
+                fourth_supplied_shooting_frame->width, flip_x);
+            int draw_x = player_x + player_width / 2 - origin_x;
+            int draw_y = player_y + player_height -
+                         fourth_supplied_shooting_frame->height;
+            SpriteRect supplied_rect = {
+                0, 0, fourth_supplied_shooting_frame->width,
+                fourth_supplied_shooting_frame->height,
+            };
+            blit_sprite_crop(fourth_supplied_shooting_sprite, &supplied_rect,
+                             0, draw_x, draw_y, flip_x);
+        } else if (fourth_buster_active_layers && fourth_buster_active_frame &&
+            fourth_buster_active_layers->before_sprite &&
+            fourth_buster_active_layers->after_sprite) {
+            int origin_x = fourth_shooting_origin_x(
+                fourth_buster_active_layers->width, flip_x);
+            int draw_x = player_x + player_width / 2 - origin_x;
+            int draw_y = player_y + player_height - fourth_buster_active_layers->height;
+            SpriteRect layer_rect = {
+                0, 0, fourth_buster_active_layers->width,
+                fourth_buster_active_layers->height,
+            };
+            blit_sprite_crop(fourth_buster_active_layers->before_sprite,
+                             &layer_rect, 0, draw_x, draw_y, flip_x);
+            draw_fourth_buster_components(
+                fourth_buster_active_frame,
+                player_x + player_width / 2,
+                player_y + player_height,
+                facing_left);
+            blit_sprite_crop(fourth_buster_active_layers->after_sprite,
+                             &layer_rect, 0, draw_x, draw_y, flip_x);
+        } else if (fourth_active_frame) {
+            SpriteRect fourth_rect = {
+                fourth_active_frame->x,
+                fourth_active_frame->y,
+                fourth_active_frame->width,
+                fourth_active_frame->height,
+            };
+            int origin_x = fourth_buster_shoot_active
+                ? fourth_shooting_origin_x(fourth_active_frame->width, flip_x)
+                : (flip_x && fourth_active_frame->mirror_origin_x
+                    ? fourth_active_frame->width - fourth_active_frame->origin_x
+                    : fourth_active_frame->origin_x);
+            int draw_x = player_x + player_width / 2 - origin_x;
+            int draw_y = player_y + player_height -
+                         (fourth_buster_shoot_active
+                             ? fourth_active_frame->height
+                             : fourth_active_frame->origin_y);
+            blit_sprite_crop(fourth_armor_master, &fourth_rect, 0,
+                             draw_x, draw_y, flip_x);
+        } else if (base_sheet && active_rect) {
+            // Existing Normal X rendering path remains unchanged.
+            int draw_x;
+            int draw_y;
+            if (charged_shot_origin_active) {
+                int origin_x = charged_shot_origin_x;
+                if (flip_x) {
+                    origin_x = active_rect->width - origin_x;
+                }
+                draw_x = player_x + player_width / 2 - origin_x;
+                draw_y = player_y + player_height - charged_shot_origin_y;
+            } else {
+                draw_x = player_x + (player_width - active_rect->width) / 2;
+                draw_y = player_y + player_height - active_rect->height;
+            }
+            if (base_sheet == shoot_master || base_sheet == dash_master ||
+                base_sheet == partial_charge_master || base_sheet == full_charge_master ||
+                base_sheet == charge_idle_master) {
+                // Use the sprite-aware blitter for cropped sprite-atlas poses.
+                rdpq_set_mode_standard();
+                rdpq_mode_alphacompare(1);
+                rdpq_sprite_blit(base_sheet, draw_x, draw_y, &(rdpq_blitparms_t){
+                    .s0     = active_rect->x,
+                    .t0     = active_rect->y,
+                    .width  = active_rect->width,
+                    .height = active_rect->height,
+                    .flip_x = flip_x,
+                });
+            } else {
+                blit_sprite_crop(base_sheet, active_rect, src_y_offset, draw_x, draw_y, flip_x);
+            }
+
+            // 2. Layer active Fourth Armor pieces over the exact same pose & position.
+            draw_fourth_armor_overlays(
+                armor_leg_sheet, armor_body_sheet,
+                armor_head_sheet, armor_arm_sheet,
+                &armor_flags, active_rect, src_y_offset, draw_x, draw_y, flip_x
+            );
+        } else if (fallback_single_frame) {
+            int draw_x;
+            int draw_y;
+            int walk_shoot_visible = selected_character == CHARACTER_NORMAL_X &&
+                normal_x_walk_shoot_active && normal_x_walk_shoot_available;
+            const SpriteRect *walk_shoot_rect = NULL;
+            if (walk_shoot_visible) {
+                int frame_index = normal_x_walk_shoot_starting
+                    ? normal_x_walk_shoot_start_frame_indices[
+                        normal_x_walk_shoot_start_step]
+                    : normal_x_walk_shoot_loop_frame_indices[
+                        normal_x_walk_shoot_loop_step];
+                walk_shoot_rect = &normal_x_walk_shoot_visible_rects[frame_index];
+                draw_x = flip_x
+                    ? player_x + player_width -
+                        normal_x_walk_shoot_anchor_x[frame_index] -
+                        walk_shoot_rect->width
+                    : player_x + normal_x_walk_shoot_anchor_x[frame_index];
+                draw_y = player_y + normal_x_walk_shoot_anchor_y[frame_index];
+            } else if (zero_dash_rendering) {
+                const ZeroDashFrameBounds *bounds =
+                    &zero_dash_frame_bounds[zero_frame_id - ZERO_DASH_FRAME_FIRST];
+                int canvas_left = player_x + (player_width - 64) / 2;
+                int world_origin_x = canvas_left + ZERO_SABER_BASE_CANVAS_ORIGIN_X;
+                int world_origin_y = player_y + player_height - 64 + ZERO_SABER_CANVAS_ORIGIN_Y;
+                draw_x = world_origin_x + (flip_x ? -bounds->max_x : bounds->min_x);
+                draw_y = world_origin_y + bounds->min_y;
+            } else if (zero_saber_rendering) {
+                draw_x = player_x + (player_width - 64) / 2 + ZERO_SABER_BASE_CANVAS_ORIGIN_X
+                         - ZERO_SABER_CANVAS_ORIGIN_X;
+                draw_y = player_y + player_height - 64;
+            } else {
+                draw_x = player_x + (player_width - fallback_single_frame->width) / 2;
+                draw_y = player_y + player_height - fallback_single_frame->height;
+                // PL01 uses origin (24,40) on both canvases. The 64x64
+                // sprite is flipped when Zero faces right, moving its origin
+                // to X=40; shift it back to the saber anchor at X=24.
+                if (selected_character == CHARACTER_ZERO && !facing_left) {
+                    draw_x -= 64 - 2 * ZERO_SABER_BASE_CANVAS_ORIGIN_X;
+                }
+            }
+            if (!zero_saber_rendering && selected_character == CHARACTER_ZERO &&
+                zero_frame_id >= 29 && zero_frame_id <= 32) {
+                draw_y -= 32;
+            }
+            rdpq_set_mode_standard();
+            rdpq_mode_alphacompare(1);
+            if (walk_shoot_visible) {
+                blit_sprite_crop(fallback_single_frame, walk_shoot_rect, 0,
+                                 draw_x, draw_y, flip_x);
+            } else {
+                rdpq_sprite_blit(fallback_single_frame, draw_x, draw_y, &(rdpq_blitparms_t){
+                    .flip_x = flip_x,
+                });
+            }
+            if (!zero_saber_rendering && selected_character == CHARACTER_ZERO &&
+                zero_frame_id >= 29 && zero_frame_id <= 32) {
+                sprite_t *lower = zero_movement_lower_frames[zero_frame_id - 29];
+                if (lower) {
+                    rdpq_sprite_blit(lower, draw_x, draw_y + 64, &(rdpq_blitparms_t){
+                        .flip_x = flip_x,
+                    });
+                }
+            }
+        }
+
+        if (zero_saber_weapon_sprite) {
+            int draw_x = player_x + (player_width - 64) / 2 + ZERO_SABER_BASE_CANVAS_ORIGIN_X
+                         - ZERO_SABER_CANVAS_ORIGIN_X;
+            int draw_y = player_y + player_height - 64;
+            rdpq_set_mode_standard();
+            rdpq_mode_alphacompare(1);
+            rdpq_sprite_blit(zero_saber_weapon_sprite, draw_x, draw_y, &(rdpq_blitparms_t){
+                .flip_x = flip_x,
+            });
+        }
+
+        if (selected_character == CHARACTER_NORMAL_X) {
+            draw_normal_x_projectiles(normal_x_projectiles,
+                                      normal_x_buster_frames);
+        }
+
+        rdpq_detach_show();
+    }
+}
