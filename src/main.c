@@ -13,6 +13,10 @@
 #define WALK_ANIMATION_STEP_COUNT 16
 #define WALK_START_STEP_COUNT 2
 #define WALK_LOOP_STEP_COUNT 14
+#define NORMAL_X_WALK_SHOOT_FRAME_COUNT 16
+#define NORMAL_X_WALK_SHOOT_START_STEP_COUNT 3
+#define NORMAL_X_WALK_SHOOT_LOOP_STEP_COUNT 14
+#define NORMAL_X_WALK_SHOOT_GRACE_VBLANKS 30
 #define NORMAL_X_WALK_SHEET_WIDTH 214
 #define NORMAL_X_WALK_SHEET_HEIGHT 218
 #define NORMAL_X_WALK_CANVAS_SIZE 60
@@ -87,6 +91,8 @@ typedef struct {
     int launch_ticks;
     int animation_frame;
     int facing_left;
+    int muzzle_x;
+    int muzzle_y;
     int x_fp;
     int y_fp;
     int velocity_x_fp;
@@ -217,11 +223,8 @@ static const NormalXBusterMuzzleOffset *normal_x_buster_muzzle_offset(
 static void normal_x_projectile_place_at_muzzle(
     NormalXBusterProjectile *projectile,
     int player_x_fp, int player_y_fp,
-    int shoot_step, int facing_left)
+    int facing_left)
 {
-    const NormalXBusterMuzzleOffset *offset =
-        normal_x_buster_muzzle_offset(shoot_step);
-    int muzzle_x = facing_left ? offset->left_x : offset->right_x;
     int animation_frame = projectile->animation_frame;
     if (animation_frame < 0 || animation_frame >= 4) {
         animation_frame = 0;
@@ -230,15 +233,15 @@ static void normal_x_projectile_place_at_muzzle(
         ? normal_x_buster_art_front_x_left[animation_frame]
         : normal_x_buster_art_front_x_right[animation_frame];
     projectile->x_fp = player_x_fp +
-        (muzzle_x - projectile_front_x) * PHYSICS_ONE;
+        (projectile->muzzle_x - projectile_front_x) * PHYSICS_ONE;
     projectile->y_fp = player_y_fp +
-        (offset->y - NORMAL_X_BUSTER_ART_CENTER_Y) * PHYSICS_ONE;
+        (projectile->muzzle_y - NORMAL_X_BUSTER_ART_CENTER_Y) * PHYSICS_ONE;
 }
 
 static int spawn_normal_x_projectile(
     NormalXBusterProjectile *projectiles,
     int player_x_fp, int player_y_fp,
-    int shoot_step, int facing_left)
+    int shoot_step, int facing_left, int walking_shooting)
 {
     for (int i = 0; i < NORMAL_X_PROJECTILE_COUNT; i++) {
         NormalXBusterProjectile *projectile = &projectiles[i];
@@ -251,11 +254,15 @@ static int spawn_normal_x_projectile(
         projectile->launch_ticks = 0;
         projectile->animation_frame = 0;
         projectile->facing_left = facing_left;
+        const NormalXBusterMuzzleOffset *offset =
+            normal_x_buster_muzzle_offset(shoot_step);
+        projectile->muzzle_x = facing_left ? offset->left_x : offset->right_x;
+        projectile->muzzle_y = walking_shooting ? 12 : offset->y;
         projectile->velocity_x_fp = (facing_left ? -1 : 1) *
             NORMAL_X_PROJECTILE_SPEED_PIXELS * PHYSICS_ONE;
         normal_x_projectile_place_at_muzzle(
             projectile, player_x_fp, player_y_fp,
-            shoot_step, facing_left);
+            facing_left);
         return 1;
     }
     return 0;
@@ -263,8 +270,7 @@ static int spawn_normal_x_projectile(
 
 static void update_normal_x_projectiles(
     NormalXBusterProjectile *projectiles, uint32_t elapsed_vblanks,
-    int player_x_fp, int player_y_fp,
-    int shoot_step, int facing_left)
+    int player_x_fp, int player_y_fp)
 {
     if (elapsed_vblanks == 0) {
         return;
@@ -293,7 +299,7 @@ static void update_normal_x_projectiles(
             }
             normal_x_projectile_place_at_muzzle(
                 projectile, player_x_fp, player_y_fp,
-                shoot_step, projectile->facing_left);
+                projectile->facing_left);
             continue;
         }
 
@@ -418,6 +424,65 @@ static const SpriteRect normal_x_walk_sheet_rects[WALK_ANIMATION_STEP_COUNT] = {
     {  54, 165, 38, 45 }, // frame 13
     { 108, 165, 32, 46 }, // frame 14
     { 162, 165, 27, 47 }, // frame 15
+};
+
+// Normal X PS1 walking-while-shooting frames.  The frame IDs are kept
+// explicit because they are PS1 AnimationStep frame IDs, not local pose
+// indices.  The startup's final frame-004 entry is a terminal transition
+// marker, not an additional visible hold.
+static const int normal_x_walk_shoot_source_frame_ids[
+    NORMAL_X_WALK_SHOOT_FRAME_COUNT
+] = {
+    2, 4, 6, 8, 10, 12, 14, 16,
+    18, 20, 22, 24, 26, 28, 30, 32,
+};
+// Crop bounds measured from the RGBA source copies.  These are kept separate
+// from the player anchor because the extracted sprites retain frame-specific
+// transparent margins.
+static const SpriteRect normal_x_walk_shoot_visible_rects[
+    NORMAL_X_WALK_SHOOT_FRAME_COUNT
+] = {
+    { 0, 3, 45, 45 },  // 002
+    { 0, 2, 44, 46 },  // 004
+    { 1, 2, 54, 43 },  // 006
+    { 0, 3, 53, 43 },  // 008
+    { 0, 1, 48, 44 },  // 010
+    { 0, 0, 43, 45 },  // 012
+    { 1, 1, 39, 46 },  // 014
+    { 0, 1, 46, 45 },  // 016
+    { 0, 0, 49, 45 },  // 018
+    { 0, 4, 53, 44 },  // 020
+    { 0, 1, 52, 44 },  // 022
+    { 0, 1, 50, 45 },  // 024
+    { 0, 1, 44, 46 },  // 026
+    { 0, 1, 41, 47 },  // 028
+    { 1, 1, 45, 46 },  // 030
+    { 3, 1, 50, 44 },  // 032
+};
+// Provisional torso-proxy anchors measured from the existing organized PNG
+// artwork. Values are relative to player_x/player_y and intentionally do not
+// depend on each frame's alpha bounds.
+static const int normal_x_walk_shoot_anchor_x[
+    NORMAL_X_WALK_SHOOT_FRAME_COUNT
+] = {
+    2,  2,  0,  2,  1,  2,  1, -1,
+   -1,  0, -1, -1,  0,  0,  0, -4,
+};
+static const int normal_x_walk_shoot_anchor_y[
+    NORMAL_X_WALK_SHOOT_FRAME_COUNT
+] = {
+   -1, -1, -2, -2, -2,  2,  2,  0,
+    2,  0,  1,  1,  3,  0, -1, -2,
+};
+static const int normal_x_walk_shoot_start_frame_indices[3] = { 0, 1, 1 };
+static const int normal_x_walk_shoot_start_durations[3] = { 3, 3, 96 };
+static const int normal_x_walk_shoot_loop_frame_indices[14] = {
+    14, 15, 2, 3, 4, 5, 6,
+    7,  8,  9, 10, 11, 12, 13,
+};
+static const int normal_x_walk_shoot_loop_durations[14] = {
+    2, 2, 2, 3, 2, 2, 3,
+    2, 2, 2, 3, 2, 2, 3,
 };
 
 // Coordinates refer to assets/MMX4 X.png; subtract JUMP_FALL_ATLAS_SOURCE_Y
@@ -861,6 +926,25 @@ int main(void) {
         normal_x_walk_sheet->width == NORMAL_X_WALK_SHEET_WIDTH &&
         normal_x_walk_sheet->height == NORMAL_X_WALK_SHEET_HEIGHT;
 
+    // Walking-while-shooting uses the extracted transparent frame copies as
+    // explicit sprites.  Do not load the labeled contact sheet from assets/.
+    sprite_t *normal_x_walk_shoot_frames[
+        NORMAL_X_WALK_SHOOT_FRAME_COUNT
+    ] = { 0 };
+    int normal_x_walk_shoot_loaded_count = 0;
+    for (int i = 0; i < NORMAL_X_WALK_SHOOT_FRAME_COUNT; i++) {
+        char path[64];
+        snprintf(path, sizeof(path),
+                 "rom:/X/Normal X/walk shoot/frame_%03d.sprite",
+                 normal_x_walk_shoot_source_frame_ids[i]);
+        normal_x_walk_shoot_frames[i] = sprite_load(path);
+        if (normal_x_walk_shoot_frames[i]) {
+            normal_x_walk_shoot_loaded_count++;
+        }
+    }
+    int normal_x_walk_shoot_available =
+        normal_x_walk_shoot_loaded_count == NORMAL_X_WALK_SHOOT_FRAME_COUNT;
+
     sprite_t *idle_master = sprite_load("rom:/X/idle/idle-sheet.sprite");
     int idle_loaded_count = idle_master ? IDLE_FRAME_COUNT : 0;
 
@@ -1069,6 +1153,16 @@ int main(void) {
     uint32_t last_walk_vblank_count = display_vblank_count;
     int was_moving = 0;
     int was_walking_state = 0;
+    // Dedicated Normal X moving-shot animation state.  This is intentionally
+    // separate from shoot_active, which remains the finite standing-shot
+    // animation state below.
+    int normal_x_walk_shoot_active = 0;
+    int normal_x_walk_shoot_starting = 0;
+    int normal_x_walk_shoot_start_step = 0;
+    int normal_x_walk_shoot_loop_step = 0;
+    int normal_x_walk_shoot_ticks = 0;
+    int normal_x_walk_shoot_grace_vblanks = 0;
+    uint32_t last_normal_x_walk_shoot_vblank_count = display_vblank_count;
     Character selected_character = CHARACTER_NORMAL_X;
     FourthArmorAnimation fourth_animation = FOURTH_ANIMATION_IDLE;
     int fourth_animation_step = 0;
@@ -1281,6 +1375,23 @@ int main(void) {
                     charge_ticks = BUSTER_CHARGE_MAX_TICKS;
                 }
             }
+
+            // Enter the moving-shot pose once, then keep its frame/timer
+            // state across repeated B presses. Holding B refreshes the grace
+            // period; releasing B lets it expire without replaying 0x77.
+            if (moving && grounded && !ground_dash_active &&
+                normal_x_walk_shoot_available) {
+                if (!normal_x_walk_shoot_active) {
+                    normal_x_walk_shoot_active = 1;
+                    normal_x_walk_shoot_starting = 1;
+                    normal_x_walk_shoot_start_step = 0;
+                    normal_x_walk_shoot_loop_step = 0;
+                    normal_x_walk_shoot_ticks = 0;
+                    last_normal_x_walk_shoot_vblank_count = display_vblank_count;
+                }
+                normal_x_walk_shoot_grace_vblanks =
+                    NORMAL_X_WALK_SHOOT_GRACE_VBLANKS;
+            }
         } else if (selected_character == CHARACTER_NORMAL_X && shoot_released) {
             uint32_t elapsed_vblanks = charge_vblank_count - last_charge_vblank_count;
             charge_ticks += (int)elapsed_vblanks;
@@ -1332,27 +1443,37 @@ int main(void) {
         }
 
         // A release during cooldown stays queued until a shot can start.
+        // Moving releases still spawn the projectile. The moving-shot pose
+        // persists independently until its grace period expires.
         if (selected_character == CHARACTER_NORMAL_X && shoot_release_pending &&
-            shoot_cooldown_ticks == 0 && grounded && !moving && !ground_dash_active) {
+            shoot_cooldown_ticks == 0 && grounded && !ground_dash_active) {
             shoot_release_pending = 0;
             shoot_charge_ticks = pending_shot_charge_ticks;
-            shoot_active = 1;
-            shoot_step = 0;
-            shoot_ticks = 0;
-            shoot_pose_ticks = 0;
-            shoot_pose_limit = pending_shot_charge_ticks == BUSTER_CHARGE_MAX_TICKS
-                ? FULL_SHOOT_ATTACK_POSE_TICKS
-                : pending_shot_charge_ticks >= BUSTER_CHARGE_PARTIAL_TICKS
-                    ? PARTIAL_SHOOT_ATTACK_POSE_TICKS
-                    : SHOOT_ATTACK_POSE_TICKS;
-            shoot_just_started = 1;
-            last_shoot_vblank_count = display_vblank_count;
             shoot_cooldown_ticks = 6;
             last_shoot_input_vblank_count = display_vblank_count;
-            spawn_normal_x_projectile(
-                normal_x_projectiles,
-                player_x_fp, player_y_fp, shoot_step,
-                facing_left);
+
+            if (moving) {
+                spawn_normal_x_projectile(
+                    normal_x_projectiles,
+                    player_x_fp, player_y_fp, 0,
+                    facing_left, 1);
+            } else {
+                shoot_active = 1;
+                shoot_step = 0;
+                shoot_ticks = 0;
+                shoot_pose_ticks = 0;
+                shoot_pose_limit = pending_shot_charge_ticks == BUSTER_CHARGE_MAX_TICKS
+                    ? FULL_SHOOT_ATTACK_POSE_TICKS
+                    : pending_shot_charge_ticks >= BUSTER_CHARGE_PARTIAL_TICKS
+                        ? PARTIAL_SHOOT_ATTACK_POSE_TICKS
+                        : SHOOT_ATTACK_POSE_TICKS;
+                shoot_just_started = 1;
+                last_shoot_vblank_count = display_vblank_count;
+                spawn_normal_x_projectile(
+                    normal_x_projectiles,
+                    player_x_fp, player_y_fp, shoot_step,
+                    facing_left, 0);
+            }
         }
 
         if (selected_character == CHARACTER_ZERO && zero_saber_active && grounded &&
@@ -1489,8 +1610,7 @@ int main(void) {
         if (selected_character == CHARACTER_NORMAL_X) {
             update_normal_x_projectiles(
                 normal_x_projectiles, projectile_elapsed_vblanks,
-                player_x_fp, player_y_fp, shoot_step,
-                facing_left);
+                player_x_fp, player_y_fp);
         } else {
             for (int i = 0; i < NORMAL_X_PROJECTILE_COUNT; i++) {
                 normal_x_projectiles[i].active = 0;
@@ -2092,7 +2212,8 @@ int main(void) {
         surface_t *disp = display_get();
         
         // Normal X walking animation: 2 startup poses, then 14-pose loop.
-        if (walking_state) {
+        // The dedicated moving-shot state owns its own timing below.
+        if (walking_state && !normal_x_walk_shoot_active) {
             uint32_t vblank_count = display_vblank_count;
 
             if (entering_walking_state) {
@@ -2129,8 +2250,95 @@ int main(void) {
                     }
                 }
             }
-        } else {
+        } else if (!normal_x_walk_shoot_active) {
             last_walk_vblank_count = display_vblank_count;
+        }
+
+        if (normal_x_walk_shoot_active) {
+            uint32_t vblank_count = display_vblank_count;
+            uint32_t elapsed_vblanks = vblank_count -
+                last_normal_x_walk_shoot_vblank_count;
+            last_normal_x_walk_shoot_vblank_count = vblank_count;
+
+            if (!shoot_held) {
+                if (elapsed_vblanks >=
+                    (uint32_t)normal_x_walk_shoot_grace_vblanks) {
+                    normal_x_walk_shoot_grace_vblanks = 0;
+                } else {
+                    normal_x_walk_shoot_grace_vblanks -=
+                        (int)elapsed_vblanks;
+                }
+            }
+
+            if (selected_character != CHARACTER_NORMAL_X || !grounded ||
+                !moving || normal_x_walk_shoot_grace_vblanks <= 0 ||
+                ground_dash_active) {
+                // Map the dedicated sequence back onto the ordinary walking
+                // progression before leaving it.  The loop steps are
+                // phase-aligned with normal walking; startup steps clamp to
+                // the ordinary two-step startup.
+                if (normal_x_walk_shoot_starting) {
+                    walk_animation_step = normal_x_walk_shoot_start_step;
+                    if (walk_animation_step > WALK_START_STEP_COUNT) {
+                        walk_animation_step = WALK_START_STEP_COUNT;
+                    }
+                } else {
+                    walk_animation_step = WALK_START_STEP_COUNT +
+                        normal_x_walk_shoot_loop_step;
+                }
+                walk_frame_index = walk_frame_sequence[walk_animation_step];
+                walk_animation_ticks = 0;
+                normal_x_walk_shoot_active = 0;
+                normal_x_walk_shoot_starting = 0;
+                normal_x_walk_shoot_start_step = 0;
+                normal_x_walk_shoot_loop_step = 0;
+                normal_x_walk_shoot_ticks = 0;
+                normal_x_walk_shoot_grace_vblanks = 0;
+                last_normal_x_walk_shoot_vblank_count = display_vblank_count;
+            } else {
+                while (elapsed_vblanks-- > 0) {
+                    const int *durations = normal_x_walk_shoot_starting
+                        ? normal_x_walk_shoot_start_durations
+                        : normal_x_walk_shoot_loop_durations;
+                    int step_count = normal_x_walk_shoot_starting
+                        ? NORMAL_X_WALK_SHOOT_START_STEP_COUNT
+                        : NORMAL_X_WALK_SHOOT_LOOP_STEP_COUNT;
+
+                    normal_x_walk_shoot_ticks++;
+                    if (normal_x_walk_shoot_ticks <
+                        durations[normal_x_walk_shoot_starting
+                            ? normal_x_walk_shoot_start_step
+                            : normal_x_walk_shoot_loop_step]) {
+                        continue;
+                    }
+
+                    normal_x_walk_shoot_ticks = 0;
+                    if (normal_x_walk_shoot_starting) {
+                        // Animation 0x77's third entry repeats frame 004 with
+                        // duration 96 and relative_step -1.  It is the PS1
+                        // terminal transition marker: once visible startup
+                        // steps 002/004 finish, enter animation 0x78 rather
+                        // than displaying the marker as a long idle hold.
+                        if (normal_x_walk_shoot_start_step < step_count - 2) {
+                            normal_x_walk_shoot_start_step++;
+                        } else {
+                            normal_x_walk_shoot_starting = 0;
+                            normal_x_walk_shoot_loop_step = 0;
+                        }
+                    } else {
+                        normal_x_walk_shoot_loop_step =
+                            (normal_x_walk_shoot_loop_step + 1) % step_count;
+                    }
+                }
+
+                if (normal_x_walk_shoot_starting) {
+                    walk_animation_step = normal_x_walk_shoot_start_step;
+                } else {
+                    walk_animation_step = WALK_START_STEP_COUNT +
+                        normal_x_walk_shoot_loop_step;
+                }
+                walk_frame_index = walk_frame_sequence[walk_animation_step];
+            }
         }
 
         rdpq_attach(disp, NULL);
@@ -2198,6 +2406,18 @@ int main(void) {
             }
             base_sheet = dash_master;
             active_rect = &dash_frame_rects[dash_frame];
+        } else if (selected_character == CHARACTER_NORMAL_X &&
+                   normal_x_walk_shoot_active && moving &&
+                   normal_x_walk_shoot_available) {
+            int frame_index;
+            if (normal_x_walk_shoot_starting) {
+                frame_index = normal_x_walk_shoot_start_frame_indices[
+                    normal_x_walk_shoot_start_step];
+            } else {
+                frame_index = normal_x_walk_shoot_loop_frame_indices[
+                    normal_x_walk_shoot_loop_step];
+            }
+            fallback_single_frame = normal_x_walk_shoot_frames[frame_index];
         } else if (selected_character == CHARACTER_NORMAL_X && charging_buster && grounded &&
                    !shoot_active && !shoot_release_pending && !walking_state &&
                    !dash_animation) {
@@ -2401,7 +2621,23 @@ int main(void) {
         } else if (fallback_single_frame) {
             int draw_x;
             int draw_y;
-            if (zero_dash_rendering) {
+            int walk_shoot_visible = selected_character == CHARACTER_NORMAL_X &&
+                normal_x_walk_shoot_active && normal_x_walk_shoot_available;
+            const SpriteRect *walk_shoot_rect = NULL;
+            if (walk_shoot_visible) {
+                int frame_index = normal_x_walk_shoot_starting
+                    ? normal_x_walk_shoot_start_frame_indices[
+                        normal_x_walk_shoot_start_step]
+                    : normal_x_walk_shoot_loop_frame_indices[
+                        normal_x_walk_shoot_loop_step];
+                walk_shoot_rect = &normal_x_walk_shoot_visible_rects[frame_index];
+                draw_x = flip_x
+                    ? player_x + player_width -
+                        normal_x_walk_shoot_anchor_x[frame_index] -
+                        walk_shoot_rect->width
+                    : player_x + normal_x_walk_shoot_anchor_x[frame_index];
+                draw_y = player_y + normal_x_walk_shoot_anchor_y[frame_index];
+            } else if (zero_dash_rendering) {
                 const ZeroDashFrameBounds *bounds =
                     &zero_dash_frame_bounds[zero_frame_id - ZERO_DASH_FRAME_FIRST];
                 int canvas_left = player_x + (player_width - 64) / 2;
@@ -2429,9 +2665,14 @@ int main(void) {
             }
             rdpq_set_mode_standard();
             rdpq_mode_alphacompare(1);
-            rdpq_sprite_blit(fallback_single_frame, draw_x, draw_y, &(rdpq_blitparms_t){
-                .flip_x = flip_x,
-            });
+            if (walk_shoot_visible) {
+                blit_sprite_crop(fallback_single_frame, walk_shoot_rect, 0,
+                                 draw_x, draw_y, flip_x);
+            } else {
+                rdpq_sprite_blit(fallback_single_frame, draw_x, draw_y, &(rdpq_blitparms_t){
+                    .flip_x = flip_x,
+                });
+            }
             if (!zero_saber_rendering && selected_character == CHARACTER_ZERO &&
                 zero_frame_id >= 29 && zero_frame_id <= 32) {
                 sprite_t *lower = zero_movement_lower_frames[zero_frame_id - 29];
