@@ -1,0 +1,1218 @@
+# Mega Man X4 PS1 graphics pipeline investigation
+
+Read-only investigation completed. No files were modified, created, or deleted.
+
+## Pipeline summary
+
+CD file / ARC
+  → archive header and record table
+  → RDRAM archive sections or direct PS1 VRAM uploads
+  → compressed graphics descriptor
+  → decompress_gfx()
+  → 4-bit indexed texture data
+  → CLUT palette bank / active PS1 palette area
+  → animation frame table
+  → 16×16 sprite pieces
+  → PS1 GPU primitives and ordering tables
+
+## 1. ARC loading and parsing
+
+### CD file lookup
+
+func_80013614() in src/main/3D88.c:125 resolves an archive ID through D_800F0E18.
+
+temp_v0 = &D_800F0E18[arg0];
+*arg1 = temp_v0->unk4;
+D_80137CC0 = temp_v0->unk8;
+return temp_v0->unk0;
+
+struct Unk5 is three 32-bit values: CD location, expected size, and an additional mode/type field. The table is populated in src/main/3D88.c:716-890.
+
+Confirmed: archive IDs are logical indices into a static CD image table.
+
+### Raw file loading
+
+func_80013890() in src/main/3D88.c:237-256 loads a file contiguously into the supplied address.
+
+It does not parse ARC records. It is used for raw resources such as window data and some audio data.
+
+### ARC loading setup
+
+func_80013AD8() in src/main/3D88.c:311-391 starts an asynchronous archive load.
+
+The destination depends on arg1:
+
+- 0: main archive arena, MAIN_ARCHIVE_ARENA
+- 1: current archive continuation area
+- 2: caller-supplied address
+- 3: saved/archive continuation area
+- 4: sound-related destination
+
+The main archive arena is defined in include/archive_memory.h:4-23.
+
+### ARC header parsing
+
+func_80013E68() in src/main/3D88.c:469-533 parses the first archive sector.
+
+It reads:
+
+D_80137CDC = *D_80137CD0++; // record count
+D_80137CC8 = *D_80137CD0++; // archive size
+D_80137CD4.word = *D_80137CD0++; // command
+temp_a1 = *D_80137CD0++; // first record size
+
+The command layout is defined by union CdCommand in include/common.h:251-258:
+
+struct {
+    u8 arg;
+    u8 op;
+    u16 handler;
+};
+
+For each record, the handler is dispatched through D_80010014:
+
+func_80014140
+func_800142BC
+func_80014514
+func_800141BC
+
+The table is defined in src/main/3D88.c:711-714.
+
+When a direct-copy record finishes, the destination slot is assigned through D_800F15BC, then the destination cursor advances:
+
+*D_800F15BC[D_80137CD4.word] = D_80137DC4;
+D_80137DC4 += D_80137DC8;
+
+See src/main/3D88.c:513-525.
+
+The slot table is defined in src/main/3D88.c:893-942. Important mappings include:
+
+| Slot | Meaning |
+|---:|---|
+| 0 | Background tile pixels |
+| 1 | Background tile attributes |
+| 2 | Player graphics |
+| 3 | Sprite-frame tables |
+| 5 | Active palette data |
+| 9 | Palette bank |
+| 10 | Menu frames |
+| 13 | Texture/graphics offset table |
+| 16 | Miscellaneous archive data |
+| 17 | VRAM image data |
+| 18 | Title frames |
+| 19–21 | Additional archive sections |
+
+These names come from include/scratchpad.h:34-51.
+
+### Record data alignment
+
+The repository’s extraction tool reconstructs the ARC layout in tools/extract_player_sprite_pieces.py:22-41:
+
+- 32-bit record count at offset 0
+- 32-bit archive size at offset 4
+- 8-byte records beginning at offset 8
+- payload data beginning at 0x800
+- each payload aligned to a 2048-byte sector boundary
+
+This agrees with the runtime code reading the first CD sector as metadata and then beginning payload transfers on following sectors.
+
+Confirmed: ARC parsing is record-based and supports both RDRAM copies and special handlers such as VRAM and audio transfers.
+
+Unclear: the exact meaning of every op value and every archive handler variant is not fully named in the decompilation.
+
+## 2. Texture decompression and storage
+
+### Compression format
+
+decompress_gfx() in src/main/55C4.c:1590-1636 is a word-oriented LZ-style decompressor.
+
+Each control word describes 16 following tokens:
+
+- control bit 0: copy one literal 16-bit word
+- control bit 1: copy from already-decoded output
+- token upper 5 bits: copy length
+- token lower 11 bits: backwards distance
+- zero distance: emit zero words
+- zero length and zero distance: terminate
+
+The equivalent Saturn implementation confirms the same behavior in src/saturn/platform_boot.c:450-487.
+
+Confirmed: compression operates on 16-bit words, not bytes.
+
+### Graphics frame descriptors
+
+decompress_player_gfx() in src/main/55C4.c:833-879 performs lazy decompression.
+
+For the requested animation frame:
+
+temp_a1 = src[frame_index];
+size = temp_a1 >> 20;
+decompress_gfx(&src[temp_a1 & 0xFFFFF], dst);
+
+The descriptor contains:
+
+- upper 12 bits: decoded image size/dimensions
+- lower 20 bits: compressed data offset
+
+The output buffer depends on unk49:
+
+- unk49 == 3: player_gfx_buf_0
+- otherwise: a slice of player_gfx_buf_1
+
+The buffers are declared in src/main/data/bss.c:564-569.
+
+The decompressed image is split into PS1 VRAM upload rectangles:
+
+- widths are multiples of 4 pixels
+- large data is split into 64-pixel-wide chunks
+- heights are multiples of 16 pixels
+
+These dimensions are calculated in src/main/55C4.c:858-875.
+
+load_vram_rect_ptrs() then uploads each rectangle using LoadImage() in src/main/55C4.c:818-826.
+
+Confirmed: player graphics are decompressed only when the animation frame changes.
+
+### Other graphics
+
+Stage and common graphics use archive-provided texture data and offset tables. For example:
+
+#define PLAYER_STAGE_TEXTURE(index) (D_801406A8[index] >> 7)
+
+See src/main/player_common.c:37-46.
+
+This indicates texture references are based on 128-byte units, consistent with 16×16 4-bit tiles:
+
+16 × 16 pixels × 4 bits = 128 bytes
+
+That interpretation is strongly supported by the texture addressing code, but the original symbolic name for the unit is absent.
+
+## 3. CLUT palette loading and assignment
+
+### Palette storage
+
+Palette is defined as 16 16-bit colors:
+
+typedef u16 Palette[16];
+
+See include/common.h:149.
+
+The archive slot mapping distinguishes:
+
+- SP_PALETTE_BANK: source palette bank, slot 9
+- SP_PALETTE: active palette area, slot 5
+
+See include/scratchpad.h:40-43.
+
+### Uploading palettes to PS1 VRAM
+
+D_800F1658 describes the active palette upload area:
+
+RECT D_800F1658 = { 0, 480, 256, 8 };
+
+See src/main/main_palette_data.c:5.
+
+load_palette() uploads the active palette with LoadImage() whenever need_palette_load is set:
+
+if (need_palette_load & 1)
+    LoadImage(&D_800F1658, SP_PALETTE);
+
+See src/main/55C4.c:881-892.
+
+Confirmed: palettes are staged in RDRAM, then explicitly copied to a fixed PS1 VRAM CLUT region.
+
+### Palette selection
+
+player_set_palette() copies a palette-bank entry into the active palette region in src/main/player_common.c:1015-1038.
+
+player_copy_palette() performs a complete 16-color copy in src/main/player_common.c:968-980.
+
+For X, two active regions are often copied:
+
+- the first 16 colors
+- another 32-color region at offset 0x130
+
+This is visible in src/main/player_common.c:1021-1032.
+
+### Per-piece CLUT selection
+
+Sprite-piece flags contain a palette offset:
+
+primitive_clut = clut + ((flags & 0xC) >> 2);
+
+See src/main/14A60.c:1412-1414.
+
+Thus bits 2–3 select one of four nearby palette positions.
+
+The object’s base CLUT is stored in unk42. Player initialization sets:
+
+player->unk42 = PLAYER_PALETTE_BASE;
+
+with the PS1 value defined as 0x7800 in src/main/player_common.c:40-46.
+
+Confirmed: animation pieces do not independently contain complete palette pointers. They use piece flags plus the object’s runtime CLUT value.
+
+## 4. 4-bit and 8-bit indexed textures
+
+### Confirmed 4-bit path
+
+The sprite path consistently uses 16-color palettes and PS1 texture-page mode zero.
+
+For player armor pieces:
+
+BG_DRAW_TPAGE(draw_mode, ((texture_index >> 8) | 0x20));
+
+See src/main/14A60.c:1416-1429.
+
+The underlying draw-mode setup uses texture depth 0:
+
+GetTPage(0, ...)
+
+Examples:
+
+- src/main/3A6C.c:120-135
+- src/main/55C4.c:1002
+- src/main/165A0.c:273-301
+
+The background initialization function exposes a texture_depth argument, but its only call passes 0:
+
+func_80025DA0(0, ...);
+
+See src/main/144A4.c:168-176.
+
+Confirmed: the investigated sprite and background paths are 4-bit indexed.
+
+### 8-bit path
+
+No confirmed production use of PS1 8-bit indexed textures was found.
+
+The code supports a generic texture_depth parameter in func_80025DA0(), but no call in the repository passes 1. The sprite frame and palette structures also consistently use 16-color palettes.
+
+Conclusion:
+
+- Confirmed: 4-bit indexed graphics are used.
+- Not confirmed: any 8-bit indexed sprite or background asset.
+- Assumption: the original engine may have retained a generic 8-bit capability through the PS1 SDK, but this repository does not demonstrate active use.
+
+## 5. Sprite graphics assembly
+
+### Frame table format
+
+func_8002588C() in src/main/14A60.c:1351-1470 provides a readable implementation of the sprite-piece assembly path.
+
+For a frame table:
+
+table = SP_ARCHIVE_ENTRY(SP_SPRITE_FRAMES, part + 5);
+frame_header = table + frame_index * 4;
+frame_count = frame_header[0];
+frame_data = table + frame_header[1] * 4;
+
+Each piece is 4 bytes:
+
+flags
+texture byte
+signed x offset
+signed y offset
+
+The texture index is assembled as:
+
+texture_index = texture + (frame_data[1] | ((flags & 3) << 8));
+
+See src/main/14A60.c:1381-1414.
+
+### Piece rendering
+
+Normal pieces are rendered as 16×16 textured sprites:
+
+setSprt16(sprite);
+sprite->clut = primitive_clut;
+sprite->u0 = texture_index * 16;
+sprite->v0 = texture_index & 0xF0;
+
+See src/main/14A60.c:1416-1427.
+
+Horizontal flipping uses a textured quadrilateral and reversed UV coordinates. The source handles both object facing and piece flip flags in src/main/14A60.c:1401-1455.
+
+The general sprite renderer is still an INCLUDE_ASM function:
+
+INCLUDE_ASM("main/nonmatchings/14A60", func_80024334);
+
+See src/main/14A60.c:967-968.
+
+The PC replacement in src/pc/placeholder.c:431-600 reconstructs the same general behavior:
+
+- frame lookup
+- 16×16 pieces
+- texture-index calculation
+- CLUT calculation
+- horizontal flipping
+- special handling for flag 0x80
+
+The exact semantics of the special 0x80 path remain uncertain because the original implementation is not present as C.
+
+### Draw ordering
+
+func_800241E8() resets per-group/per-priority sprite lists, and func_80024260() links those lists into the PS1 ordering table. See src/main/14A60.c:321-? and src/main/14A60.c:941-964.
+
+func_80023?-series drawing code in src/main/144A4.c:221-319 submits:
+
+- player
+- entity
+- player effects
+- main objects
+- weapons
+- shots
+- visuals
+- items
+- miscellaneous objects
+- unknown objects
+- quads
+
+Confirmed: sprite assembly is object-driven and each object may emit multiple 16×16 pieces into different ordering-table buckets.
+
+## 6. Animation frames, graphics, and palettes
+
+### Animation state
+
+set_animation() in src/main/55C4.c:773-781:
+
+- selects an animation table entry
+- sets the animation ID
+- resets the previous frame marker
+- copies the initial AnimationStep
+
+set_animation_frame() in src/main/55C4.c:783-789 selects a specific frame.
+
+animate_object() in src/main/55C4.c:791-797 advances using:
+
+- duration
+- relative animation-step offset
+- event
+- frame index
+
+The structure is defined in include/common.h:381-389.
+
+### Graphics reference
+
+Player animation setup selects both a graphics archive section and a sprite-frame archive section:
+
+self->unk38 = SP_ARCHIVE_ENTRY(SP_PLAYER_GFX, ...);
+self->unk3C = SP_ARCHIVE_ENTRY(SP_SPRITE_FRAMES, ...);
+
+See src/main/player_common.c:360-400.
+
+At spawn time:
+
+player->unk38 = SP_PLAYER_GFX + SP_PLAYER_GFX[0];
+player->unk3C = SP_SPRITE_FRAMES + SP_SPRITE_FRAMES[0];
+player->unk40 = PLAYER_TEXTURE_BASE;
+player->unk42 = PLAYER_PALETTE_BASE;
+
+See src/main/player_common.c:459-471.
+
+Therefore:
+
+- unk38: compressed graphics descriptor/data
+- unk3C: sprite-piece frame tables
+- unk40: texture index base
+- unk42: CLUT base
+- animation_step.frame_index: current frame in both systems
+
+### Palette reference
+
+The frame data itself carries only a small palette selector in its flags. The object supplies the base CLUT through unk42, and the renderer adds the piece-specific offset.
+
+This is confirmed by:
+
+- src/main/14A60.c:1412-1414
+- src/main/player_common.c:467-471
+- src/main/pc/placeholder.c:469-520
+
+## 7. PS1-specific graphics operations
+
+The following operations depend directly on PS1 GPU/VRAM behavior:
+
+### PS1 VRAM uploads
+
+LoadImage() is used for:
+
+- decompressed sprite graphics
+- active CLUT palettes
+- raw VRAM image data
+
+References:
+
+- src/main/55C4.c:818-826
+- src/main/55C4.c:881-892
+- src/main/55C4.c:1640-1643
+
+### Texture pages
+
+GetTPage(), DR_TPAGE, and raw 0xE100.... GPU commands encode PS1 texture-page state.
+
+References:
+
+- include/common.h:220-227
+- src/main/165A0.c:197-205
+- src/main/14A60.c:1427-1453
+
+The texture index is effectively a PS1 VRAM tile/page coordinate, not a standalone texture object ID.
+
+### CLUT addressing
+
+Values such as 0x7800, 0x7843, and 0x7888 are PS1 CLUT coordinates encoded in GPU format.
+
+They cannot be passed directly to an N64 renderer without converting them into palette-bank indices.
+
+### PS1 primitive packets
+
+The renderer emits PS1-specific primitive types:
+
+- SPRT_16
+- POLY_FT4
+- POLY_F4
+- POLY_G4
+- DR_TPAGE
+
+It also links them through PS1 ordering tables using packet addresses.
+
+### PS1 transparency and color format
+
+Palette colors and primitive colors use PS1 15-bit RGB format with bit 15 used for transparency/semi-transparency state.
+
+The palette filter preserves that bit:
+
+*dst = red | green | blue | (color & 0x8000);
+
+See src/main/1AC84.c:49-109.
+
+### PS1 CD/VRAM transfer scheduling
+
+ARC handlers can transfer records directly to VRAM using LoadImage(). func_800142BC() calculates successive PS1 VRAM rectangles and queues them through completion slots in src/main/3D88.c:580-640.
+
+Not PS1-specific:
+
+- ARC record parsing
+- the 16-bit LZ decompressor
+- animation tables
+- piece assembly logic
+- object palette selection logic
+
+## 8. Remaining uncertainties
+
+1. func_80024334() is still assembly-backed, so the exact meaning of all piece flags is not fully confirmed.
+2. The 0x80 piece flag path is reconstructed by the PC implementation, not directly readable from the PS1 C source.
+3. The exact meaning of the ARC command op byte is unclear.
+4. The full set of ARC handlers is understood operationally, but not all handler names and archive record types are symbolically identified.
+5. No active 8-bit indexed texture path was found. It is possible that unused or special assets use it.
+6. The precise byte/nibble ordering expected by N64 CI4 textures must be experimentally verified.
+7. PS1 bit-15 palette transparency does not map one-to-one to N64 RGBA16 alpha without deciding how semi-transparent blending should be reproduced.
+8. The D_801406A8 >> 7 texture-unit interpretation is strongly supported by the 128-byte 4-bit tile size, but the original table’s symbolic format is unknown.
+
+## Proposed PS1 → N64/libdragon mapping
+
+| PS1 behavior | N64/libdragon equivalent |
+|---|---|
+| ARC header and records | Explicit little-endian ARC parser in RDRAM |
+| D_800F15BC archive slots | ArcResources structure containing typed section pointers |
+| Main archive arena | RDRAM resource heap |
+| decompress_gfx() | Direct 16-bit-word LZ decoder |
+| PS1 VRAM texture coordinates | N64 texture-cache or atlas tile IDs |
+| 16×16 4-bit sprites | CI4 textures |
+| Palette[16] | 16-entry CI4 TLUT banks |
+| PS1 CLUT coordinate | Palette-bank index plus subpalette offset |
+| LoadImage() | Texture/TLUT upload to RDP TMEM |
+| SPRT_16 | Textured rectangle or two-triangle sprite |
+| POLY_FT4 flipped sprite | Two-triangle quad with reversed U coordinates |
+| PS1 ordering table | CPU-sorted draw list or explicit priority buckets |
+| PS1 RGB555/STP | Converted RGBA16 palette entries and blend flags |
+| animation_step.frame_index | Same animation state structure |
+| Piece flags bits 0–1 | Texture-bank/tile high bits |
+| Piece flags bits 2–3 | Palette-bank offset |
+| Piece flag 0x40 | Horizontal flip |
+| Piece flag 0x80 | Preserve as a special quad/UV mode pending further validation |
+| Lazy decompression | Decompress on frame change, then upload/cache |
+| Direct PS1 VRAM asset uploads | Predecode into RDRAM or convert to N64 texture-cache entries |
+
+The safest first N64 implementation would preserve the original logical data model—archive sections, compressed graphics descriptors, frame tables, piece flags, and palette indices—while replacing only the PS1-specific backend: VRAM coordinates, CLUT coordinates, GPU packets, and ordering tables.
+
+
+
+
+# PS1 sprite pipeline investigation
+
+Read-only investigation completed. No source files were modified. Existing untracked files in the repository were left untouched.
+
+## 1. End-to-end pipeline
+
+CD archive index
+  → ARC record stream
+  → archive slots 2/3/9
+      slot 2: compressed graphics descriptors/data
+      slot 3: sprite-frame piece descriptors
+      slot 9: 16-color PS1 palettes
+  → decompress selected graphics frame
+  → upload decoded pixels to PS1 VRAM
+  → select CLUT for each piece
+  → assemble 16×16 pieces
+  → emit PS1 sprites/polygons into ordering tables
+
+The core runtime objects carry:
+
+- animation_table
+- current animation_step
+- graphics descriptor pointer
+- frame-piece table pointer
+- texture base/index
+- CLUT base/index
+
+These fields are defined in include/obj.h and include/obj.h.
+
+———
+
+## 2. Archive loading and parsing
+
+### Archive index and file selection
+
+The USA archive paths are declared in src/main/archive_stage_data.c.
+
+Relevant files include:
+
+- PL00_U.ARC
+- PL01_U.ARC
+- PL02_U.ARC
+
+The runtime archive table is D_800F0E18, defined in src/main/3D88.c.
+
+Each struct Unk5 contains:
+
+struct Unk5 {
+    s32 unk0; // CD logical block address
+    s32 unk4; // byte size
+    s32 unk8; // archive/load type
+};
+
+This structure is declared in include/main/3D88.h.
+
+For the USA disc image:
+
+| Archive ID | File | CD LBA | Size |
+|---:|---|---:|---:|
+| 0x4A | PL00SEP.ARC | 0x46E / 1134 | 0x4E8 |
+| 0x4B | PL00_U.ARC | 0x46F / 1135 | 0xC2800 |
+| 0x4C | PL01SEP.ARC | 0x5F4 / 1524 | 0x4E8 |
+| 0x4D | PL01_U.ARC | 0x5F5 / 1525 | 0xB5000 |
+| 0x4E | PL02_U.ARC | 0x75F / 1887 | 0xC2800 |
+
+These entries are visible at src/main/3D88.c.
+
+func_80013614 resolves an archive ID to this table and returns the CD location/size information (src/main/3D88.c).
+
+### Character archive selection
+
+func_80012EB8 selects the player archive:
+
+- Normal X: archive 0x4B (PL00_U.ARC)
+- Alternate X: archive 0x4E (PL02_U.ARC)
+- Zero: archive 0x4D (PL01_U.ARC)
+
+It then calls func_80013AD8 and func_80014A90 to load it synchronously. See src/main/323C.c.
+
+### ARC header and record format
+
+func_80013E68 reads the first archive words:
+
+- record count
+- archive byte size
+- first command word
+- first record size
+
+See src/main/3D88.c.
+
+The command word is:
+
+union CdCommand {
+    u32 word;
+    struct {
+        u8 arg;
+        u8 op;
+        u16 handler;
+    } f;
+};
+
+Defined in include/common.h.
+
+The raw archive data confirms:
+
+u32 record_count
+u32 archive_size
+record_count × {
+    u32 command
+    u32 record_size
+}
+payload records, aligned to 0x800-byte CD boundaries
+
+For PL00_U.ARC:
+
+record_count = 16
+archive_size = 0xC2800
+
+The record handlers are dispatched through D_80010014:
+
+{
+    func_80014140, // handler 0: copy archive data
+    func_800142BC, // handler 1: direct VRAM image transfer
+    func_80014514, // handler 2: sound/VAB
+    func_800141BC  // handler 3: XA/separated audio
+}
+
+See src/main/3D88.c.
+
+Handler 0 assigns loaded records to archive slots through D_800F15BC. The slot mapping is defined at src/main/3D88.c:
+
+- slot 2: SP_PLAYER_GFX
+- slot 3: SP_SPRITE_FRAMES
+- slot 9: SP_PALETTE_BANK
+- slot 10: SP_MENU_FRAMES
+
+The corresponding scratchpad definitions are in include/scratchpad.h.
+
+———
+
+## 3. Actual player archive offsets
+
+For PL00_U.ARC, the important records are:
+
+| Slot | Purpose | Archive-relative offset | Size |
+|---:|---|---:|---:|
+| 9 | palette bank | 0x800 | 0x9A0 |
+| 2 | compressed player graphics | 0x1D000 | 0x2DF74 |
+| 3 | sprite-frame descriptors | 0x7E000 | 0x8F58 |
+
+The palette size is exactly:
+
+0x9A0 / 0x20 = 77 palettes
+
+The archive offsets match the confirmed textures.bin layout.
+
+For PL01_U.ARC:
+
+- graphics: 0x1D000, size 0x323C8
+- frames: 0x82800, size 0x6FC8
+- palettes: 0x800, size 0x9A0
+
+For PL02_U.ARC:
+
+- graphics: 0x1D000, size 0x2CD20
+- frames: 0x7D000, size 0x9AC0
+- palettes: 0x800, size 0x9A0
+
+These offsets were verified directly against disks/mmx4.us.bin. No extracted files were written.
+
+———
+
+## 4. Graphics decompression and VRAM upload
+
+### Graphics descriptor format
+
+decompress_player_gfx obtains a descriptor from SP_PLAYER_GFX:
+
+temp_a1 = arg0->unk38[arg0->animation_step.fields.frame_index];
+size = temp_a1 >> 0x14;
+compressed_offset = temp_a1 & 0xFFFFF;
+
+See src/main/55C4.c.
+
+The packed descriptor is therefore:
+
+bits 20–31: decoded graphics size
+bits  0–19: compressed-data offset
+
+The function calls:
+
+decompress_gfx(&src[compressed_offset], destination);
+
+### Compression algorithm
+
+decompress_gfx is a 16-bit LZ-style decoder at src/main/55C4.c.
+
+Each control word contains 16 flags:
+
+- control bit clear: copy one literal 16-bit word
+- control bit set: read a back-reference command
+- upper bits: copy count
+- lower 11 bits: backward distance
+- distance zero: zero-fill
+- count and distance both zero: terminator
+
+This decompression routine is CPU/data-format logic and is not inherently PS1-specific.
+
+### VRAM transfer
+
+After decoding, decompress_player_gfx creates one or more RECT transfers. It calls LoadImage later through load_vram_rect_ptrs (src/main/55C4.c).
+
+The player update path requests decompression at:
+
+decompress_player_gfx(GRAPHICS_OBJECT(&g_Player), 0x140, 0);
+
+See src/main/object_update.c.
+
+The size value represents 16-pixel-wide units. The code splits large images into 64-word-wide PS1 VRAM rectangles. The exact word-to-pixel calculation is inferred from PS1 LoadImage semantics and the rectangle construction.
+
+### TEX00/TEX01 naming
+
+The repository source does not contain symbols named TEX00 or TEX01. The runtime refers to the compressed player graphics section through SP_PLAYER_GFX.
+
+Therefore:
+
+- Confirmed: the source loads compressed graphics from archive slot 2.
+- Confirmed: selected graphics are decompressed and uploaded to PS1 VRAM.
+- Unclear: the exact correspondence between the Desktop-exported TEX00/TEX01 sheets and particular decoded VRAM regions is not named in the original source.
+
+The Desktop sheets are analysis exports, not original runtime identifiers.
+
+———
+
+## 5. Palette and CLUT handling
+
+### Palette records
+
+SP_PALETTE_BANK is a palette array:
+
+#define SP_PALETTE_BANK (*(Palette**)SP(0x024))
+
+See include/scratchpad.h.
+
+Palette is defined as 16 u16 values in include/common.h.
+
+Thus each record is 32 bytes containing sixteen little-endian PS1 colors.
+
+player_copy_palette copies exactly 16 words from the palette bank (src/main/player_common.c).
+
+player_set_palette selects a palette-bank record and copies it into the active palette buffer (src/main/player_common.c).
+
+### Active CLUT upload
+
+The active player palette is uploaded with:
+
+LoadImage(&D_800F1658, SP_PALETTE);
+
+See src/main/55C4.c.
+
+The destination rectangle is:
+
+RECT D_800F1658 = { 0, 480, 256, 8 };
+
+See src/main/main_palette_data.c.
+
+This is a PS1 VRAM/CLUT operation. The palette data itself remains raw 16-bit PS1 color data.
+
+### Per-piece CLUT selection
+
+The general sprite renderer computes:
+
+primitive_clut = clut + ((flags & 0xC) >> 2);
+
+Then it applies additional special handling:
+
+if (clut & 0x8000)
+    primitive_clut = 0x7840;
+else if (primitive_clut & 0x30)
+    primitive_clut += 0x30;
+
+See src/pc/placeholder.c.
+
+The original PS1 implementation is the assembly function func_80024334, with the same logic visible at asm/us/main/nonmatchings/14A60/func_80024334.s.
+
+The lower two palette-selection bits are:
+
+flags bits 2–3 → CLUT offset 0–3
+
+The high bit of the object’s clut field is a special runtime sentinel. It should not be confused with bit 15 inside an individual PS1 palette color.
+
+### STP / color bit 15
+
+The code preserves color bit 15 during color filtering:
+
+color = var_r | var_g | var_b | (color & 0x8000);
+
+See src/main/14A60.c.
+
+Confirmed:
+
+- palette words are copied without stripping bit 15;
+- the renderer passes the palette values to PS1 VRAM/CLUT;
+- the source does not convert bit 15 into ordinary palette-index-zero transparency.
+
+The exact final blending behavior is delegated to the PS1 GPU and draw-mode state.
+
+———
+
+## 6. Sprite frame and piece descriptors
+
+The frame data is not an animation table. It is a table of frame descriptors and piece records.
+
+The readable implementation in src/pc/placeholder.c shows the structure:
+
+archive header:
+    offset table
+
+selected frame table:
+    frame_count       u16
+    piece_data_offset u16   // measured in 32-bit words
+
+piece records:
+    flags              u8
+    texture_index_low  u8
+    signed_x_offset    s8
+    signed_y_offset    s8
+
+The general renderer reads:
+
+frame_header = frame_data + frame_index * 4;
+frame_count = frame_header[0];
+frame_data = frame_data + frame_header[1] * 4;
+
+See src/pc/placeholder.c.
+
+The original PS1 assembly performs the same reads at func_80024334.s.
+
+### Archive offset table
+
+SP_ARCHIVE_ENTRY resolves an archive entry by adding its relative offset to the archive base:
+
+#define SP_ARCHIVE_ENTRY(archive, index) \
+    ((s32*)((u8*)(archive) + (archive)[index]))
+
+See include/scratchpad.h.
+
+In PL00_U.ARC, the frame section begins at archive offset 0x7E000.
+
+Its initial offsets include:
+
+entry 0 → 0x58
+entry 5 → 0x3A14
+entry 6 → 0x41C4
+entry 7 → 0x4D5C
+entry 8 → 0x57C0
+
+These are actual offsets in the original frame section.
+
+For example, frame 0x55 contains the following piece counts:
+
+| Subtable | Count |
+|---:|---:|
+| 5 | 1 |
+| 6 | 3 |
+| 7 | 2 |
+| 8 | 5 |
+
+The corresponding piece records are stored at archive-relative offsets:
+
+0x81F34
+0x82888
+0x833B4
+0x84018
+
+These are confirmed data offsets, not inferred animation boundaries.
+
+———
+
+## 7. Texture selection and PS1 coordinates
+
+The texture index is assembled as:
+
+texture_index =
+    object_texture_base +
+    piece_texture_byte +
+    ((flags & 3) << 8);
+
+See src/pc/placeholder.c.
+
+For player graphics, the base is:
+
+PLAYER_TEXTURE_BASE = 0x500;
+
+See src/main/player_common.c.
+
+The PS1 texture coordinates are:
+
+u = texture_index * 16;
+v = texture_index & 0xF0;
+tpage = (texture_index >> 8) | 0x20;
+
+This is visible in src/main/14A60.c and src/pc/placeholder.c.
+
+Confirmed interpretation:
+
+- each sprite piece is 16×16 pixels;
+- the piece selects a tile from a PS1 texture-page arrangement;
+- flags & 3 supplies the high texture-index bits;
+- the PS1 tpage selects the relevant 256-pixel texture page.
+
+The hardcoded 0x20 tpage mode is consistent with the confirmed 4bpp player texture path.
+
+———
+
+## 8. Frame assembly, offsets, flips, and draw order
+
+For each piece:
+
+x0 = signed_piece_x;
+x1 = x0 + 16;
+y0 = signed_piece_y;
+y1 = y0 + 16;
+
+The renderer adds the object or background-relative origin afterward.
+
+Horizontal flipping is controlled by:
+
+piece flag bit 6 XOR object flip state
+
+When flipped, the X coordinates are mirrored:
+
+x1 = -x0;
+x0 = -(x0 + 16);
+
+See src/main/14A60.c and the original assembly at func_80024334.s.
+
+The renderer swaps U coordinates when a horizontal flip is active.
+
+No vertical-flip path was found in this sprite renderer. The Y offset remains signed but is not mirrored.
+
+### Primitive selection
+
+Normal pieces use SPRT_16.
+
+Pieces requiring horizontal reversal or special handling use POLY_FT4. Flag bit 7 selects a special nine-word textured primitive path.
+
+See src/pc/placeholder.c.
+
+### Draw order
+
+Piece records are processed sequentially. Their order in the frame data determines their local assembly order.
+
+After each piece, the renderer links:
+
+- a draw-mode command;
+- a textured primitive;
+- the next primitive.
+
+The finished chain is inserted into the PS1 ordering table using object group/priority fields. See src/pc/placeholder.c.
+
+For X armor parts, the explicit order is:
+
+part 3 → frame subtable 8
+part 0 → frame subtable 5
+part 2 → frame subtable 7
+part 1 → frame subtable 6
+
+See src/main/14A60.c.
+
+———
+
+## 9. Animation-to-frame mapping
+
+Animation state is separate from texture and frame data.
+
+union AnimationStep contains:
+
+s8 duration;
+s8 event;
+s8 relative_step;
+u8 frame_index;
+
+Defined in include/common.h.
+
+set_animation selects an animation sequence and copies its first step (src/main/55C4.c.
+
+animate_object advances through the sequence using relative_step and updates frame_index (src/main/55C4.c.
+
+### X
+
+X uses:
+
+D_80119DF0[144]
+
+See src/main/player_animations.c.
+
+### Zero
+
+Zero uses:
+
+D_8011AFF0[144]
+
+See src/main/player_animations_2.c.
+
+D_8011AF60 selects whether Zero uses the normal graphics/frame entries or the saber-specific entries:
+
+self->unk38 = SP_ARCHIVE_ENTRY(SP_PLAYER_GFX, 0 or 1);
+self->unk3C = SP_ARCHIVE_ENTRY(SP_SPRITE_FRAMES, 0 or 5);
+
+See src/main/player_common.c.
+
+### Enemies and bosses
+
+Enemies and bosses generally use the same animation-step and frame-piece format, but their animation tables and asset archive entries are object-specific.
+
+Examples:
+
+- Eregion assigns its own animation table and texture base in src/main/mains/main_08_eregion.c.
+- Sigma uses a separate animation table in src/main/mains/main_68_sigma.c.
+- Train-boss parts share the parent’s animation table, frame table, texture base, and CLUT in src/main/mains/main_45_train_boss.c.
+
+The common renderer handles player, enemy, boss, weapon, shot, visual, item, and miscellaneous objects through the same object-field convention. The PC reconstruction enumerates these object classes in src/pc/placeholder.c.
+
+Special quad objects and some effects use separate render functions and are not necessarily represented by ordinary 16×16 sprite pieces.
+
+———
+
+## 10. PS1-specific operations
+
+These parts must be translated rather than directly reused on N64:
+
+- CD sector reads: CdControl, CdGetSector, CdReady
+- PS1 VRAM transfers: LoadImage
+- PS1 CLUT coordinates
+- PS1 tpage values
+- SPRT_16, POLY_FT4, DR_TPAGE
+- PS1 ordering tables
+- PS1 semitransparency and STP behavior
+- PS1 scratchpad addresses at 0x1F800000
+
+These operations appear in:
+
+- src/main/3D88.c
+- src/main/55C4.c
+- src/main/14A60.c
+
+The following are portable data-format concepts:
+
+- ARC record headers
+- relative archive offsets
+- compressed graphics descriptors
+- the decompress_gfx algorithm
+- 4-byte piece records
+- signed offsets
+- texture-index assembly
+- animation-step sequences
+
+———
+
+## 11. Proposed N64/libdragon mapping
+
+### Asset representation
+
+Keep a shared asset format:
+
+Texture bank:
+    compressed CI4 pixel data or deduplicated 16×16 tiles
+
+Palette bank:
+    16 PS1 colors per record
+    32 bytes per palette
+
+Frame bank:
+    frame table offsets
+    frame count + piece-data offset
+    4-byte piece records
+
+Animation bank:
+    duration/event/relative_step/frame_index
+
+Use one parser and renderer for:
+
+- X
+- Zero
+- enemies
+- bosses
+- weapons
+- effects
+- menu graphics
+
+Only the archive/resource selection should vary.
+
+### CI4 rendering
+
+Use N64 CI4 textures with a 16-entry TLUT.
+
+For each piece:
+
+1. Resolve the frame’s 4-byte piece record.
+2. Combine the texture base and texture index bits.
+3. Map the PS1 tile index to a 16×16 source tile.
+4. Resolve palette_base + ((flags >> 2) & 3).
+5. Upload or bind the 16-entry TLUT.
+6. Draw a 16×16 rectangle at the signed X/Y offset.
+7. Apply horizontal mirroring when piece flag bit 6 XOR object flip is set.
+8. Preserve piece iteration order and object draw priority.
+
+### TMEM constraint
+
+N64 TMEM is only 4 KiB.
+
+The full PS1 sheets cannot be uploaded as one texture:
+
+- 256×880 CI4: approximately 110 KiB of pixel data
+- 256×256 CI4: approximately 32 KiB
+- 16-entry CI4 palette: 32 bytes
+
+Therefore the N64 implementation should:
+
+- keep the full compressed sheet or tile pool in ROM/RDRAM;
+- upload only the required 16×16 tile or small batch into TMEM;
+- use a tile cache to avoid repeated uploads;
+- keep palette uploads separate from pixel uploads;
+- batch pieces that share a palette and texture window where practical.
+
+A 16×16 CI4 tile is only 128 bytes, so it is a good minimum streaming unit.
+
+### Storage reduction
+
+The most reusable design is:
+
+global deduplicated CI4 tile pool
+global palette records
+small frame-piece records
+small animation-step records
+
+Avoid storing full-color RGBA images for every frame.
+
+Exact duplicate 16×16 indexed tiles can be shared across:
+
+- X and Zero
+- armor parts
+- enemies
+- bosses
+- weapons
+- effects
+- menu assets
+
+Palette changes should remain metadata-driven rather than producing duplicate pixel images.
+
+———
+
+## Confirmed versus unresolved
+
+### Confirmed
+
+- Player archives are PL00_U.ARC, PL01_U.ARC, and PL02_U.ARC.
+- Archive slot 2 contains compressed graphics.
+- Archive slot 3 contains frame-piece descriptors.
+- Archive slot 9 contains 77 32-byte palette records.
+- Graphics descriptors use a high-size/low-offset packed word.
+- Graphics are decompressed before PS1 VRAM upload.
+- Frame records are 4 bytes: flags, texture byte, signed X, signed Y.
+- Frame headers contain piece count and relative piece-data offset.
+- Flags select high texture bits, CLUT offset, horizontal flip, and special primitive behavior.
+- X and Zero use separate archive data but the same general object/rendering format.
+- Enemies and bosses generally share the same frame-piece renderer.
+- Palette color bit 15 is preserved in source code.
+
+### Still unclear
+
+- The original source never names TEX00 or TEX01; their exact correspondence to decoded VRAM regions remains an external-analysis mapping.
+- The complete semantic meaning of all unused frame flag bits is not documented.
+- The exact PS1 visual effect of every STP-bearing palette entry depends on GPU draw-mode state.
+- A complete archive-to-object map for every enemy and boss was not exhaustively enumerated here.
+- Special quad/effect renderers use additional formats outside the ordinary 16×16 sprite-piece path.
