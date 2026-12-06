@@ -1,58 +1,34 @@
-# Mega Man X4 – Nintendo 64 Native Port
+# Mega Man X4 CI4 sprite debug ROM
 
-**An independent homebrew development project**
+This is an independent libdragon project. It reads only from
+`/mnt/c/Users/Ricardo/Desktop/n64_exported_sprites` and does not use or modify
+the existing `mmx4-n64` or `mmx4-git` projects.
 
-## About the Project
+The first test proves that the two available Normal X indexed atlases render
+through an external PS1 palette bank:
 
-This project explores bringing *Mega Man X4*, originally released for the PlayStation, to the Nintendo 64 through a native implementation.
+- `atlas0.ci4`: TEX00, 256x880
+- `atlas1.ci4`: TEX01, 256x256
+- `clut_rgba5551.bin`: 77 converted 16-color palette records
+- `clut_stp.bin`: one STP flag byte for every source palette entry
 
-The goal is to recreate the game's core experience while adapting its systems, graphics, animation, and gameplay to the Nintendo 64's hardware.
+The viewer uploads one 16-entry palette record to TLUT slot zero and uploads
+only 64x32 CI4 tiles to TMEM. A and B switch atlases, L/R select palette
+records, and the D-pad scrolls vertically. Palette record selection is
+explicit and is not a claim about the unresolved frame-descriptor CLUT mapping.
 
-This is a native development effort using **libdragon**, rather than a PlayStation emulation project.
+Press START to toggle the Normal X base frame. The active test uses frame-table
+entry 0, frame index 0, seven four-byte PS1 piece records, and palette-bank
+record 0 for runtime CLUT `0x7800`.
 
-## Target Platform
+The frame graphics asset is the original frame-local decompressed upload: a
+256x16 CI4 block followed by a 16x16 CI4 residual block. Each 16x16 piece is
+copied into a small temporary CI4 tile and uploaded to TMEM individually, so
+the full TEX00/TEX01 atlases are never uploaded at once.
 
-- Nintendo 64
-- Native N64 development
-- libdragon development framework
+The ten-piece `[8, 5, 7, 6]` overlay pass and palette-bank record 1 remain
+available as generated assets and renderer code, but are disabled for the
+active base-frame test.
 
-## Development Status
-
-**Early development – Work in Progress**
-
-Current development focuses on establishing the game's rendering, character animation, and gameplay foundations.
-
-The project is experimental and is not currently a completed or publicly playable release.
-
-## Development Goals
-
-The broader project aims to explore:
-
-- Character movement and animation
-- Shooting and combat mechanics
-- Character-specific gameplay
-- Stage environments and scrolling
-- Enemy behavior
-- Original game presentation adapted for N64 hardware
-
-These are development goals, not a statement that all features have been implemented.
-
-## Project Philosophy
-
-The objective is to approach the Nintendo 64 as its own development platform, taking advantage of its hardware and working within its technical limitations.
-
-Visual presentation and gameplay authenticity are important priorities.
-
-## Project Information
-
-- **Project:** Mega Man X4 – N64 Native Port
-- **Platform:** Nintendo 64
-- **Framework:** libdragon
-- **Status:** In Development
-- **Target:** 2027
-
-## Disclaimer
-
-This is an independent fan development project and is not affiliated with, endorsed by, or sponsored by Capcom or Nintendo.
-
-All original intellectual property belongs to its respective owners.
+The atlas viewer remains available through the START toggle. Atlas IDs 2 and
+3 and general animation metadata remain intentionally unimplemented.
