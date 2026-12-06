@@ -1,0 +1,140 @@
+# Full-Color PNGs vs. Sprite Sheets
+## Mega Man X4 – Nintendo 64 Port
+
+### Overview
+
+During the sprite reconstruction process, we explored different approaches to extracting, identifying, organizing, and displaying character graphics from the original PlayStation release.
+
+Two approaches became particularly important:
+
+- Full-color PNG images.
+- Traditional sprite sheets and texture atlases.
+
+Both have advantages, but our development experience revealed several problems with relying exclusively on sprite sheets and manually reconstructed graphics.
+
+### Challenges Encountered During Sprite Extraction
+
+#### Finding the Correct Sprites
+
+One of the most time-consuming parts of the process was identifying the correct graphics for individual character animations.
+
+The original PS1 archive contains graphics data that isn't always immediately recognizable as a complete character or animation.
+
+We encountered difficulties with:
+
+- Identifying individual body parts.
+- Locating missing facial and limb graphics.
+- Determining which textures belonged to specific animations.
+- Distinguishing character graphics from unrelated archive textures.
+- Identifying the correct frame data and texture references.
+
+Some graphics were stored separately and required additional investigation before they could be reconstructed.
+
+#### Incorrect CLUT Tables
+
+Color Look-Up Tables (CLUTs) presented another major challenge.
+
+Using an incorrect CLUT could produce completely different colors from those intended by the original game.
+
+Problems included:
+
+- Incorrect character colors.
+- Unexpected palette substitutions.
+- Incorrect transparency.
+- Confusion between separate palette records.
+- Difficulty matching the original PS1 appearance.
+
+We discovered that the base character and overlay graphics could use different palette records.
+
+For Normal X frame reconstruction:
+
+- Base palette: CLUT `0x7800`.
+- Overlay palette: CLUT `0x7843`.
+
+Using the wrong palette information could make otherwise correctly extracted graphics look incorrect.
+
+#### Sprite Alignment and Missing Pixels
+
+Even after identifying the correct graphics, reconstruction required additional work.
+
+We had to investigate:
+
+- Original sprite offsets.
+- Texture indexing.
+- CI4 pixel decoding.
+- Nibble ordering.
+- Row stride.
+- Transparency handling.
+- Base and overlay compositing.
+- Original draw order.
+
+A character could appear mostly assembled while still containing missing pixels or visual gaps.
+
+Comparing reconstructed graphics against the original decompressed PS1 data became essential for identifying these problems.
+
+### Full-Color PNG Images
+
+Individual PNG frames provide:
+
+- Full-color visual representation.
+- Transparency support.
+- Easier inspection of individual animation frames.
+- Easier comparison against reconstructed PS1 graphics.
+- Easier identification of missing pixels and visual artifacts.
+- Independent handling of individual animation frames.
+
+PNG images are useful as an intermediate development format for reconstruction, debugging, and visual verification.
+
+### Sprite Sheets
+
+Sprite sheets combine multiple animation frames or character components into a single image.
+
+Advantages include:
+
+- Consolidated graphics storage.
+- Easier overview of animation sequences.
+- Efficient organization of related frames.
+- Convenient texture-atlas workflows.
+
+However, identifying individual frame boundaries, animation sequences, palette assignments, and texture regions can require substantial investigation.
+
+### N64 Runtime Considerations
+
+PNG is primarily a development and asset-processing format, not necessarily the final runtime texture format.
+
+The N64 rendering pipeline can use formats such as CI4 with palette data or other suitable formats depending on memory and rendering requirements.
+
+The original PS1 graphics, palette information, CLUT data, and frame descriptors must remain available as the authoritative reconstruction sources.
+
+### Current Development Direction
+
+Our approach is to use both formats for different purposes:
+
+**Full-color PNGs**
+- Visual inspection.
+- Individual frame verification.
+- Reconstructed graphics comparisons.
+- Debugging missing pixels and incorrect colors.
+
+**Sprite sheets**
+- Animation organization.
+- Frame sequencing.
+- Asset overview.
+- Reference and development workflows.
+
+**Original PS1 data**
+- Source graphics.
+- Palette records.
+- CLUT information.
+- Frame descriptors.
+- Original sprite positioning and rendering behavior.
+
+### Conclusion
+
+The reconstruction process demonstrated that extracting graphics is only part of the challenge.
+
+Finding the correct sprites, identifying their associated palette tables, understanding frame descriptors, and reproducing the original rendering behavior can be considerably more difficult than simply displaying an image.
+
+Using full-color PNGs alongside sprite sheets provides a more manageable development workflow while preserving the original PS1 data for accurate reconstruction.
+
+The objective is to make asset extraction, verification, and eventual animation integration repeatable across Normal X, Fourth Armor X, Zero, and other game assets.
