@@ -20,9 +20,13 @@ IMAGE_W = 256
 IMAGE_H = 256
 PALETTE_BYTES = 32
 PALETTE_COLORS = 16
+# The scanner currently treats 5 as a source-CLUT type ID.  Related tooling
+# also uses entry index 5; retain that ambiguity instead of guessing here.
 SOURCE_CLUT_ENTRY = 5
 SOURCE_CLUT_COUNT = 0x80
 SOURCE_SPRITE_BASE_CLUT = 0x18
+TEXTURE_BYTES = IMAGE_W * IMAGE_H // 2
+SOURCE_CLUT_BYTES = SOURCE_CLUT_COUNT * PALETTE_BYTES
 
 
 @dataclass
@@ -34,8 +38,100 @@ class ArcEntry:
     data: bytes
 
 
+@dataclass(frozen=True)
+class EntryAssetDetection:
+    """Non-destructive, metadata-only classification shown in the entry list."""
+
+    category: str
+    confidence: str
+    explanation: str
+
+    @property
+    def display(self) -> str:
+        return f"{self.category} ({self.confidence}) — {self.explanation}"
+
+
 class ArcFormatError(Exception):
     pass
+
+
+def detect_entry_assets(entries: list[ArcEntry]) -> list[EntryAssetDetection]:
+    """Classify ARC entries from their type ID and payload size only.
+
+    Type IDs are treated as hints.  In particular, this does not inspect or
+    decode payload bytes, and it only names the existing 256x256 4bpp texture
+    format for an exact type-and-size match.
+
+    ``SOURCE_CLUT_ENTRY`` intentionally retains the scanner's existing
+    interpretation as a type ID.  Some related tooling refers to entry index
+    5 instead; detection does not guess between those meanings.
+    """
+    detections = []
+    for entry in entries:
+        type_id = entry.type_id
+        size = entry.size
+
+        if type_id == TEXTURE_TYPE and size == TEXTURE_BYTES:
+            detections.append(EntryAssetDetection(
+                "Texture",
+                "High",
+                "type 0x10007 and exact 32,768-byte match for the current 256x256 4bpp preview",
+            ))
+        elif type_id == SOURCE_CLUT_ENTRY and size >= SOURCE_CLUT_BYTES:
+            detections.append(EntryAssetDetection(
+                "Source CLUT",
+                "High",
+                "type 5 and enough data for the current source-CLUT reader; payload content is not verified",
+            ))
+        elif type_id == PALETTE_TYPE and size > 0 and size % PALETTE_BYTES == 0:
+            detections.append(EntryAssetDetection(
+                "Legacy palette",
+                "High",
+                "type 0x9 and a whole-number count of 32-byte palette records",
+            ))
+        elif size == TEXTURE_BYTES:
+            detections.append(EntryAssetDetection(
+                "Texture candidate",
+                "Medium",
+                "payload size matches a known texture-sized entry, but the type ID differs",
+            ))
+        elif type_id == TEXTURE_TYPE:
+            detections.append(EntryAssetDetection(
+                "Texture hint",
+                "Low",
+                "type 0x10007 is present, but the payload is not exactly 32,768 bytes",
+            ))
+        elif size == SOURCE_CLUT_BYTES:
+            detections.append(EntryAssetDetection(
+                "Source CLUT candidate",
+                "Medium",
+                "payload is exactly the current source-CLUT minimum, but the type ID differs",
+            ))
+        elif type_id == SOURCE_CLUT_ENTRY:
+            detections.append(EntryAssetDetection(
+                "Source CLUT hint",
+                "Low",
+                "type 5 is present, but the payload is smaller than the current source-CLUT minimum",
+            ))
+        elif type_id == PALETTE_TYPE:
+            detections.append(EntryAssetDetection(
+                "Legacy palette hint",
+                "Low",
+                "type 0x9 is present, but the payload is not a whole number of 32-byte records",
+            ))
+        elif size > 0 and size % PALETTE_BYTES == 0:
+            detections.append(EntryAssetDetection(
+                "Palette candidate",
+                "Low",
+                "payload has 32-byte alignment, but its type ID is not the known legacy palette hint",
+            ))
+        else:
+            detections.append(EntryAssetDetection(
+                "Unknown",
+                "Low",
+                "no known type-and-size signature matched",
+            ))
+    return detections
 
 
 def parse_arc(path: str) -> list[ArcEntry]:
@@ -165,6 +261,7 @@ class App(tk.Tk):
         self.minsize(760, 520)
         self.arc_path: str | None = None
         self.entries: list[ArcEntry] = []
+        self.detections: list[EntryAssetDetection] = []
         self.texture_entry: ArcEntry | None = None
         self.palette_entry: ArcEntry | None = None
         self.clut_arc_path: str | None = None
@@ -192,14 +289,14 @@ class App(tk.Tk):
         body.add(left, weight=3)
         body.add(right, weight=2)
 
-        cols = ("index", "type_hex", "type_dec", "size", "offset")
+        cols = ("index", "type_hex", "type_dec", "size", "offset", "detected")
         self.tree = ttk.Treeview(left, columns=cols, show="headings", selectmode="extended", height=16)
         headings = [
             ("index", "Entry"), ("type_hex", "Type (hex)"),
             ("type_dec", "Type (decimal)"), ("size", "Size (bytes)"),
-            ("offset", "Data offset")
+            ("offset", "Data offset"), ("detected", "Detected")
         ]
-        widths = [55, 100, 105, 115, 100]
+        widths = [55, 100, 105, 115, 100, 390]
         for (col, label), width in zip(headings, widths):
             self.tree.heading(col, text=label)
             self.tree.column(col, width=width, anchor="center")
@@ -245,13 +342,17 @@ class App(tk.Tk):
             messagebox.showerror("Could not read ARC", str(exc))
             return
         self.arc_path, self.entries = path, entries
+        self.detections = detect_entry_assets(entries)
         self.file_label.config(text=os.path.basename(path))
         for item in self.tree.get_children():
             self.tree.delete(item)
-        for e in entries:
+        for i, e in enumerate(entries):
             self.tree.insert(
                 "", "end", iid=str(e.index),
-                values=(e.index, f"0x{e.type_id:X}", e.type_id, f"{e.size:,}", f"0x{e.offset:X}")
+                values=(
+                    e.index, f"0x{e.type_id:X}", e.type_id, f"{e.size:,}",
+                    f"0x{e.offset:X}", self.detections[i].display,
+                )
             )
         self.load_preview_candidates()
         self.status.config(
@@ -481,7 +582,8 @@ class App(tk.Tk):
             e = self.entries[int(selected[0])]
             self.status.config(
                 text=f"Entry {e.index} • Type 0x{e.type_id:X} ({e.type_id}) • "
-                     f"{e.size:,} bytes • Offset 0x{e.offset:X}"
+                     f"{e.size:,} bytes • Offset 0x{e.offset:X} • "
+                     f"{self.detections[int(selected[0])].display}"
             )
 
     def export_selected(self):
