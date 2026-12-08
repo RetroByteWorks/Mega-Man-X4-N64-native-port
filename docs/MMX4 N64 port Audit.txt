@@ -1,0 +1,940 @@
+# Mega Man X4 N64 sprite-rendering audit
+
+Scope: read-only audit of the active N64 renderer, its asset generators, and the original PS1 implementation in /home/ricardo/mmx4-git.
+
+## Executive conclusion
+
+The N64 renderer currently reproduces selected sprite artwork and geometry through preassembled sprite_t images. It does not yet reproduce the PS1 sprite pipeline as a general runtime system.
+
+The only substantially PS1-like N64 path is the isolated Normal X CI4 experiment in src/normal_x_ci4_frame0.c. That path correctly demonstrates low-nibble-first conversion, descriptor-based tile extraction, and palette switching, but its call is disabled in src/main.c.
+
+The active renderer primarily uses RGBA32 sprites, alpha masking, manual draw order, and hardcoded animation geometry.
+
+## Subsystem comparison
+
+| Subsystem | Original PS1 | Current N64 implementation | Status |
+|---|---|---|---|
+| Pixel format | Runtime indexed 4bpp textures in PS1 VRAM | Mostly preconverted RGBA32 .sprite assets | Major difference |
+| Pixel order | Low nibble first in PS1 texture words | Correctly converted in isolated CI4 path | Partial |
+| Frame descriptors | Runtime frame tables and 4-byte piece records | Mostly offline metadata or hardcoded tables | Major difference |
+| Texture mapping | Descriptor tile index → page, U, V | CI4 helper reproduces it; active RGBA paths use crop rectangles | Partial |
+| CLUT selection | Per-object base CLUT plus per-piece delta | Usually baked into PNG/RGBA assets | Missing at runtime |
+| Palette updates | Active PS1 palette copied and uploaded dynamically | No active dynamic palette system | Missing |
+| STP/semitransparency | Palette STP plus primitive ABE bit and texture-page blend mode | Alpha compare only; no PS1 STP handling | Major difference |
+| Flipping | Descriptor-aware SPRT/FT4 UV reversal and edge correction | rdpq_blitparms_t.flip_x or manual offset changes | Approximate |
+| Special textured polygons | Dedicated flag 0x80 path with custom primitive codes | No equivalent active path | Missing |
+| Ordering | Ordering-table groups and priorities | Explicit C draw-call order | Partial/local only |
+| Dynamic effects | Palette filters, palette animators, flashes | No equivalent in active renderer | Missing |
+
+## 1. Texture decoding and uploads
+
+### PS1 behavior
+
+Player graphics are compressed word streams. decompress_player_gfx() selects a frame, calls decompress_gfx(), and queues one or more LoadImage() rectangles through load_vram_rect_ptrs().
+
+The decompressed data remains PS1 4bpp texture data. The original code does not perform a general nibble swap before upload. The confirmed logical pixel order is low nibble first.
+
+The archive loader also uploads handler-1 texture chunks directly to VRAM. The upload geometry is controlled by the handler-1 logic in func_800142BC().
+
+### N64 behavior
+
+The active build loads .sprite files with sprite_load() from src/main.c. Most generated assets are RGBA32:
+
+- build_normal_x_debug_assets.py invokes mksprite -f RGBA32.
+- The generated manifest identifies the runtime format as RGBA32 in output/normal_x_debug_overlay/manifest.json.
+- The Fourth Armor component atlas is also explicitly RGBA32 in fourth_armor_pl00_component_atlas.h.
+
+The isolated CI4 helper correctly reads the PS1 texture layout and repacks pixels for libdragon:
+
+- low-nibble-first extraction: normal_x_ci4_frame0.c
+- PS1-to-N64 CI4 repacking: build_normal_x_ci4_frame0.py
+- per-piece temporary tile upload: normal_x_ci4_frame0.c
+
+This is technically useful, but it is not the active general sprite path.
+
+## 2. Frame descriptors and piece offsets
+
+### PS1 behavior
+
+The original frame table is selected from SP_SPRITE_FRAMES. A frame header contains:
+
+u16 piece_count
+u16 piece_data_offset_in_words
+
+The piece data begins at:
+
+frame_data = table + frame_header[1] * 4;
+
+Each piece is four bytes:
+
+byte 0: flags
+byte 1: low texture-tile index
+byte 2: signed X offset
+byte 3: signed Y offset
+
+The active renderer is shown in func_80024334(), with the player-specific equivalent in func_8002588C().
+
+Relevant flag bits:
+
+bits 0–1: high texture-tile index bits
+bits 2–3: CLUT delta, values 0–3
+bit 0x40: horizontal flip
+bit 0x80: special textured polygon path
+
+### N64 behavior
+
+The isolated CI4 path reproduces the four-byte record interpretation:
+
+normal_x_ci4_frame0.c
+
+The active renderer does not generally parse these records. It uses:
+
+- crop rectangles for normal X, Zero, and many effects;
+- hardcoded Fourth Armor buster records in src/main.c;
+- generated component metadata containing subtable, tile_index, and draw_order, but the active draw function uses the already-built atlas coordinates instead of the original tile index: src/main.c.
+
+The generated metadata preserves useful provenance, but it is not a runtime PS1 descriptor interpreter.
+
+## 3. Texture-page mapping
+
+### PS1 behavior
+
+For ordinary sprite pieces:
+
+texture_index =
+    base_texture +
+    piece[1] +
+    ((flags & 3) << 8);
+
+u = texture_index * 16;
+v = texture_index & 0xF0;
+tpage = (texture_index >> 8) | 0x20;
+
+This is implemented in func_80024334() and func_8002588C().
+
+For selected object modes, the original renderer additionally remaps tile indices into alternate page layouts:
+
+active & 0x40:
+    page base 0x600, 176 tiles per page
+
+active & 0x20:
+    page base 0x5B0, 80 tiles per page
+
+These remaps are in func_80024334().
+
+### N64 behavior
+
+The CI4 helper reproduces the ordinary mapping with base page 0x500:
+
+normal_x_ci4_frame0.c
+
+It does not implement the generic 0x600 or 0x5B0 remapping modes.
+
+The active RGBA renderer uses source rectangles from preassembled atlases, so it bypasses texture-page computation entirely.
+
+## 4. CLUT and palette selection
+
+### PS1 behavior
+
+The generic renderer computes a primitive CLUT as:
+
+if (base_clut & 0x8000) {
+    primitive_clut = 0x7840;
+} else {
+    primitive_clut = base_clut + ((flags & 0xC) >> 2);
+
+    if (primitive_clut & 0x30)
+        primitive_clut += 0x30;
+}
+
+Source: func_80024334().
+
+The player armor path applies the piece delta directly:
+
+func_8002588C()
+
+Palette resources are loaded into SP_PALETTE_BANK, copied into active SP_PALETTE, and uploaded to VRAM at (0,480):
+
+- palette selection/copy: player_common.c
+- upload: 55C4.c
+- destination rectangle: main_palette_data.c
+
+### N64 behavior
+
+The active RGBA paths have no runtime CLUT. Colors are already baked into the PNG/RGBA32 assets.
+
+The isolated CI4 path uploads only one selected 16-entry palette at a time:
+
+normal_x_ci4_frame0.c
+
+It selects a base palette for the body and another for the overlay, but does not calculate each piece’s CLUT delta. The descriptor records are grouped and preordered offline.
+
+The palette conversion preserves STP values in a sidecar file, but the active N64 draw path does not consume that sidecar:
+
+build_normal_x_ci4_frame0.py
+
+## 5. Transparency and blend modes
+
+### PS1 behavior
+
+The PS1 uses multiple independent mechanisms:
+
+1. Palette index zero is transparent.
+2. The palette entry’s STP bit marks colors eligible for semitransparency.
+3. setSemiTrans() sets or clears primitive bit 0x02:
+
+libgpu.h
+
+4. The sprite texture page includes blend mode bits. The ordinary sprite path uses tpage | 0x20, corresponding to the standard sprite blend setting.
+5. Normal unflipped pieces use SPRT_16; flipped pieces use POLY_FT4.
+6. Flag 0x80 uses a custom textured polygon primitive. The generic renderer selects primitive code 0x2D or 0x2F depending on semitransparency:
+
+func_80024334()
+
+Ordinary character sprites, saber effects, projectiles, explosions, and similar object resources generally converge on func_80024334(). Untextured effects use the separate quad paths func_80024920() and func_80024B9C().
+
+### N64 behavior
+
+The active renderer consistently does:
+
+rdpq_set_mode_standard();
+rdpq_mode_alphacompare(1);
+
+For example:
+
+src/main.c
+
+No active path calls rdpq_mode_blender(). Libdragon documents standard mode as having no blending unless explicitly enabled:
+
+rdpq_mode.h
+
+Therefore the current renderer implements alpha masking, not PS1 STP-driven semitransparency. The isolated CI4 conversion maps index zero to alpha zero and nonzero entries to opaque alpha, while retaining STP only as unused metadata.
+
+This is a confirmed functional gap.
+
+## 6. Horizontal flipping
+
+### PS1 behavior
+
+For ordinary pieces, the PS1 reverses the piece’s X placement when the object is flipped:
+
+x1 = -x0;
+x0 = -(x0 + 16);
+
+It also reverses UV coordinates. Page-edge cases receive one-pixel corrections to avoid wrapping across texture pages.
+
+Source: func_80024334().
+
+### N64 behavior
+
+The active renderer uses libdragon’s flip_x:
+
+src/main.c
+
+The isolated CI4 path manually reverses source pixels and adjusts the destination offset:
+
+normal_x_ci4_frame0.c
+
+This reproduces ordinary visual mirroring, but there is no general implementation of PS1 page-edge UV corrections or special-polygon winding.
+
+## 7. Special textured polygons
+
+### PS1 behavior
+
+Descriptor flag 0x80 selects a special textured polygon path. It changes the primitive code, UV orientation, and edge handling. The primitive may be semitransparent or opaque depending on active & 0x10.
+
+Source: func_80024334().
+
+### N64 behavior
+
+No active N64 path checks descriptor flag 0x80.
+
+The Fourth Armor buster code stores flags, but only uses bit 0x40 for flipping:
+
+src/main.c
+
+All current draws are rectangular sprite or texture blits. This special path is missing.
+
+## 8. Object ordering, groups, and priorities
+
+### PS1 behavior
+
+init_objects() submits background, player, entities, weapons, shots, visual effects, items, miscellaneous objects, and quads:
+
+144A4.c
+
+Objects are linked into ordering-table buckets using:
+
+group    = (object->unk16 >> 4) & 3;
+priority = object->unk16 & 7;
+
+Source: func_80024334().
+
+Background front/back layers use separate ordering-table entries configured by the stage layout:
+
+background.c
+
+The frame loop finally draws the ordering table before preparing the next frame:
+
+2824.c
+
+### N64 behavior
+
+The active N64 main loop performs explicit sequential draws:
+
+1. base character;
+2. armor overlays or buster layers;
+3. Zero weapon;
+4. Normal X projectile effects;
+5. frame presentation.
+
+Source: src/main.c.
+
+This is adequate for the selected debug scenes, but it does not reproduce object group/priority interactions, background-relative ordering, or an ordering table.
+
+The generated debug tools do preserve local layer order, such as normal_x_debug.c, but that is offline pose ordering rather than PS1 runtime ordering.
+
+## 9. Dynamic palette modifications
+
+### PS1 behavior
+
+Palette changes occur after initial resource loading:
+
+- player flashes and armor/weapon palette changes copy selected banks into SP_PALETTE: player_common.c
+- palette animation objects write animated colors into active palette memory: effect_03_palette_animator.c
+- color filters preserve the original STP bit while changing RGB channels: 1AC84.c
+
+### N64 behavior
+
+The active renderer has no equivalent dynamic palette memory or palette-update scheduler. Runtime assets are generally already colorized RGBA sprites.
+
+The CI4 test can upload a new palette, but only through explicit hardcoded calls and only for the isolated Normal X test. It is not integrated into the active animation/effect system.
+
+## Effect-specific conclusions
+
+- Normal X projectiles: current N64 uses separate preconverted sprite assets and explicit animation logic in src/main.c. It does not use PS1 texture pages, CLUT deltas, STP, or special polygon flags.
+- Zero saber: current N64 uses preassembled player and weapon sprites loaded by path. It does not reproduce the PS1 per-piece CLUT or object ordering path.
+- Explosions and other visual effects: original resources generally converge on the generic renderer, but the N64 repository does not currently provide a generic PS1 object renderer.
+- Fourth Armor: current implementation preserves selected source offsets and manual piece order, but the active path draws .sprite crops. Its stored CLUT values are metadata, not active palette selectors.
+- Special textured effects: no equivalent 0x80 polygon implementation exists.
+
+## Prioritized gap analysis
+
+### Priority 0: choose the rendering representation
+
+To reproduce PS1 behavior, the N64 renderer must retain indexed pixels and palette/STP metadata until draw time, or explicitly precompute every required palette/blend variant.
+
+The current RGBA32 pipeline cannot reproduce dynamic CLUT selection or STP behavior after conversion.
+
+### Priority 1: implement a general descriptor renderer
+
+Required components:
+
+- frame-table parser;
+- four-byte piece decoder;
+- texture index/page/U/V calculation;
+- per-piece CLUT delta handling;
+- horizontal flip and page-edge corrections;
+- 0x20/0x40 texture remapping modes;
+- special 0x80 textured polygon path.
+
+The isolated CI4 implementation is the safest starting reference, but it is not general enough for the full object system.
+
+### Priority 1: reproduce PS1 transparency
+
+Implement a defined N64 mapping for:
+
+- index-zero masking;
+- palette STP;
+- object semitransparency flag;
+- PS1 tpage blend mode;
+- special polygon blend state.
+
+This should be validated independently before integrating effects.
+
+### Priority 1: reproduce ordering
+
+A runtime ordering model matching PS1 groups and priorities is needed before combining backgrounds, characters, weapons, and effects. Explicit draw-call order is insufficient for cross-object cases.
+
+### Priority 2: dynamic palettes
+
+Add active palette storage and update paths for:
+
+- player palette swaps;
+- flashes;
+- palette animations;
+- color filters;
+- weapon/effect palette variants.
+
+### Priority 2: recover unresolved texture sources
+
+The existing research still identifies unresolved projectile/low-X upload regions. Those should not be substituted with visually similar assets until their original VRAM source is confirmed.
+
+## Remaining uncertainties
+
+- The repository does not yet contain a complete N64 implementation of the PS1 object renderer; comparison is therefore against the active debug/gameplay-style sprite path, not a one-to-one port.
+- The exact N64 blend formula that best matches PS1 ABR modes still requires emulator or hardware validation.
+- The original code path used by every individual effect should be enumerated from its object setup, although the common generic renderer is confirmed for the main sprite path.
+- The current .sprite files are not all independently inspected at the binary level. Their generation metadata and active usage establish RGBA32 behavior for the documented asset sets, but not necessarily every historical asset in the filesystem.
+
+
+
+
+
+
+# Sprite and texture architecture audit
+
+No files were modified, rebuilt, or regenerated.
+
+## Executive summary
+
+The project currently has two distinct asset paths:
+
+1. A working RGBA32 path used by the main renderer.
+2. An isolated CI4 prototype that demonstrates indexed texture uploads but is not part of the active rendering path.
+
+The original PS1 representation is recoverable from the extracted assets:
+
+- 4bpp indexed texture words
+- Separate 16-color BGR555/STP palettes
+- Per-piece frame descriptors
+- Per-piece CLUT deltas
+- Texture-page and UV information
+- Horizontal-flip and special-render flags
+
+However, most production conversion scripts currently convert those resources into RGBA PNGs and then RGBA .sprite files. This permanently bakes palette colors into pixels and removes the ability to switch CLUTs at runtime.
+
+The safest architecture is to preserve both paths:
+
+SpriteAsset
+├── RGBA fallback
+│   └── existing sprite_t / RGBA32 asset
+└── Indexed PS1-compatible representation
+    ├── indexed texture data
+    ├── palette banks
+    └── frame/piece descriptors
+
+The indexed texture, palette data, and descriptors should remain separate.
+
+———
+
+## Current asset flow
+
+### PS1 extraction
+
+The extraction pipeline reads the original archives and preserves raw resources:
+
+- Graphics resources are decompressed into 16-bit PS1 texture words.
+- Sprite frame tables are decoded into JSON.
+- Palette archives are preserved as raw palette data and decoded metadata.
+
+Relevant files include:
+
+- export_x_frame.py
+- export_x_animation_batch.py
+- assets/zero/animations/PL01_all_sprite_frame_tables.json
+- assets/zero/palettes/decoded_palette_bank.json
+
+Raw examples include:
+
+- assets/zero/sprites/all_graphics_resources/resource_00/frame_*.words.bin
+- assets/zero/palettes/PL01_U_slot_09.bin
+- output/full_game_extraction/character_resources/...
+
+The raw .words.bin files retain PS1 texture-word ordering and indexed pixel values. The palette files retain the original 16-bit colors, including STP bits where preserved by the extraction.
+
+### Conversion to display assets
+
+Most production scripts follow this path:
+
+PS1 words + palette
+        ↓
+RGBA pixel reconstruction
+        ↓
+PNG
+        ↓
+mksprite
+        ↓
+RGBA .sprite
+
+Examples:
+
+- build_normal_x_debug_assets.py
+- build_two_character_debug_assets.py
+- build_fourth_armor_new_atlas.py
+- build_zero_saber_assets.py
+- convert_sprites.py
+
+This is visually convenient, but once the RGBA conversion happens:
+
+- Original palette indices are no longer available.
+- Original CLUT identity is no longer available from the pixels.
+- Per-piece CLUT deltas are no longer usable at runtime.
+- PS1 STP information is generally represented only as ordinary alpha or sidecar metadata.
+- Palette switching requires recoloring or rebuilding the image.
+
+———
+
+## Existing formats
+
+| Format | Current use | Indexed data preserved? | Palette/CLUT preserved? |
+|---|---|---:|---:|
+| Raw PS1 archive data | Source extraction | Yes | Yes |
+| .words.bin | Decompressed PS1 texture words | Yes | No, separate |
+| Palette .bin | PS1 palette resources | N/A | Yes, including raw words |
+| Animation/frame JSON | Descriptor metadata | Indirectly | Yes, usually |
+| RGBA PNG | Debug and production assets | No | No, colors baked |
+| RGBA32 .sprite | Main runtime assets | No | No |
+| CI4 raw asset | Isolated prototype | Yes | Separate files |
+| CI4 palette file | Isolated prototype | N/A | Yes, but limited runtime selection |
+| CI8 | Supported by container/tooling | Potentially | Separate TLUT required |
+| Atlas PNG | Fourth Armor and other batching | No | No, colors baked |
+| Generated C metadata | Runtime draw metadata | Usually partial | Usually incomplete |
+
+The .sprite container itself is more capable than current usage suggests. regenerate_sprite_extensions.py recognizes RGBA16, RGBA32, CI4, and CI8 format codes.
+
+Therefore, the limitation is primarily in the conversion and runtime pipeline, not necessarily in the container format.
+
+The current build explicitly generates RGBA32 assets:
+
+- Makefile
+- build_normal_x_debug_assets.py
+- build_two_character_debug_assets.py
+
+No general CI8 sprite asset set is currently present. The CI4 files are limited to the isolated Normal X experiments.
+
+———
+
+## Runtime data flow
+
+The active renderer loads sprite_t assets through sprite_load in src/main.c.
+
+Rendering uses rdpq_sprite_blit or rdpq_tex_blit in the main loop:
+
+- src/main.c
+- src/main.c
+- src/main.c
+
+The current path:
+
+- Uploads or uses RGBA texture data.
+- Uses alpha comparison for transparency.
+- Does not upload a TLUT.
+- Does not select palettes per piece.
+- Does not consume original CLUT identifiers.
+- Does not reproduce PS1 semi-transparency blend modes.
+
+The isolated CI4 renderer is initialized by the main program but its draw call is disabled:
+
+if (0 && normal_x_ci4_frame0_draw(...))
+
+See src/main.c and normal_x_ci4_frame0.c.
+
+Thus the indexed path is currently experimental rather than a runtime alternative.
+
+———
+
+## Isolated CI4 experiment
+
+normal_x_ci4_frame0.c loads:
+
+- CI4 pixel data
+- Two 16-color palette files
+- STP sidecar files
+
+The conversion script:
+
+- Decodes PS1 words with low-nibble-first ordering.
+- Converts logical 4bpp indices into N64 CI4 byte ordering.
+- Converts PS1 BGR555 colors into RGBA5551.
+- Writes STP information into separate sidecar data.
+
+See build_normal_x_ci4_frame0.py.
+
+The runtime helper:
+
+- Uploads one 16-color TLUT.
+- Uploads each 16×16 tile to TILE0.
+- Draws each piece independently.
+- Uses a fixed palette for the base group and another fixed palette for the overlay group.
+- Handles the horizontal-flip flag.
+
+See normal_x_ci4_frame0.c and normal_x_ci4_frame0.c.
+
+### What it retains
+
+- Indexed pixel values.
+- 4bpp texture representation.
+- Per-piece texture tile selection.
+- Piece position.
+- Horizontal flipping.
+- Separate palette uploads for two groups.
+- Some source PS1 flags.
+
+### What it reconstructs
+
+- N64-compatible CI4 byte packing.
+- N64 RGBA5551 palette entries.
+- A tile upload representation suitable for libdragon.
+
+### What it loses or does not yet implement
+
+- It ignores the per-piece CLUT delta:
+
+(flags & 0xC) >> 2
+
+- It recognizes only two hardcoded CLUT values.
+- It does not implement the PS1 special textured polygon path (0x80).
+- It does not implement all texture-page remapping modes.
+- It does not preserve the original PS1 texture-word layout in the runtime asset.
+- It stores STP data but does not use it to select PS1-equivalent blending.
+- It uses one palette per group rather than one palette per piece.
+
+The helper is therefore a useful proof of concept, but not yet a general indexed-sprite representation.
+
+———
+
+## Descriptor information
+
+The extraction tools already decode the important PS1 frame metadata.
+
+export_x_frame.py preserves:
+
+- Texture index
+- Piece position
+- Raw flags
+- CLUT delta
+- Horizontal flip
+- Frame grouping
+- Palette references
+- Texture VRAM mapping
+
+The original PS1 piece descriptor is four bytes:
+
+byte 0: flags
+byte 1: low texture-index byte
+byte 2: signed X offset
+byte 3: signed Y offset
+
+The texture index is reconstructed from the low byte and the high bits in the flags. The original renderer then derives:
+
+- Texture page
+- U coordinate
+- V coordinate
+- CLUT selection
+- Horizontal flip
+- Special primitive path
+
+The extracted JSON retains much of this information. For example:
+
+- fourth_armor frame metadata
+- Zero assembled frame metadata
+
+The active N64 runtime structures do not retain all of it.
+
+FourthBusterPiece contains fields such as tile_index, flags, clut, and path, but the draw path primarily uses position, flip, and the converted sprite pointer:
+
+- src/main.c
+- src/main.c
+
+The generated Fourth Armor component metadata similarly contains:
+
+- Tile index
+- Draw order
+- Source offsets
+- Horizontal flip
+
+But it does not retain the complete raw PS1 flags, CLUT identity, STP information, or special-path state:
+
+- fourth_armor_pl00_component_atlas.h
+
+This is sufficient for baked RGBA rendering, but insufficient for general PS1-compatible indexed rendering.
+
+———
+
+## Palette handling
+
+### Original data
+
+The PS1 pipeline uses separate palette resources. Palette data is uploaded to GPU memory and selected by CLUT coordinates. Palette animation and player palette changes modify palette contents without changing indexed texture pixels.
+
+The extracted tools preserve palette words and decoded colors. The current runtime generally does not.
+
+### Current N64 path
+
+The main renderer has no active TLUT upload path for normal sprites. It relies on RGBA assets.
+
+The CI4 prototype uses:
+
+rdpq_tex_upload_tlut(...)
+
+and selects a single TLUT bank for a draw group. See normal_x_ci4_frame0.c.
+
+This proves that multiple palettes can be switched without rebuilding texture data, but the current implementation does not yet map arbitrary PS1 CLUT IDs or per-piece deltas.
+
+### Required palette representation
+
+A palette record should retain at least:
+
+typedef struct {
+    uint16_t ps1_words[16];   // raw BGR555 + STP
+    uint16_t n64_colors[16];  // converted RGBA5551
+    uint16_t clut_id;
+} IndexedPalette;
+
+The raw words should remain available. Storing only converted RGBA16 values makes it difficult to verify STP preservation or reproduce later palette effects.
+
+———
+
+## STP and transparency
+
+The PS1 palette word includes an STP bit. The original game preserves this bit when applying palette transformations.
+
+The N64 project currently has three separate transparency mechanisms:
+
+1. RGBA alpha in baked .sprite assets.
+2. Alpha comparison through rdpq_mode_alphacompare.
+3. CI4 palette alpha in RGBA5551 TLUT entries.
+
+The CI4 prototype treats index zero as transparent and all other indices as opaque. Its STP sidecar is not used to configure blending.
+
+This is not equivalent to the PS1 model.
+
+The original PS1 also selects primitive-level semi-transparency. The sprite path uses a textured primitive with a PS1 blend mode encoded in the primitive/tpage state. Special textured polygons use a different primitive path.
+
+The current N64 renderer does not yet expose a corresponding per-piece blend-mode field. rdpq_set_mode_standard and alpha comparison are used, but the code does not reproduce the full PS1 ABR selection.
+
+Therefore:
+
+- Transparent index behavior is partially reproduced.
+- STP metadata is preserved only in extracted/experimental data.
+- PS1 semi-transparency modes are not currently reproduced.
+- Effects and ordinary sprites currently converge on the same RGBA-style renderer.
+
+———
+
+## Character-specific findings
+
+### Normal X
+
+Normal X has the most complete indexed groundwork:
+
+- PL00 graphics extraction
+- Frame-table decoding
+- Palette extraction
+- CI4 conversion prototype
+- Per-piece texture and CLUT metadata
+
+The default debug and charge atlas pipelines, however, convert pieces to RGBA. The charge atlas builder also rejects nonzero CLUT deltas in the default-X path:
+
+- build_x_default_charge_atlases.py
+
+Normal X is the best first candidate for a general indexed runtime path.
+
+### Fourth Armor X
+
+Fourth Armor metadata is extracted correctly enough to reconstruct its poses and component atlas. The current component atlas is RGBA32 and deduplicates components using rendered RGBA content.
+
+That is safe for baked output but potentially unsafe for indexed output. Two components with identical rendered colors may have different:
+
+- Original pixel indices
+- CLUT IDs
+- STP bits
+- Future palette-animation behavior
+
+An indexed deduplication key must therefore include indexed pixels and palette/CLUT provenance, not only an RGBA image hash.
+
+### Zero
+
+Zero has the same fundamental source model:
+
+- PL01 graphics resources
+- Separate palette resources
+- Frame descriptors
+- Texture-word data
+- Per-piece metadata
+
+build_zero_saber_assets.py can reconstruct indexed source pixels before converting them to RGBA. The current saber output is nevertheless baked into PNG and .sprite assets.
+
+Zero may use more than one graphics resource or selector, so the general representation must include a resource/texture-set identifier in addition to a frame index.
+
+All three characters can share one indexed representation if the representation retains the raw descriptor and resource-selection information.
+
+———
+
+## Memory and libdragon considerations
+
+libdragon supports:
+
+- CI4
+- CI8
+- RGBA16
+- RGBA32
+- Separate TLUT upload
+
+Relevant interfaces are defined in:
+
+- surface.h
+- rdpq_tex.h
+- rdpq_tex.h
+
+Important constraints:
+
+- CI4 stores two indices per byte.
+- A CI4 palette contains 16 entries.
+- Texture uploads are limited by TMEM and may need chunking.
+- Texture data used by deferred RSP commands must remain valid until consumed.
+- Current experimental buffers use explicit alignment and wait for the RSP before reuse.
+- Palette uploads must occur before drawing pieces that use that palette.
+- A PS1 CLUT ID cannot be passed directly as an N64 TLUT bank number. It requires a mapping from PS1 CLUT provenance to N64 palette-bank storage.
+
+A practical runtime implementation would likely upload individual 16×16 tiles or small groups of tiles rather than depend on a large persistent atlas in TMEM.
+
+———
+
+## Representation options
+
+### Continue RGBA only
+
+Advantages:
+
+- Existing renderer remains stable.
+- Minimal runtime complexity.
+- No TLUT synchronization or blend-mode work.
+
+Disadvantages:
+
+- No palette switching.
+- No original CLUT identity.
+- No indexed-data validation.
+- STP and PS1 blending remain approximations.
+- Duplicate palette variants require duplicate textures.
+
+This should remain the fallback, not the long-term PS1-compatible representation.
+
+### Store CI4 textures with external palettes
+
+Advantages:
+
+- Closest to the PS1 model.
+- Small texture memory footprint.
+- Palette switching without texture rebuilding.
+- Supports per-piece CLUT selection.
+- Preserves indexed pixels.
+
+Disadvantages:
+
+- Requires TLUT management.
+- Requires correct texture lifetime and alignment.
+- Requires per-piece palette selection.
+- Needs explicit handling for STP and blend modes.
+
+This is the recommended representation.
+
+### Store CI8 textures
+
+Advantages:
+
+- Easier conversion and fewer palette-index collisions.
+- More convenient if source resources contain broad index ranges.
+
+Disadvantages:
+
+- Twice the texture memory of CI4.
+- Still requires palette management.
+- Does not solve CLUT or STP handling by itself.
+
+CI8 is useful as a fallback for assets that cannot be represented cleanly as CI4, but the original player sprite path is primarily 4bpp.
+
+### Convert everything into one large indexed atlas
+
+This can reduce draw setup but introduces risks:
+
+- Different pieces may require different CLUTs.
+- Atlas deduplication can destroy palette provenance.
+- Large atlases exceed convenient TMEM upload sizes.
+- Texture-page semantics become less obvious.
+- Dynamic palette changes become harder to localize.
+
+A tile-oriented indexed representation is safer initially.
+
+———
+
+## Recommended architecture
+
+Use separate components:
+
+IndexedSpriteAsset
+├── TextureSet
+│   ├── indexed 4bpp pixel data
+│   ├── dimensions/stride
+│   └── source texture-page mapping
+├── PaletteSet
+│   ├── raw PS1 palette words
+│   ├── converted RGBA5551 entries
+│   └── PS1 CLUT IDs
+└── FrameSet
+    ├── frame records
+    └── raw piece descriptors
+
+At draw time:
+
+frame + piece
+    ↓
+resolve texture index/page/UV
+    ↓
+resolve base CLUT + per-piece delta
+    ↓
+select/upload N64 TLUT
+    ↓
+draw indexed piece
+    ↓
+apply flip, STP policy, blend mode, and ordering
+
+The existing RGBA path should remain available through a common renderer interface:
+
+draw_sprite(asset, frame, render_state)
+
+The asset can choose either:
+
+- RGBA32 fallback
+- Indexed CI4 path
+
+This avoids requiring every asset to migrate at once.
+
+———
+
+## Confirmed facts
+
+- The project contains a working RGBA32 sprite pipeline.
+- The .sprite ecosystem supports CI4 and CI8 formats, although current production assets are predominantly RGBA.
+- Raw PS1 texture words and palette resources are available.
+- The extraction JSON preserves substantial frame, texture, and CLUT metadata.
+- The isolated CI4 path uses low-nibble-first PS1 decoding and separate TLUT uploads.
+- The current CI4 path is not active in the main renderer.
+- Current runtime structures and generated atlases discard or ignore some original CLUT, STP, and special-path information.
+- The current main renderer does not reproduce the complete PS1 semi-transparency model.
+- Normal X, Fourth Armor X, and Zero share the same general PS1 resource concepts.
+
+## Uncertainties
+
+- Every existing .sprite binary should be inspected before assuming its exact stored format. RGBA32 is confirmed for the major generated sets, but mksprite AUTO-generated outputs should be audited individually.
+- Exact N64 blend-state mappings for all PS1 ABR modes still require hardware or emulator validation.
+- Some projectile/effect source resources are not yet fully recovered as indexed PS1 assets.
+- The complete runtime behavior of special textured polygon pieces needs further validation before implementing them in the common indexed renderer.
+
+## Implementation sequence
+
+1. Inventory actual .sprite format codes without changing files.
+2. Freeze the existing RGBA renderer as the fallback interface.
+3. Define a canonical indexed runtime record containing texture data, raw palettes, and raw piece descriptors.
+4. Generalize the existing Normal X CI4 prototype to support arbitrary CLUT IDs and per-piece CLUT deltas.
+5. Add explicit STP and PS1 blend-mode metadata, initially behind validation instrumentation.
+6. Validate Normal X against original indexed and RGBA references.
+7. Add Zero using the same representation, including resource-set selection.
+8. Add Fourth Armor while preserving CLUT and indexed-pixel provenance during deduplication.
+9. Implement special textured polygon handling and object ordering.
+10. Add dynamic palette updates.
+11. Enable indexed assets selectively while retaining RGBA fallback for unvalidated assets.
+
+The main architectural risk is not storing CI4 data; it is accidentally losing palette provenance and render-state metadata during conversion. The raw extraction and JSON layers already contain most of the information needed, so they should remain the source of truth while runtime representations are introduced incrementally.

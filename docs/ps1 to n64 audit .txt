@@ -1,0 +1,682 @@
+# PS1-to-N64 transparency audit
+
+## 1. Confirmed PS1 behavior
+
+PS1 textured pixels have three relevant states:
+
+| PS1 condition | Result |
+|---|---|
+| CLUT color 0x0000 | Transparent; no framebuffer write |
+| STP bit clear, nonzero color | Opaque foreground color |
+| STP bit set, with primitive ABE enabled | Semi-transparent foreground color |
+| STP bit set, with primitive ABE disabled | Treated as an ordinary opaque color |
+
+For 4bpp/8bpp textures, the CLUT entry’s bit 15 is STP. Primitive-level semi-transparency must also be enabled; STP alone is insufficient. This distinction is documented by PSX-SPX GPU rendering attributes (https://psx-spx.consoledev.net/dev/ps1/gpu/rendering-attributes/).
+
+The PS1 blend modes selected by tpage ABR bits are:
+
+| ABR | Formula |
+|---:|---|
+| 0 | B/2 + F/2 |
+| 1 | B + F |
+| 2 | B - F |
+| 3 | B + F/4 |
+
+F is the source color and B is the framebuffer color. Values are clamped according to PS1 GPU rules. See PSX-SPX GPU documentation (https://psx-spx.consoledev.net/psx-spx.pdf#page=59).
+
+## 2. Original renderer paths
+
+### Palette loading and STP preservation
+
+Palette data is uploaded as raw 16-bit PS1 words:
+
+- load_palette() uploads SP_PALETTE or the filtered palette buffer using LoadImage.
+- func_80016074() copies the raw palette words.
+- func_8002A484() modifies RGB components but explicitly preserves bit 15:
+
+*dst = red | green | blue | (color & 0x8000);
+
+Relevant sources:
+
+- 55C4.c
+- 1AC84.c
+
+Palette copying and flash effects therefore do not inherently clear STP. The resulting STP state depends on the source palette entry.
+
+### Ordinary textured sprites
+
+func_80024334() is the main sprite-piece path:
+
+- Loads the frame and piece descriptor.
+- Selects the piece CLUT, including per-piece CLUT deltas.
+- Sets primitive ABE from object->active & 0x10.
+- Uses texture page texture_index >> 8, with sprite paths generally forcing ABR=1 through tpage | 0x20.
+- Handles horizontal flipping by reversing UV coordinates.
+- Uses special polygon commands for flagged textured pieces.
+
+Relevant implementation:
+
+- placeholder.c
+- placeholder.c
+- placeholder.c
+
+Armor-piece rendering through func_8002588C() follows the same model and applies CLUT deltas:
+
+- placeholder.c
+
+### Special textured polygons
+
+Pieces with the special texture flag use polygon commands 0x2D or 0x2F, depending on ABE. They still use the sprite texture-page convention with ABR=1.
+
+Thus special textured polygons do not use a fundamentally different transparency model; they use a different primitive type and UV setup.
+
+### Untextured effects and quads
+
+func_80024920() and func_80024B9C() render untextured flat and Gouraud quads. They set ABE from the object active flag but use tpage ABR 0:
+
+- 14A60.c
+- func_80024920.s
+- func_80024B9C.s
+
+### Backgrounds
+
+The active background path:
+
+- Sets ABE from tile-entry bit 14.
+- Selects the CLUT from the tile descriptor.
+- Uses the stage/substage blend-mode table when constructing background tpage state.
+- Current stage data uses ABR 0 or ABR 1 in the known table.
+
+Relevant sources:
+
+- placeholder.c
+- 165A0.c
+- hud_origins.c
+
+## 3. Representative object behavior
+
+Confirmed examples:
+
+| Object type | Active value | ABE |
+|---|---:|---|
+| Normal player | 0x01 | Disabled |
+| Player afterimage | 0x11 | Enabled |
+| Lemon projectile | 0x21 | Disabled |
+| Several visual/effect objects | 0x21 or 0x01 | Usually disabled unless bit 0x10 is present |
+| Some special quads/effects | Varies | Determined by bit 0x10 |
+
+Sources:
+
+- player_common.c
+- weapon_00_lemon.c
+- player_weapon.c
+- weapon_24_zero_saber.c
+
+This establishes the mechanism, but not an exhaustive classification of every effect without tracing every effect spawn site.
+
+## 4. Active /opt/libdragon behavior
+
+The project uses the preview SDK identified by:
+
+{
+  "branch": "preview",
+  "hash": "39d0d6096130836a65710da6730290701d060272",
+  "commit-date": "2026-09-15",
+  "dirty": true
+}
+
+Evidence:
+
+- Makefile
+- libdragon.version
+
+The active implementation is sourced from the matching dependency tree:
+
+- rdpq_tex.c
+- rdpq_sprite.c
+
+### CI4/TLUT behavior
+
+rdpq_tex_upload_tlut() uploads RGBA16 palette entries into the upper 2 KB of TMEM. The hardware supports up to 16 simultaneously addressable CI4 palette banks. The tile descriptor’s four-bit palette field selects the bank.
+
+Relevant APIs:
+
+- rdpq_mode_tlut
+- rdpq_tex_upload_tlut
+- rdpq_texparms_t.palette
+
+Sources:
+
+- rdpq_tex.c
+- rdpq_tex.h
+- rdpq.h
+
+CI4 palette entries are RGBA5551. The alpha bit can be used for alpha comparison, but it provides only one alpha bit. It cannot independently represent:
+
+1. transparent,
+2. opaque,
+3. PS1 STP semi-transparent.
+
+Therefore a direct mapping of PS1 bit 15 to N64 alpha is insufficient.
+
+### Alpha compare and blending
+
+Relevant active APIs:
+
+- rdpq_mode_alphacompare()
+- rdpq_mode_blender()
+- rdpq_mode_combiner()
+- rdpq_set_blend_color()
+- rdpq_set_fog_color()
+
+Sources:
+
+- rdpq_mode.h
+- rdpq_mode.h
+
+Alpha compare can reject pixels whose final alpha is below a threshold. In a CI4 TLUT, an alpha-zero entry can therefore implement transparent pixels, provided the combiner exposes texture alpha and alpha comparison is enabled.
+
+The active SDK provides:
+
+- standard source-over-style multiplication,
+- additive blending,
+- constant-alpha multiplication,
+- programmable blender factors and two-cycle modes.
+
+Important limitations:
+
+- RDPQ_BLENDER_ADDITIVE is documented as having overflow limitations.
+- Exact subtraction and PS1 clamping behavior are not guaranteed by a simple predefined mode.
+- N64 quantization and framebuffer precision differ from the PS1 GPU.
+- Blend formulas require validation on hardware or a trusted emulator.
+
+## 5. PS1-to-N64 comparison
+
+| PS1 behavior | N64 implementation | Difference |
+|---|---|---|
+| 0x0000 transparent | TLUT alpha 0 plus alpha compare | Works if palette/combiner state is correct |
+| Nonzero STP-clear color | TLUT alpha 1, blending disabled or effectively opaque | Straightforward |
+| STP-set color with ABE | Requires blending plus a separate STP classification | RGBA5551 alpha alone cannot represent all three states |
+| ABE disabled | Opaque write, even for STP-set colors | Reproducible |
+| ABR0 B/2+F/2 | Custom blender with approximately 0.5 factors | Rounding/clamping differ |
+| ABR1 B+F | Additive/custom blender | Overflow and saturation differ |
+| ABR2 B-F | Custom/two-cycle subtraction | No simple high-level equivalent confirmed |
+| ABR3 B+F/4 | Custom blender with quarter source factor | Requires lower-level configuration |
+| Per-piece CLUT | CI4 palette bank or TLUT upload | Feasible, but requires low-level draw control |
+| Per-piece ABE | State change between draws | Feasible, but batching is important |
+
+## 6. Why the current CI4 approach is insufficient for exact STP
+
+The existing CI4 experiment preserves indexed pixels and palette data, but its RGBA5551 TLUT representation uses alpha primarily for transparency. It does not provide a complete independent representation of PS1 STP semantics:
+
+- normal_x_ci4_frame0.c
+- build_normal_x_ci4_frame0.py
+
+For exact classification, the runtime representation must retain at least:
+
+indexed pixel data
+raw PS1 palette word
+RGB555 color
+transparent/color-zero flag
+STP flag
+per-piece CLUT
+per-piece ABE
+per-piece ABR
+
+A practical renderer would need either:
+
+1. separate opaque and STP passes using an additional mask/index representation, or
+2. a richer texture/alpha representation than a single RGBA5551 TLUT.
+
+A single CI4 texture plus one RGBA5551 palette cannot distinguish opaque and STP pixels when both have alpha 1.
+
+## 7. Runtime state and synchronization
+
+The active RDPQ implementation queues texture uploads and state changes through RSPQ. It inserts synchronization commands when pipeline or texture state requires it:
+
+- rdpq.c
+- rdpq.h
+
+No CPU wait is inherently required between a queued TLUT upload and its following draw; command ordering and RDP synchronization handle that sequence.
+
+However:
+
+- TLUT changes consume texture-load bandwidth.
+- Blend, combiner, alpha-compare, and tile-state changes can serialize the RDP pipeline.
+- Source texture and palette buffers must remain valid until queued commands have consumed them.
+- Batching by (CLUT, ABR, ABE, texture page) is important.
+
+rdpq_sprite_blit() is not sufficient for the general PS1 model because it assumes simplified palette handling and defaults to palette bank 0:
+
+- rdpq_sprite.c
+
+A PS1-compatible renderer should use lower-level texture upload, tile setup, TLUT selection, and primitive emission.
+
+## 8. Recommended architecture
+
+Retain RGBA32 as the fallback renderer. Add indexed rendering beside it using:
+
+IndexedTexture
+    pixels: repacked N64 CI4/CI8 data
+    dimensions
+    stride
+
+PS1Palette
+    raw 16-bit words
+    RGB555 values
+    STP flags
+    transparent flags
+
+SpritePiece
+    texture page
+    UV rectangle
+    CLUT identifier
+    CLUT delta
+    ABE flag
+    ABR mode
+    flip flags
+    draw priority
+
+Recommended rendering sequence:
+
+1. Preserve raw PS1 palette words during conversion.
+2. Repack PS1 low-nibble-first pixels into N64 CI4 ordering.
+3. Resolve each piece’s CLUT and ABR independently.
+4. Batch pieces by texture/TLUT/blend state.
+5. Render transparent pixels through alpha compare.
+6. Render opaque and STP pixels separately when exact STP behavior is required.
+7. Use custom RDPQ blender modes for ABR0–ABR3.
+8. Validate each mode against software PS1 reference images and hardware/emulator output.
+
+## Confirmed facts
+
+- PS1 STP is palette-entry bit 15.
+- Index-zero transparency and STP semi-transparency are separate mechanisms.
+- Primitive ABE is independently controlled by renderer state.
+- Sprite paths commonly use ABR1; untextured quads use ABR0.
+- Backgrounds select ABE from tile metadata and ABR from stage state.
+- Palette filters preserve STP.
+- Active libdragon supports CI4 TLUT banks, alpha compare, and programmable blender state.
+- rdpq_sprite_blit() does not expose the complete per-piece PS1 state model.
+
+## Uncertainties
+
+- Exact bit-for-bit equivalence of ABR2 and ABR3 on N64 requires hardware/emulator validation.
+- Exhaustive effect-by-effect ABR classification requires tracing every effect spawn path.
+- The best exact STP implementation depends on available texture memory and acceptable extra passes.
+- Existing CI4 assets should not be assumed to preserve STP unless their conversion metadata explicitly does so.
+
+
+# PS1 object-ordering and N64 render-pipeline audit
+
+## Executive summary
+
+The PS1 renderer is not ordered solely by object submission order. It uses:
+
+object submission
+    → (unk16 >> 4) & 3       group lane
+    → unk16 & 7               priority lane
+    → stage-configured OT slot
+    → DrawOTag traversal
+
+Objects sharing a group and priority preserve their submission order because sprite primitives are appended to per-bucket tails. Different priorities and groups are merged into the ordering table according to stage configuration.
+
+The current N64 port uses direct painter’s order in src/main.c. It has no global object queue, PS1-style group/priority fields, stage background insertion, enemy/effect ordering, or foreground/background interaction. Zero’s current visual behavior depends on explicit manual sequencing and should remain protected.
+
+## Original PS1 pipeline
+
+The per-frame path is:
+
+func_8001F118
+  → update objects
+  → func_8002A484          palette/filter updates
+  → func_80023D68
+      → func_80026648      background primitive construction
+      → init_objects
+          → func_80024E70  HUD primitives
+          → func_800241E8  clear object bucket heads
+          → submit player/armor/objects/weapons/shots/effects/items/misc
+          → submit quads
+          → func_80024260  link object buckets into OT
+  → next display frame:
+      DrawOTag(&ordering_table.end)
+
+Sources:
+
+- engine.c
+- 144A4.c
+- init_objects.s
+- 2824.c
+
+### Submission order inside init_objects
+
+The confirmed submission sequence is:
+
+1. HUD/status elements
+2. Player sprite
+3. Player armor pieces
+4. Clone/entity
+5. Player-associated visual objects
+6. foo_objects, reverse slot order
+7. Main objects
+8. Weapons
+9. Shots/projectiles
+10. Visual objects
+11. Item objects
+12. Miscellaneous objects
+13. Unknown object pool
+14. qux_object
+15. Quad objects
+16. Ordering-table merge
+
+Source:
+
+- 144A4.c
+
+Armor components are submitted immediately after the player through func_800257BC():
+
+- 14A60.c
+
+The PS1 submission category is therefore only the tie-breaker within the same ordering bucket. Group and priority can place an object before or after objects submitted earlier.
+
+## unk16 decoding
+
+The normal sprite path uses:
+
+group    = (object->unk16 >> 4) & 3;
+priority = object->unk16 & 7;
+
+Source:
+
+- placeholder.c
+
+The four group lanes are stored in D_8013BC40[buffer][group][priority].
+
+func_80024260() maps the four group lanes into four ordering-table positions:
+
+for (group = 0; group < 4; group++) {
+    otag = ordering_table.start + D_80173C6C[group];
+
+    for (priority = 0; priority < 8; priority++) {
+        ...
+    }
+}
+
+Source:
+
+- 14A60.c
+- func_80024260.s
+
+func_80023D30() supplies an initial [3,4,5,6] mapping, but stage initialization overwrites it using the background layout configuration:
+
+- 144A4.c
+- background.c
+
+Values such as 0x10, 0x20, 0x30, and 0x70 therefore select different group lanes. Values such as 4, 5, 6, and 7 use group zero with different priorities.
+
+## Same-bucket ordering
+
+Normal sprite pieces are appended to the current bucket tail:
+
+setaddr(current_tail, first_draw_mode);
+current_tail = last_primitive;
+
+Source:
+
+- placeholder.c
+- placeholder.c
+
+Therefore:
+
+- Pieces belonging to one object remain contiguous.
+- Objects submitted later to the same group/priority are linked after earlier objects.
+- Submission order is preserved within the same group and priority.
+- Armor pieces preserve the order in which func_800257BC() submits them.
+
+Different priority lists are inserted into the OT node in priority-loop order. Because each new list is inserted at the OT node head, the final link order is priority 7 through priority 0.
+
+DrawOTag() follows the linked OT from the end node:
+
+- otag.c
+- 2824.c
+
+Thus, actual visibility is determined by:
+
+1. OT slot position,
+2. priority-chain position,
+3. submission order within the bucket,
+4. primitive transparency behavior.
+
+## ST00 background placement
+
+For the US ST00 configuration, the first non-Saturn BACKGROUND_CONFIG entry is:
+
+BACKGROUND_CONFIG(
+    6, 3, 9, 10,
+    5, 8,
+    4, 7,
+    9, 10
+)
+
+Source:
+
+- background.c
+
+This produces:
+
+object group 0 → OT slot 6
+object group 1 → OT slot 3
+object group 2 → OT slot 9
+object group 3 → OT slot 10
+
+background layer 0: A/B → slots 8 and 5
+background layer 1: A/B → slots 7 and 4
+background layer 2: A/B → slots 10 and 9
+
+The renderer creates six background lists: three normal layer lists and three paired lists:
+
+- 165A0.c
+- 165A0.c
+
+They are inserted directly into the configured OT slots:
+
+addPrims(ordering_table.start + background_objects[layer].unk4A, ...)
+addPrims(ordering_table.start + background_objects[layer].unk4B, ...)
+
+The source does not assign semantic names such as “front” and “back” to unk4A/unk4B; the reliable interpretation is their numeric OT position.
+
+This is a major reason a fixed “draw all backgrounds, then all objects” approximation is not equivalent.
+
+## Special paths bypassing normal object buckets
+
+Several primitive categories do not use the ordinary object unk16 path:
+
+| Category | Path | OT placement |
+|---|---|---|
+| Background layers | func_80026894 | Stage-configured slots |
+| HUD | func_80025188, func_80025588 | Fixed ordering_table.unk3 |
+| Mid-screen/status sprites | func_8001326C | ordering_table.mid |
+| Fade overlays | func_800323C | ordering_table.fade |
+| UI | 55C4.c UI functions | ordering_table.ui |
+| Intro clear tile | func_80026720 | ordering_table.end |
+| Ordinary quads | func_80024920, func_80024B9C | unk16-selected bucket |
+
+Sources:
+
+- 14A60.c
+- 3A6C.c
+- 323C.c
+- 165A0.c
+- 55C4.c
+
+These are intentional ordering lanes, not exceptions caused by asset format.
+
+## Current N64 pipeline
+
+The active project contains no equivalent object pool or stage ordering-table implementation. src/ currently consists primarily of:
+
+main.c
+normal_x_debug.c
+two_character_debug.c
+completed_animation_debug.c
+normal_x_ci4_frame0.c
+
+The active frame path is:
+
+rdpq_attach
+  → clear framebuffer
+  → draw selected character
+  → draw armor/component overlays
+  → draw Zero saber weapon, if active
+  → draw Normal X projectiles
+  → rdpq_detach_show
+
+Sources:
+
+- main.c
+- main.c
+- main.c
+- main.c
+- main.c
+
+Every sprite is effectively painter’s-order rendered. There is currently:
+
+- no PS1 stage background renderer,
+- no enemy or generic effect renderer,
+- no global priority queue,
+- no OT group mapping,
+- no depth buffer,
+- no foreground/background object interaction.
+
+The isolated CI4 path is also disabled in the active main path:
+
+- main.c
+
+### Current layer behavior
+
+Confirmed manual order:
+
+1. Fourth Armor “before” layer
+2. Fourth Armor components
+3. Fourth Armor “after” layer
+4. Fourth Armor overlays over base X
+5. Normal X or Zero base pose
+6. Zero lower-body split layer for selected frames
+7. Zero saber weapon
+8. Normal X projectile effects
+
+blit_sprite_crop() and the direct sprite blits all use the same alpha-compare-based rendering helper:
+
+- main.c
+
+The debug tools have explicit component draw-order arrays:
+
+- normal_x_debug.c
+- two_character_debug.c
+
+Those arrays are not a replacement for a global runtime object-order system.
+
+## Direct comparison
+
+| PS1 category | PS1 ordering | Current N64 behavior | Gap |
+|---|---|---|---|
+| Backgrounds | Stage-configured OT slots | Not rendered by active main.c | Major |
+| Player | unk16 group/priority | Character draw branch | No global priority |
+| Armor pieces | Submitted after player, same object ordering path | Manual component order | Must validate component mapping |
+| Enemies | Main-object pool plus unk16 | Not implemented | Major |
+| Weapons | Weapon pool plus unk16 | Mostly absent except selected player effects | Major |
+| Projectiles | Shot pool plus unk16 | X projectiles always drawn last | Potentially wrong |
+| Visual effects | Visual pool plus unk16 | Not globally queued | Major |
+| Afterimages | Separate objects with independent priorities | Not general-purpose | Missing |
+| Saber effects | Separate player/weapon paths | Weapon drawn after Zero | Must preserve explicit relationship |
+| Special textured polygons | Same OT ordering, different primitive path | No equivalent special path | Missing |
+| UI/fades | Fixed OT lanes | Not part of active scene path | Missing |
+
+## Zero-specific compatibility risks
+
+Zero’s current implementation relies on explicit sequencing:
+
+- base Zero frame drawn first,
+- split lower layer drawn afterward for frames 29–32,
+- saber weapon drawn afterward,
+- saber animation and weapon activation are synchronized by event tables.
+
+Sources:
+
+- main.c
+- main.c
+- main.c
+
+A future shared renderer could accidentally change:
+
+- whether the saber is behind or in front of Zero,
+- the split lower-body layering,
+- the timing boundary where the saber appears,
+- horizontal anchoring during saber frames,
+- overlap between saber pixels and other effects.
+
+The current Zero path should remain available as a compatibility fallback. Any queue-based renderer should submit these as separate explicit records with fixed order keys rather than merging them into one sprite.
+
+## Recommended N64 architecture
+
+A full PS1 linked-list implementation is unnecessary. A lightweight render queue is sufficient if it preserves the same ordering dimensions:
+
+RenderItem:
+    category
+    object_id
+    group
+    priority
+    resolved_ot_slot
+    submission_serial
+    piece_serial
+    texture/CLUT state
+    primitive data
+
+Recommended submission model:
+
+1. Keep current RGBA32 paths working.
+2. Add a common RenderItem submission interface.
+3. Convert PS1 object metadata into (group, priority).
+4. Resolve group lanes through stage-specific OT configuration.
+5. Submit background A/B lists at their configured OT slots.
+6. Preserve a monotonically increasing submission serial within each bucket.
+7. Sort or emit according to PS1 OT traversal order.
+8. Keep fixed lanes for HUD, fades, UI, and special full-screen primitives.
+9. Allow Zero’s current manual path to submit protected explicit order tokens.
+
+A practical implementation can use four group arrays with eight priority lists each, mirroring:
+
+D_8013BC40[buffer][group][priority]
+
+This avoids reproducing PS1 pointer tags while retaining the behavior that matters.
+
+## Priority implementation sequence
+
+1. Add a diagnostic render-order trace without changing visual output.
+2. Reproduce the PS1 group/priority bucket model.
+3. Add stage-configured background OT placement.
+4. Validate ST00 with overlapping background/object/foreground cases.
+5. Add player and armor component submissions.
+6. Add Zero as protected explicit submissions and compare saber frames.
+7. Add projectiles and afterimages with PS1-derived priorities.
+8. Add enemies and visual effects.
+9. Add special textured polygons and UI/fade lanes.
+10. Validate transparency and ordering together, since semi-transparent overlap is order-dependent.
+
+## Confirmed findings
+
+- init_objects() submits all ordinary object categories in a fixed category/slot sequence.
+- unk16 selects four group lanes and eight priority lanes.
+- func_80024260() maps those lanes into stage-configured OT positions.
+- Ordinary objects preserve submission order within the same group and priority.
+- Background layers are inserted independently using stage configuration.
+- Some HUD, UI, fade, mid-screen, and background paths bypass ordinary object buckets.
+- The active N64 port currently uses direct manual painter’s order and lacks a global equivalent.
+- Zero’s current layering is intentionally manual and should be preserved during migration.
+
+## Remaining uncertainties
+
+- The exact semantic names of unk4A and unk4B are not established by the source; their numeric OT positions are confirmed.
+- Exhaustive classification of every weapon/effect priority requires tracing all spawn and mutation sites.
+- Exact visual equivalence for collisions between background lists and object lists sharing one OT slot should be validated in an emulator or original-game capture.
+- Current N64 ordering cannot yet be compared against enemies and stage effects because those systems are not present in the active renderer.

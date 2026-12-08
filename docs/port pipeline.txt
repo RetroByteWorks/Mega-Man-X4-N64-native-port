@@ -1,0 +1,457 @@
+# Shared N64 render queue implementation plan
+
+No files were modified or rebuilt.
+
+## Current architecture
+
+The active renderer is the single frame loop in src/main.c.
+
+Each frame currently:
+
+1. Updates animation and gameplay state.
+2. Calls rdpq_attach() and clears the framebuffer.
+3. Selects the active Normal X, Fourth Armor, or Zero pose.
+4. Draws character and armor pieces directly.
+5. Draws Zero’s split lower layer and saber weapon when applicable.
+6. Draws Normal X projectile effects.
+7. Calls rdpq_detach_show().
+
+Relevant locations:
+
+- Frame attachment and clear: main.c
+- RGBA32 crop helper: main.c
+- Component-pose drawing: main.c
+- Fourth Armor overlays: main.c
+- Fourth Armor buster components: main.c
+- Normal X projectile drawing: main.c
+- Final detach: main.c
+
+The current Makefile explicitly lists object files:
+
+- Makefile
+
+A new queue source file would therefore need to be added explicitly to OBJS.
+
+## Existing draw order
+
+### Normal X
+
+The current sequence is:
+
+Normal X base pose
+Fourth Armor overlays, when enabled
+Normal X projectile muzzle/ring
+Normal X projectile body
+
+Projectiles are always submitted after the character:
+
+- main.c
+
+### Fourth Armor
+
+Fourth Armor has several separate paths:
+
+before layer
+buster components
+after layer
+
+or:
+
+complete Fourth Armor pose
+
+The buster component loop preserves the order stored in FourthBusterFrame.pieces:
+
+- main.c
+- main.c
+
+Normal armor overlays use the explicit order:
+
+legs → body → head → arm
+
+- main.c
+
+### Zero
+
+Zero’s current sequence must be preserved exactly:
+
+Zero base or saber-player sprite
+optional lower split layer for frames 29–32
+saber weapon sprite, when active
+
+- main.c
+- main.c
+- main.c
+
+This is a manual painter’s-order relationship, not a general priority system.
+
+## Proposed files
+
+### New files
+
+Add one small queue module:
+
+src/render_queue.h
+src/render_queue.c
+
+render_queue.h should expose only the queue types and submission/flush functions. render_queue.c should contain ordering and command execution.
+
+### Existing files requiring future changes
+
+- src/main.c
+  - include the queue header;
+  - begin the queue after framebuffer clear;
+  - replace direct sprite submissions with queue submissions;
+  - flush before rdpq_detach_show().
+- Makefile
+  - add build/src/render_queue.o.
+
+No changes are initially required to:
+
+- normal_x_ci4_frame0.c
+- asset-conversion scripts
+- sprite assets
+- debug-only renderers
+
+The indexed renderer should remain a later backend.
+
+## Recommended RenderItem design
+
+The queue should separate ordering metadata from draw-command data.
+
+typedef enum {
+    RENDER_ITEM_BUCKETED,
+    RENDER_ITEM_FIXED,
+} RenderItemOrderMode;
+
+typedef enum {
+    RENDER_CMD_SPRITE,
+    RENDER_CMD_SPRITE_CROP,
+} RenderCommandType;
+
+typedef enum {
+    RENDER_CATEGORY_CHARACTER,
+    RENDER_CATEGORY_ARMOR,
+    RENDER_CATEGORY_PROJECTILE,
+    RENDER_CATEGORY_EFFECT,
+    RENDER_CATEGORY_BACKGROUND,
+    RENDER_CATEGORY_OVERLAY,
+    RENDER_CATEGORY_UI,
+} RenderCategory;
+
+Recommended minimum item:
+
+typedef struct {
+    RenderItemOrderMode order_mode;
+
+    uint8_t group;
+    uint8_t priority;
+    int8_t fixed_ot_slot;
+
+    uint32_t submission_serial;
+    uint16_t object_id;
+    uint16_t piece_serial;
+
+    RenderCategory category;
+    RenderCommandType command_type;
+
+    sprite_t *sprite;
+    SpriteRect source_rect;
+    bool has_source_rect;
+
+    int x;
+    int y;
+    int flip_x;
+} RenderItem;
+
+Important design decisions:
+
+- submission_serial is the stable tie-breaker.
+- piece_serial is diagnostic and helps verify that pieces remain contiguous.
+- resolved_ot_slot should be calculated during queue finalization from the active order configuration, not permanently stored at submission time.
+- object_id can initially be zero or a local identifier.
+- Texture/CLUT state should belong to the command or future material structure, not determine the initial queue layout.
+- No indexed texture fields are required for the first RGBA32 implementation.
+
+The queue should use a fixed-capacity item pool initially. Overflow must produce a visible diagnostic rather than silently dropping items.
+
+## Queue structure
+
+The first implementation can use:
+
+RenderQueue
+    items[]
+    bucket[group][priority]
+    fixed_items[]
+    submission_counter
+    overflow flag
+    order configuration
+
+The queue should support two modes:
+
+### Fixed-order mode
+
+Used during initial migration and for Zero compatibility.
+
+Items are emitted in submission_serial order. This reproduces the current renderer exactly.
+
+### Bucketed mode
+
+Used once PS1-style ordering is introduced.
+
+Items are submitted into four groups × eight priorities. The queue resolves groups through:
+
+group → configured OT slot
+
+Within one group and priority, items remain in submission order.
+
+## Integration strategy
+
+### Phase 1: pass-through queue
+
+Add the queue without changing rendering semantics.
+
+The queue should initially support only:
+
+full RGBA32 sprite
+cropped RGBA32 sprite
+horizontal flip
+x/y position
+
+blit_sprite_crop() should eventually submit a crop command instead of immediately calling rdpq_tex_blit().
+
+Direct rdpq_sprite_blit() calls in:
+
+- Normal X base rendering,
+- Zero base rendering,
+- Zero saber rendering,
+- projectile rendering,
+
+should be routed through equivalent queue helpers.
+
+The command executor should initially call the same existing RDPQ functions and use the same alpha-compare setup. This preserves the RGBA32 fallback and avoids coupling queue work to CI4.
+
+### Phase 2: preserve current submission sequence
+
+The existing helper structure should remain intact:
+
+- draw_component_pose()
+- draw_fourth_armor_overlays()
+- draw_fourth_buster_components()
+- draw_normal_x_projectiles()
+
+Only their final draw operation changes from immediate emission to queue submission.
+
+This preserves current coordinate calculations, frame selection, mirroring, and special-case offsets.
+
+### Phase 3: enable bucket metadata
+
+Initially assign all migrated items to one fixed-order lane. After visual equivalence is established, add group and priority fields to selected categories.
+
+This prevents a premature sort-direction or stage-slot error from changing existing character rendering.
+
+### Phase 4: add stage configuration
+
+Add a small configuration object containing:
+
+group_ot_slot[4]
+background_a_ot_slot[3]
+background_b_ot_slot[3]
+fixed UI/overlay slots
+
+Background support should be added later, after the queue has been validated against the current character-only scene.
+
+## Zero compatibility
+
+Zero should not be redesigned.
+
+During migration, the current branch should submit these items in the same order they are currently drawn:
+
+ZERO_PLAYER
+ZERO_SPLIT_LOWER
+ZERO_SABER_WEAPON
+
+The split layer is submitted only for the existing frame range 29–32. The saber weapon remains an independent item.
+
+Recommended protections:
+
+- Keep a render_queue_enabled fallback switch.
+- Preserve the existing immediate path until queue output matches.
+- Assign Zero items to fixed-order mode initially.
+- Add visual regression cases for:
+  - normal idle;
+  - walking;
+  - dash;
+  - frames 29–32 split-body poses;
+  - each saber animation;
+  - saber weapon activation boundary;
+  - both horizontal directions.
+
+A future PS1-style mapping can replace the fixed lane only after these cases match.
+
+## Rendering-state handling
+
+Do not place RDPQ state setup directly into every RenderItem yet.
+
+For the first version, the executor may apply:
+
+rdpq_set_mode_standard()
+rdpq_mode_alphacompare(1)
+
+before sprite commands, matching the current behavior.
+
+Later, state can be cached and batched by:
+
+backend
+texture
+CLUT/material
+blend mode
+alpha-compare mode
+
+This is separate from ordering and should not block the queue foundation.
+
+## Implementation stages and checkpoints
+
+### Stage 0 — Baseline
+
+No code change.
+
+Record current visual outputs for:
+
+- Normal X,
+- Fourth Armor,
+- Zero,
+- Zero saber,
+- Normal X projectiles.
+
+### Stage 1 — Queue module only
+
+Add queue types and fixed-capacity storage without integrating draw calls.
+
+Checkpoint:
+
+- compile;
+- verify no runtime behavior changes;
+- check queue overflow diagnostics.
+
+### Stage 2 — Single crop helper
+
+Route blit_sprite_crop() through the queue while keeping the existing immediate path selectable.
+
+Checkpoint:
+
+- compare Normal X and Fourth Armor screenshots;
+- verify crop rectangles, flips, and coordinates.
+
+### Stage 3 — Fourth Armor paths
+
+Migrate:
+
+- component poses;
+- armor overlays;
+- buster before/components/after paths.
+
+Checkpoint:
+
+- compare idle, movement, and buster frames;
+- verify component order.
+
+### Stage 4 — Zero paths
+
+Migrate Zero base, split layer, and saber weapon as fixed-order submissions.
+
+Checkpoint:
+
+- compare all Zero regression cases;
+- verify saber and split-body layering.
+
+### Stage 5 — Projectiles
+
+Migrate Normal X muzzle, ring, and projectile body submissions.
+
+Checkpoint:
+
+- verify projectile array order;
+- verify muzzle/ring/body sequencing;
+- compare all charge levels.
+
+### Stage 6 — Bucket support
+
+Add four groups and eight priorities, but continue assigning current items to equivalent fixed-order behavior.
+
+Checkpoint:
+
+- test stable ordering with synthetic overlapping sprites;
+- verify same-bucket submission order.
+
+### Stage 7 — Background adapter
+
+Add stage-configurable background and foreground lanes.
+
+Checkpoint:
+
+- validate configured slot ordering independently of indexed texture rendering.
+
+### Stage 8 — Future object integration
+
+Add enemies, generic effects, items, afterimages, and special textured polygons as separate producers.
+
+CI4 and PS1 CLUT support can then attach a new rendering backend without changing queue ordering.
+
+## Main risks
+
+### Visual regression from sort direction
+
+The PS1 ordering table is traversed through linked OT nodes. A mistaken ascending/descending interpretation would reverse foreground relationships.
+
+Mitigation: test overlapping opaque rectangles with known expected order before migrating real sprites.
+
+### Zero layering regression
+
+If Zero’s items enter general bucket sorting too early, the saber or lower split layer may move.
+
+Mitigation: keep Zero in fixed-order mode initially.
+
+### Fourth Armor buster regression
+
+The before/components/after sequence must remain contiguous.
+
+Mitigation: submit the three sections as one protected sequence or preserve their submission serials without interleaving unrelated items.
+
+### Queue capacity
+
+Enemies and effects will increase item count substantially.
+
+Mitigation: fixed capacity with explicit overflow reporting; determine the required capacity from a later frame trace.
+
+### Asset lifetime
+
+Queue items store sprite_t * pointers. Assets must remain loaded until the queue has flushed.
+
+The current assets are loaded before the frame loop, so this is safe. Do not enqueue pointers to temporary image buffers or stack-local rectangles; copy rectangle values into the item.
+
+### RDPQ state changes
+
+A naïve executor may repeat mode setup for every item.
+
+Mitigation: first preserve behavior, then add state caching after ordering is validated.
+
+### Makefile integration
+
+The current Makefile uses explicit object lists. Forgetting to add render_queue.o will cause link failures.
+
+### Interaction with future indexed rendering
+
+The queue must not assume RGBA32 forever, but the first implementation should not add CI4-specific fields or palette logic. Add a backend/material layer only when indexed drawing is ready.
+
+## Recommendation
+
+Implement one small render_queue module with:
+
+- fixed-order pass-through mode;
+- four group × eight priority buckets;
+- stage-configurable OT resolution;
+- explicit fixed lanes for Zero, UI, and overlays;
+- RGBA32 full-sprite and crop commands;
+- existing immediate rendering fallback.
+
+The first visible integration should be Normal X or Fourth Armor, followed by Zero only after the queue can reproduce the existing sequence exactly.
