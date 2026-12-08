@@ -3,7 +3,50 @@
 #include <stdint.h>
 #include "../output/fourth_armor_new_atlas/fourth_armor_atlas_frames.h"
 #include "../output/fourth_armor_pl00_component_atlas_native_20261203/fourth_armor_pl00_component_atlas.h"
+#include "fourth_armor_full_frame_assets.h"
 #include "normal_x_ci4_frame0.h"
+#include "render_queue.h"
+
+/* Set to 1 only for the isolated bucket-ordering overlay test. */
+#ifndef PLAYER_RENDER_QUEUE_BUCKET_TEST
+#define PLAYER_RENDER_QUEUE_BUCKET_TEST 0
+#endif
+
+/* Set to 0 to restore fixed-order Normal X rendering for comparison. */
+#ifndef PLAYER_RENDER_QUEUE_NORMAL_X_BUCKETED
+#define PLAYER_RENDER_QUEUE_NORMAL_X_BUCKETED 1
+#endif
+
+/* Set to 0 to restore fixed-order Fourth Armor standard rendering. */
+#ifndef PLAYER_RENDER_QUEUE_FOURTH_ARMOR_BUCKETED
+#define PLAYER_RENDER_QUEUE_FOURTH_ARMOR_BUCKETED 1
+#endif
+
+/*
+ * Isolated Fourth Armor component-crop diagnostic.
+ *
+ * 0 keeps the normal renderer unchanged. 1 submits only the first component
+ * of PL00 pose 0 through the queue. 2 draws that same crop immediately using
+ * the existing crop helper.  This is intentionally a diagnostic switch, not a
+ * production rendering option.
+ */
+#ifndef FOURTH_ARMOR_COMPONENT_DIAGNOSTIC_MODE
+#define FOURTH_ARMOR_COMPONENT_DIAGNOSTIC_MODE 0
+#endif
+
+#ifndef FOURTH_ARMOR_COMPONENT_DIAGNOSTIC_POSE_COMPONENT
+#define FOURTH_ARMOR_COMPONENT_DIAGNOSTIC_POSE_COMPONENT 0
+#endif
+
+/* Set to 0 to compare the retained modular idle path with full-frame output. */
+#ifndef FOURTH_ARMOR_FULL_FRAME_RENDERING
+#define FOURTH_ARMOR_FULL_FRAME_RENDERING 1
+#endif
+
+/* Set to 1 only for targeted Fourth Armor shooting-path log diagnostics. */
+#ifndef FOURTH_ARMOR_SHOOTING_DIAGNOSTIC
+#define FOURTH_ARMOR_SHOOTING_DIAGNOSTIC 0
+#endif
 
 // ============================================================================
 // STAGE 1: CONSTANTS, TYPES, AND SPRITE COORDINATE TABLES
@@ -415,7 +458,12 @@ static void update_normal_x_projectiles(
     }
 }
 
+static bool submit_player_sprite_full_with_order(
+    render_queue_t *queue, const render_queue_order_t *order,
+    sprite_t *sprite, int draw_x, int draw_y, int flip_x);
+
 static void draw_normal_x_projectiles(
+    render_queue_t *queue,
     const NormalXBusterProjectile *projectiles,
     sprite_t *const *low_frames,
     sprite_t *const *mid_projectile_frames,
@@ -423,8 +471,6 @@ static void draw_normal_x_projectiles(
     sprite_t *const *full_projectile_frames,
     sprite_t *const *full_ring_frames)
 {
-    rdpq_set_mode_standard();
-    rdpq_mode_alphacompare(1);
     for (int i = 0; i < NORMAL_X_PROJECTILE_COUNT; i++) {
         const NormalXBusterProjectile *projectile = &projectiles[i];
         sprite_t *frame = NULL;
@@ -440,10 +486,20 @@ static void draw_normal_x_projectiles(
             }
             sprite_t *muzzle = mid_muzzle_frames[muzzle_frame];
             if (muzzle) {
-                rdpq_sprite_blit(muzzle,
+                submit_player_sprite_full_with_order(
+                    queue,
+                    &(render_queue_order_t){
+                        .group = 0,
+                        .priority = 2,
+                        .fixed_ot_slot = -1,
+                        .object_id = (uint16_t)i,
+                        .piece_serial = 0,
+                        .category = RENDER_QUEUE_CATEGORY_PROJECTILE,
+                    },
+                    muzzle,
                     projectile->effect_x_fp / PHYSICS_ONE - 16,
                     projectile->effect_y_fp / PHYSICS_ONE - 16,
-                    &(rdpq_blitparms_t){ .flip_x = projectile->facing_left });
+                    projectile->facing_left);
             }
         } else if (projectile->effect == NORMAL_X_BUSTER_EFFECT_FULL &&
                    projectile->effect_ticks < NORMAL_X_FULL_RING_TICKS &&
@@ -454,10 +510,20 @@ static void draw_normal_x_projectiles(
             }
             sprite_t *ring = full_ring_frames[ring_frame];
             if (ring) {
-                rdpq_sprite_blit(ring,
+                submit_player_sprite_full_with_order(
+                    queue,
+                    &(render_queue_order_t){
+                        .group = 0,
+                        .priority = 2,
+                        .fixed_ot_slot = -1,
+                        .object_id = (uint16_t)i,
+                        .piece_serial = 0,
+                        .category = RENDER_QUEUE_CATEGORY_PROJECTILE,
+                    },
+                    ring,
                     projectile->effect_x_fp / PHYSICS_ONE - 32,
                     projectile->effect_y_fp / PHYSICS_ONE - 40,
-                    &(rdpq_blitparms_t){ .flip_x = projectile->facing_left });
+                    projectile->facing_left);
             }
         }
 
@@ -485,12 +551,21 @@ static void draw_normal_x_projectiles(
         // projectile draw so it points along X's firing direction.
         int projectile_flip_x = projectile->effect == NORMAL_X_BUSTER_EFFECT_LOW
             ? projectile->facing_left : !projectile->facing_left;
-        rdpq_sprite_blit(frame, projectile->x_fp / PHYSICS_ONE,
-                         projectile->y_fp / PHYSICS_ONE +
-                             NORMAL_X_BUSTER_ART_CENTER_Y - frame_y,
-                         &(rdpq_blitparms_t){
-                             .flip_x = projectile_flip_x,
-                         });
+        submit_player_sprite_full_with_order(
+            queue,
+            &(render_queue_order_t){
+                .group = 0,
+                .priority = 2,
+                .fixed_ot_slot = -1,
+                .object_id = (uint16_t)i,
+                .piece_serial = 1,
+                .category = RENDER_QUEUE_CATEGORY_PROJECTILE,
+            },
+            frame,
+            projectile->x_fp / PHYSICS_ONE,
+            projectile->y_fp / PHYSICS_ONE +
+                NORMAL_X_BUSTER_ART_CENTER_Y - frame_y,
+            projectile_flip_x);
     }
 }
 
@@ -826,12 +901,13 @@ static const int jump_frame_durations[JUMP_FRAME_COUNT] = { 2, 4, 6, 96 };
 static const int fall_frame_durations[FALL_FRAME_COUNT] = { 4, 4, 4, 96 };
 
 // Fourth Armor frame indices and durations come from the generated atlas manifest.
-// Missing standard-idle poses 10 and 11 and dash poses 58, 59, 61, and 62 are
-// deliberately excluded from the runtime sequences. Entry 9 (legacy frame 116)
-// remains skipped in the current runtime sequence.
+// The validated PL00 metadata contains all 14 standard-idle pose records, but
+// the current runtime schedule deliberately visits only 0..8, 12, and 13.
+// Entry 9 (legacy frame 116) and records 10/11 remain unscheduled here, along
+// with dash poses 58, 59, 61, and 62; the animation timing is unchanged.
 static const int fourth_idle_frames[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13 };
-// Steps 10 and 11 are missing. Keep their 5+4 source ticks on the last
-// available blink pose instead of shortening the idle loop by nine ticks.
+// Keep the omitted records' 5+4 source ticks on the last available blink pose
+// instead of shortening the idle loop by nine ticks.
 static const int fourth_idle_durations[] = { 11, 13, 11, 13, 11, 13, 11, 13, 11, 11, 13 };
 static const int fourth_walk_frames[] = {
     30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
@@ -841,10 +917,17 @@ static const int fourth_jump_frames[] = { 44, 45, 46, 47 };
 static const int fourth_jump_durations[] = { 2, 4, 6, 96 };
 static const int fourth_fall_frames[] = { 48, 49, 50, 51 };
 static const int fourth_fall_durations[] = { 4, 4, 4, 96 };
-static const int fourth_dash_start_frames[] = { 52, 53, 54, 55, 56, 57 };
-static const int fourth_dash_start_durations[] = { 1, 1, 2, 1, 1, 1 };
-static const int fourth_dash_loop_frames[] = { 54, 55, 56, 57 };
-static const int fourth_dash_loop_durations[] = { 2, 1, 1, 1 };
+// Slots 52..62 are the complete source AnimationStep sequence for 0x10:
+// 1, 3, 67, 69, 69, 71, 75, 73, 71, 75, 73. The source's final
+// relative_step=-2 repeats source steps 8..10, which are slots 60..62.
+static const int fourth_dash_start_frames[] = {
+    52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62,
+};
+static const int fourth_dash_start_durations[] = {
+    1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1,
+};
+static const int fourth_dash_loop_frames[] = { 60, 61, 62 };
+static const int fourth_dash_loop_durations[] = { 1, 1, 1 };
 static const int fourth_dash_end_frames[] = { 63, 64, 65, 66, 67 };
 static const int fourth_dash_end_durations[] = { 3, 2, 7, 5, 96 };
 // Fourth Armor Buster sequences use the existing manifest's global step IDs.
@@ -858,23 +941,27 @@ static const int fourth_buster_58_source_frames[] = { 85, 86, 85, 87, 92 };
 static const int fourth_buster_5a_source_frames[] = { 85, 86, 85, 87, 92 };
 static const int fourth_buster_5b_source_frames[] = { 85, 86, 88, 89, 90, 91, 92 };
 
-// The native shooting canvases use a shared PS1 player anchor at X=27 in the
-// standard pose. Keep that world anchor fixed while allowing each frame's
-// native height and vertical origin to animate normally.
-#define FOURTH_SHOOTING_ANCHOR_X 27
-
-static int fourth_shooting_origin_x(int canvas_width, int flip_x)
-{
-    return flip_x ? canvas_width - FOURTH_SHOOTING_ANCHOR_X
-                  : FOURTH_SHOOTING_ANCHOR_X;
-}
-
 // Supplied Fourth Armor shooting canvases. These are complete pose images,
 // separate from Normal X assets and from the legacy split Buster components.
 // The atlas frame table below supplies the original canvas dimensions/origin.
 static sprite_t *fourth_buster_58_shooting_sprites[5];
 static sprite_t *fourth_buster_5a_shooting_sprites[5];
 static sprite_t *fourth_buster_5b_shooting_sprites[7];
+
+/* The supplied shooting sprites are complete tight-cropped canvases. Their
+ * native dimensions and origins come from the verified frame metadata; they
+ * do not depend on the unavailable 88-entry complete-atlas compatibility
+ * table. */
+static const FourthArmorAtlasFrame fourth_buster_shooting_frame_metadata[8] = {
+    { 0, 0, 48, 48, 27, 25, 1 }, /* frame 85 */
+    { 0, 0, 48, 48, 27, 25, 1 }, /* frame 86 */
+    { 0, 0, 48, 48, 27, 25, 1 }, /* frame 87 */
+    { 0, 0, 49, 51, 26, 28, 1 }, /* frame 88 */
+    { 0, 0, 49, 51, 25, 28, 1 }, /* frame 89 */
+    { 0, 0, 48, 56, 26, 33, 1 }, /* frame 90 */
+    { 0, 0, 48, 48, 26, 25, 1 }, /* frame 91 */
+    { 0, 0, 48, 48, 26, 25, 1 }, /* frame 92 */
+};
 
 static sprite_t *fourth_buster_shooting_sprite(int animation, int step)
 {
@@ -893,15 +980,18 @@ static sprite_t *fourth_buster_shooting_sprite(int animation, int step)
 static const FourthArmorAtlasFrame *fourth_buster_shooting_atlas_frame(
     int animation, int step)
 {
-    int global_step = -1;
+    int source_frame = -1;
     if (animation == 0x58 && step >= 0 && step < 5) {
-        global_step = fourth_buster_58_frames[step];
+        source_frame = fourth_buster_58_source_frames[step];
     } else if (animation == 0x5A && step >= 0 && step < 5) {
-        global_step = fourth_buster_5a_frames[step];
+        source_frame = fourth_buster_5a_source_frames[step];
     } else if (animation == 0x5B && step >= 0 && step < 7) {
-        global_step = fourth_buster_5b_frames[step];
+        source_frame = fourth_buster_5b_source_frames[step];
     }
-    return global_step >= 0 ? &fourth_armor_atlas_frames[global_step] : NULL;
+    if (source_frame < 85 || source_frame > 92) {
+        return NULL;
+    }
+    return &fourth_buster_shooting_frame_metadata[source_frame - 85];
 }
 
 static int load_frames(sprite_t **frames, int frame_count, const char *animation) {
@@ -937,11 +1027,336 @@ static void blit_sprite_crop(sprite_t *sheet, const SpriteRect *rect,
     });
 }
 
+#if FOURTH_ARMOR_COMPONENT_DIAGNOSTIC_MODE
+static int fourth_component_diagnostic_active;
+static uint32_t fourth_component_diagnostic_submitted;
+static uint32_t fourth_component_diagnostic_immediate;
+static uint32_t fourth_component_diagnostic_emitted;
+
+static void draw_fourth_component_diagnostic(
+    render_queue_t *queue, const CharacterSpriteSet *set, sprite_t *atlas,
+    const SpritePoseDef *pose, int pose_component_index, int ground_x,
+    int ground_y, int facing_left)
+{
+    if (!set || !atlas || !pose || !pose->components ||
+        pose_component_index < 0 ||
+        pose_component_index >= pose->component_count) {
+        debugf("fourth component diagnostic: invalid pose/component\n");
+        return;
+    }
+
+    const SpritePoseComponentDef *pose_component =
+        &pose->components[pose_component_index];
+    if (pose_component->component_id >= set->component_count) {
+        debugf("fourth component diagnostic: invalid component id %u\n",
+               (unsigned)pose_component->component_id);
+        return;
+    }
+
+    const SpriteComponentDef *component =
+        &set->components[pose_component->component_id];
+    if (!component->width || !component->height) {
+        debugf("fourth component diagnostic: empty component\n");
+        return;
+    }
+
+    int anchor_x = ground_x + set->ground_pivot_offset_x;
+    int draw_x = facing_left
+        ? anchor_x + pose_component->screen_relative_x
+        : anchor_x - pose_component->screen_relative_x - component->width;
+    int draw_y = ground_y + set->ground_pivot_offset_y +
+                 pose_component->screen_relative_y;
+    int flip_x = pose_component->horizontal_flip ^ !facing_left;
+    SpriteRect source_rect = {
+        component->atlas_x,
+        component->atlas_y,
+        component->width,
+        component->height,
+    };
+
+    debugf("fourth component diagnostic: mode=%d sprite=%p pose_component=%d "
+           "component_id=%u source=(%d,%d,%d,%d) dest=(%d,%d) flip=%d\n",
+           FOURTH_ARMOR_COMPONENT_DIAGNOSTIC_MODE, (void *)atlas,
+           pose_component_index, (unsigned)pose_component->component_id,
+           source_rect.x, source_rect.y, source_rect.width,
+           source_rect.height, draw_x, draw_y, flip_x);
+
+    if (FOURTH_ARMOR_COMPONENT_DIAGNOSTIC_MODE == 2) {
+        blit_sprite_crop(atlas, &source_rect, 0, draw_x, draw_y, flip_x);
+        fourth_component_diagnostic_immediate++;
+        return;
+    }
+
+    render_queue_order_t order = {
+        .group = 0,
+        .priority = 2,
+        .fixed_ot_slot = -1,
+        .object_id = 0,
+        .piece_serial = 0,
+        .category = RENDER_QUEUE_CATEGORY_CHARACTER,
+    };
+    render_queue_rect_t source = {
+        source_rect.x,
+        source_rect.y,
+        source_rect.width,
+        source_rect.height,
+    };
+    if (render_queue_submit_cropped_sprite(
+            queue, &order, atlas, &source, draw_x, draw_y, flip_x)) {
+        fourth_component_diagnostic_submitted++;
+    } else {
+        debugf("fourth component diagnostic: queue rejected; immediate fallback\n");
+        blit_sprite_crop(atlas, &source_rect, 0, draw_x, draw_y, flip_x);
+        fourth_component_diagnostic_immediate++;
+    }
+    debugf("fourth component diagnostic: queue_count=%u\n",
+           (unsigned)render_queue_count(queue));
+}
+#endif
+
+/*
+ * The queue currently covers the standard player sprite paths. The existing
+ * helper above remains the immediate fallback used by excluded special paths.
+ */
+static void emit_player_render_item(const render_queue_item_t *item,
+                                    void *context)
+{
+    (void)context;
+
+    if (!item) {
+        return;
+    }
+
+#if FOURTH_ARMOR_COMPONENT_DIAGNOSTIC_MODE
+    if (fourth_component_diagnostic_active) {
+        fourth_component_diagnostic_emitted++;
+        if (item->command.type == RENDER_QUEUE_COMMAND_CROPPED_SPRITE) {
+            const render_queue_cropped_sprite_command_t *command =
+                &item->command.data.cropped_sprite;
+            debugf("fourth component diagnostic: emit=%u sprite=%p "
+                   "source=(%d,%d,%d,%d) dest=(%d,%d) flip=%d\n",
+                   (unsigned)fourth_component_diagnostic_emitted,
+                   (void *)command->sprite, command->source.x,
+                   command->source.y, command->source.width,
+                   command->source.height, command->x, command->y,
+                   command->flip_x);
+        }
+    }
+#endif
+
+#if PLAYER_RENDER_QUEUE_BUCKET_TEST
+    if (item->order.object_id == 0x7E) {
+        static const color_t marker_colors[] = {
+            RGBA32(255, 64, 64, 255),
+            RGBA32(64, 255, 64, 255),
+            RGBA32(64, 128, 255, 255),
+            RGBA32(255, 224, 64, 255),
+            RGBA32(255, 64, 224, 255),
+            RGBA32(64, 255, 224, 255),
+            RGBA32(255, 160, 64, 255),
+            RGBA32(224, 224, 224, 255),
+        };
+        int x;
+        int y;
+        int width;
+        int height;
+
+        if (item->command.type == RENDER_QUEUE_COMMAND_FULL_SPRITE) {
+            const render_queue_full_sprite_command_t *command =
+                &item->command.data.full_sprite;
+            x = command->x;
+            y = command->y;
+            width = command->sprite ? command->sprite->width : 0;
+            height = command->sprite ? command->sprite->height : 0;
+        } else if (item->command.type == RENDER_QUEUE_COMMAND_CROPPED_SPRITE) {
+            const render_queue_cropped_sprite_command_t *command =
+                &item->command.data.cropped_sprite;
+            x = command->x;
+            y = command->y;
+            width = command->source.width;
+            height = command->source.height;
+        } else {
+            x = 0;
+            y = 0;
+            width = 0;
+            height = 0;
+        }
+
+        if (width > 0 && height > 0) {
+            color_t color = marker_colors[item->order.piece_serial %
+                                          (sizeof(marker_colors) /
+                                           sizeof(marker_colors[0]))];
+            rdpq_set_mode_fill(color);
+            rdpq_fill_rectangle(x, y, x + width, y + 3);
+            rdpq_fill_rectangle(x, y + height - 3, x + width, y + height);
+            rdpq_fill_rectangle(x, y, x + 3, y + height);
+            rdpq_fill_rectangle(x + width - 3, y, x + width, y + height);
+        }
+    }
+#endif
+
+    if (item->command.type == RENDER_QUEUE_COMMAND_FULL_SPRITE) {
+        const render_queue_full_sprite_command_t *command =
+            &item->command.data.full_sprite;
+        if (!command->sprite) {
+            return;
+        }
+        rdpq_set_mode_standard();
+        rdpq_mode_alphacompare(1);
+        rdpq_sprite_blit(command->sprite, command->x, command->y,
+                         &(rdpq_blitparms_t){
+                             .flip_x = command->flip_x,
+                         });
+        return;
+    }
+
+    if (item->command.type == RENDER_QUEUE_COMMAND_CROPPED_SPRITE) {
+        const render_queue_cropped_sprite_command_t *command =
+            &item->command.data.cropped_sprite;
+        SpriteRect source = {
+            command->source.x,
+            command->source.y,
+            command->source.width,
+            command->source.height,
+        };
+        blit_sprite_crop(command->sprite, &source, 0, command->x, command->y,
+                         command->flip_x);
+    }
+}
+
+static void submit_player_sprite_crop_with_order(
+    render_queue_t *queue, const render_queue_order_t *order,
+    sprite_t *sheet, const SpriteRect *rect, int src_y_offset,
+    int draw_x, int draw_y, int flip_x)
+{
+    render_queue_rect_t source = {
+        rect->x,
+        rect->y - src_y_offset,
+        rect->width,
+        rect->height,
+    };
+
+    if (!render_queue_submit_cropped_sprite(
+            queue, order, sheet, &source, draw_x, draw_y, flip_x)) {
+        /* Preserve a visible sprite if the queue rejects this submission. */
+        blit_sprite_crop(sheet, rect, src_y_offset, draw_x, draw_y, flip_x);
+    }
+}
+
+static void queue_player_sprite_crop(
+    render_queue_t *queue, sprite_t *sheet, const SpriteRect *rect,
+    int src_y_offset, int draw_x, int draw_y, int flip_x)
+{
+    if (!sheet || !rect) {
+        return;
+    }
+
+    render_queue_order_t order = {
+        .group = 0,
+        .priority = 2,
+        .fixed_ot_slot = -1,
+        .object_id = 0,
+        .piece_serial = 0,
+        .category = RENDER_QUEUE_CATEGORY_CHARACTER,
+    };
+    submit_player_sprite_crop_with_order(
+        queue, &order, sheet, rect, src_y_offset, draw_x, draw_y, flip_x);
+}
+
+static void queue_normal_x_sprite_crop(
+    render_queue_t *queue, sprite_t *sheet, const SpriteRect *rect,
+    int src_y_offset, int draw_x, int draw_y, int flip_x)
+{
+    if (!sheet || !rect) {
+        return;
+    }
+
+    render_queue_order_t order = {
+        .group = 0,
+        .priority = 2,
+        .fixed_ot_slot = -1,
+        .object_id = 0,
+        .piece_serial = 0,
+        .category = RENDER_QUEUE_CATEGORY_CHARACTER,
+    };
+    submit_player_sprite_crop_with_order(
+        queue, &order, sheet, rect, src_y_offset, draw_x, draw_y, flip_x);
+}
+
+static bool submit_player_sprite_full_with_order(
+    render_queue_t *queue, const render_queue_order_t *order,
+    sprite_t *sprite, int draw_x, int draw_y, int flip_x)
+{
+    if (!render_queue_submit_full_sprite(
+            queue, order, sprite, draw_x, draw_y, flip_x)) {
+        /* Preserve a visible sprite if the queue rejects this submission. */
+        if (sprite) {
+            rdpq_set_mode_standard();
+            rdpq_mode_alphacompare(1);
+            rdpq_sprite_blit(sprite, draw_x, draw_y, &(rdpq_blitparms_t){
+                .flip_x = flip_x,
+            });
+        }
+        return false;
+    }
+    return true;
+}
+
+static void queue_normal_x_sprite_full(
+    render_queue_t *queue, sprite_t *sprite, int draw_x, int draw_y,
+    int flip_x)
+{
+    if (!sprite) {
+        return;
+    }
+
+    render_queue_order_t order = {
+        .group = 0,
+        .priority = 2,
+        .fixed_ot_slot = -1,
+        .object_id = 0,
+        .piece_serial = 0,
+        .category = RENDER_QUEUE_CATEGORY_CHARACTER,
+    };
+
+    submit_player_sprite_full_with_order(
+        queue, &order, sprite, draw_x, draw_y, flip_x);
+}
+
+/*
+ * Zero remains on the queue's fixed-order path.  The metadata is deliberately
+ * kept separate from the draw command; fixed-order mode preserves the exact
+ * submission sequence used by the existing Zero renderer.
+ */
+static void queue_zero_sprite_full(
+    render_queue_t *queue, sprite_t *sprite, int draw_x, int draw_y,
+    int flip_x)
+{
+    if (!sprite) {
+        return;
+    }
+
+    render_queue_order_t order = {
+        .group = 0,
+        .priority = 0,
+        .fixed_ot_slot = -1,
+        .object_id = 0,
+        .piece_serial = 0,
+        .category = RENDER_QUEUE_CATEGORY_CHARACTER,
+    };
+
+    submit_player_sprite_full_with_order(
+        queue, &order, sprite, draw_x, draw_y, flip_x);
+}
+
+static render_queue_t player_render_queue;
+
 // Draw a metadata-defined component pose around the native player ground
 // pivot. The generated PL00 set records the conversion from its shared-origin
 // coordinates to the existing player anchor, so this helper contains no
 // pose-specific component coordinates or component-count assumptions.
-static void draw_component_pose(const CharacterSpriteSet *set,
+static void draw_component_pose(render_queue_t *queue,
+                                const CharacterSpriteSet *set,
                                 sprite_t *atlas,
                                 const SpritePoseDef *pose,
                                 int ground_x, int ground_y,
@@ -974,8 +1389,71 @@ static void draw_component_pose(const CharacterSpriteSet *set,
             component->width,
             component->height,
         };
-        blit_sprite_crop(atlas, &source_rect, 0, draw_x, draw_y, flip_x);
+        queue_player_sprite_crop(queue, atlas, &source_rect, 0,
+                                 draw_x, draw_y, flip_x);
     }
+}
+
+/*
+ * The generated PL00 pose table is in standard-idle source-step order.
+ * Keep the lookup bounded by that table so only validated idle records can
+ * replace the legacy complete-atlas path. The current runtime schedule visits
+ * frame IDs 0..8, 12, and 13; records 9..11 remain available here without
+ * changing that schedule or its timing.
+ */
+static const SpritePoseDef *fourth_pl00_idle_pose_for_frame(int frame_index)
+{
+    if (frame_index < 0 || frame_index >= FOURTH_ARMOR_PL00_POSE_COUNT) {
+        return NULL;
+    }
+    return &fourth_armor_pl00_sprite_set.poses[frame_index];
+}
+
+static sprite_t *fourth_armor_full_frame_sprites[
+    FOURTH_ARMOR_FULL_FRAME_COUNT
+];
+
+static const FourthArmorFullFrame *fourth_full_frame_for_state(
+    FourthArmorAnimation animation, int animation_step, int frame_index)
+{
+    if (animation == FOURTH_ANIMATION_IDLE &&
+        frame_index >= 0 && frame_index < 14) {
+        return &fourth_armor_full_frames[frame_index];
+    }
+    if (animation == FOURTH_ANIMATION_WALK &&
+        animation_step >= 0 && animation_step < 14) {
+        return &fourth_armor_full_frames[14 + animation_step];
+    }
+    if (animation == FOURTH_ANIMATION_JUMP &&
+        frame_index >= 44 && frame_index <= 47) {
+        return &fourth_armor_full_frames[44 + frame_index - 44];
+    }
+    if (animation == FOURTH_ANIMATION_FALL &&
+        frame_index >= 48 && frame_index <= 51) {
+        return &fourth_armor_full_frames[48 + frame_index - 48];
+    }
+    if (animation == FOURTH_ANIMATION_DASH &&
+        frame_index >= 52 && frame_index <= 62) {
+        return &fourth_armor_full_frames[28 + frame_index - 52];
+    }
+    if (animation == FOURTH_ANIMATION_DASH_END &&
+        frame_index >= 63 && frame_index <= 67) {
+        return &fourth_armor_full_frames[39 + frame_index - 63];
+    }
+    return NULL;
+}
+
+/* The compatibility frame table is zero-filled in this checkout. Never treat
+ * a zero rectangle as a valid Fourth Armor sprite crop. */
+static int fourth_armor_atlas_frame_is_valid(
+    const FourthArmorAtlasFrame *frame, const sprite_t *atlas)
+{
+    if (!frame || !atlas || frame->width <= 0 || frame->height <= 0 ||
+        frame->x < 0 || frame->y < 0) {
+        return 0;
+    }
+    return frame->x <= atlas->width - frame->width &&
+           frame->y <= atlas->height - frame->height;
 }
 
 // Helper to layer active Fourth Armor pieces over the exact same base X frame.
@@ -1064,6 +1542,7 @@ int main(void) {
     rdpq_init();
     joypad_init();
     dfs_init(DFS_DEFAULT_LOCATION);
+    render_queue_init(&player_render_queue, RENDER_QUEUE_FIXED_ORDER, NULL);
 
     /* Frame 0 is an isolated idle-only path; failure keeps RGBA32 fallback. */
     normal_x_ci4_frame0_init();
@@ -1225,6 +1704,16 @@ int main(void) {
         fourth_armor_pl00_component_atlas = NULL;
     }
 
+    for (int frame = 0; frame < FOURTH_ARMOR_FULL_FRAME_COUNT; frame++) {
+        const FourthArmorFullFrame *metadata = &fourth_armor_full_frames[frame];
+        fourth_armor_full_frame_sprites[frame] = sprite_load(metadata->path);
+        if (!fourth_armor_full_frame_sprites[frame] ||
+            fourth_armor_full_frame_sprites[frame]->width != metadata->width ||
+            fourth_armor_full_frame_sprites[frame]->height != metadata->height) {
+            fourth_armor_full_frame_sprites[frame] = NULL;
+        }
+    }
+
     for (int frame = 0; frame < 8; frame++) {
         FourthBusterFrame *buster_frame = &fourth_buster_frames[frame];
         for (int piece = 0; piece < buster_frame->piece_count; piece++) {
@@ -1260,12 +1749,26 @@ int main(void) {
                  "step_%02d_frame_%03d.sprite",
                  step, fourth_buster_58_source_frames[step]);
         fourth_buster_58_shooting_sprites[step] = sprite_load(path);
+#if FOURTH_ARMOR_SHOOTING_DIAGNOSTIC
+        if (!fourth_buster_58_shooting_sprites[step]) {
+            debugf("fourth shooting diagnostic: asset-load-failure "
+                   "animation=0x58 step=%d source=%d asset=%s\n",
+                   step, fourth_buster_58_source_frames[step], path);
+        }
+#endif
 
         snprintf(path, sizeof(path),
                  "rom:/X/Fourth Armor/shooting_corrected/animation_5a/"
                  "step_%02d_frame_%03d.sprite",
                  step, fourth_buster_5a_source_frames[step]);
         fourth_buster_5a_shooting_sprites[step] = sprite_load(path);
+#if FOURTH_ARMOR_SHOOTING_DIAGNOSTIC
+        if (!fourth_buster_5a_shooting_sprites[step]) {
+            debugf("fourth shooting diagnostic: asset-load-failure "
+                   "animation=0x5A step=%d source=%d asset=%s\n",
+                   step, fourth_buster_5a_source_frames[step], path);
+        }
+#endif
     }
     for (int step = 0; step < 7; step++) {
         char path[96];
@@ -1274,6 +1777,13 @@ int main(void) {
                  "step_%02d_frame_%03d.sprite",
                  step, fourth_buster_5b_source_frames[step]);
         fourth_buster_5b_shooting_sprites[step] = sprite_load(path);
+#if FOURTH_ARMOR_SHOOTING_DIAGNOSTIC
+        if (!fourth_buster_5b_shooting_sprites[step]) {
+            debugf("fourth shooting diagnostic: asset-load-failure "
+                   "animation=0x5B step=%d source=%d asset=%s\n",
+                   step, fourth_buster_5b_source_frames[step], path);
+        }
+#endif
     }
 
     static const char *zero_idle_frame_paths[ZERO_IDLE_FRAME_COUNT] = {
@@ -1446,6 +1956,13 @@ int main(void) {
     uint32_t last_fourth_buster_shoot_vblank_count = display_vblank_count;
     int fourth_shoot_cooldown_ticks = 0;
     uint32_t last_fourth_shoot_input_vblank_count = display_vblank_count;
+#if FOURTH_ARMOR_SHOOTING_DIAGNOSTIC
+    int fourth_shoot_diag_animation = -1;
+    int fourth_shoot_diag_step = -1;
+    int fourth_shoot_diag_source_frame = -1;
+    int fourth_shoot_diag_facing_left = -1;
+    int fourth_shoot_diag_path = -1;
+#endif
 
     // Armor flags start at 0 (normal X).
     FourthArmorFlags armor_flags = { 0, 0, 0, 0 };
@@ -1642,11 +2159,29 @@ int main(void) {
             zero_dash_tap_waiting_for_release = 0;
         }
 
-        // C-Left cycles only the active development characters. Fourth Armor
-        // remains fully preserved in code and assets but is not selectable.
+        // Preserve the original C-Left Normal X <-> Zero toggle. C-Right is
+        // an additive path for exercising Fourth Armor without changing that
+        // existing selection behavior: Normal X -> Fourth -> Zero.
+        int character_selection_changed = 0;
         if (pressed.c_left) {
-            selected_character = selected_character == CHARACTER_NORMAL_X
-                ? CHARACTER_ZERO : CHARACTER_NORMAL_X;
+            if (selected_character == CHARACTER_NORMAL_X) {
+                selected_character = CHARACTER_ZERO;
+            } else {
+                selected_character = CHARACTER_NORMAL_X;
+            }
+            character_selection_changed = 1;
+        } else if (pressed.c_right) {
+            if (selected_character == CHARACTER_NORMAL_X) {
+                selected_character = CHARACTER_FOURTH_ARMOR;
+            } else if (selected_character == CHARACTER_FOURTH_ARMOR) {
+                selected_character = CHARACTER_ZERO;
+            } else {
+                selected_character = CHARACTER_FOURTH_ARMOR;
+            }
+            character_selection_changed = 1;
+        }
+
+        if (character_selection_changed) {
             if (selected_character == CHARACTER_ZERO) {
                 zero_idle_step = 0;
                 zero_idle_ticks = 0;
@@ -1673,6 +2208,21 @@ int main(void) {
                 fourth_animation_just_started = 1;
                 fourth_frame_index = fourth_idle_frames[0];
                 last_fourth_animation_vblank_count = display_vblank_count;
+                fourth_charging_buster = 0;
+                fourth_charge_ticks = 0;
+                last_fourth_charge_vblank_count = display_vblank_count;
+                fourth_shoot_release_pending = 0;
+                fourth_pending_shot_charge_ticks = 0;
+                fourth_buster_shoot_active = 0;
+                fourth_buster_shoot_animation = 0;
+                fourth_buster_shoot_step = 0;
+                fourth_buster_shoot_ticks = 0;
+                fourth_buster_shoot_pose_ticks = 0;
+                fourth_buster_shoot_pose_limit = SHOOT_ATTACK_POSE_TICKS;
+                last_fourth_buster_shoot_vblank_count = display_vblank_count;
+                fourth_shoot_cooldown_ticks = 0;
+                last_fourth_shoot_input_vblank_count = display_vblank_count;
+                armor_flags = (FourthArmorFlags){ 0, 0, 0, 0 };
             }
         }
 
@@ -2705,6 +3255,33 @@ int main(void) {
         } else {
             rdpq_clear((color_t){0, 0, 0, 0});
         }
+        render_queue_reset(&player_render_queue);
+
+#if FOURTH_ARMOR_COMPONENT_DIAGNOSTIC_MODE
+        fourth_component_diagnostic_active =
+            selected_character == CHARACTER_FOURTH_ARMOR;
+        fourth_component_diagnostic_submitted = 0;
+        fourth_component_diagnostic_immediate = 0;
+        fourth_component_diagnostic_emitted = 0;
+#endif
+#if PLAYER_RENDER_QUEUE_NORMAL_X_BUCKETED || \
+    PLAYER_RENDER_QUEUE_FOURTH_ARMOR_BUCKETED || PLAYER_RENDER_QUEUE_BUCKET_TEST
+        if (selected_character == CHARACTER_ZERO) {
+            /* Zero is intentionally kept on the legacy submission order. */
+            player_render_queue.mode = RENDER_QUEUE_FIXED_ORDER;
+        } else if (selected_character == CHARACTER_NORMAL_X &&
+            (PLAYER_RENDER_QUEUE_NORMAL_X_BUCKETED ||
+             PLAYER_RENDER_QUEUE_BUCKET_TEST)) {
+            player_render_queue.mode = RENDER_QUEUE_BUCKETED_ORDER;
+        } else if (selected_character == CHARACTER_FOURTH_ARMOR &&
+                   PLAYER_RENDER_QUEUE_FOURTH_ARMOR_BUCKETED) {
+            player_render_queue.mode = RENDER_QUEUE_BUCKETED_ORDER;
+        } else {
+            player_render_queue.mode = RENDER_QUEUE_FIXED_ORDER;
+        }
+#else
+        player_render_queue.mode = RENDER_QUEUE_FIXED_ORDER;
+#endif
         int selected_charge_ticks = charge_ticks;
         if (selected_character == CHARACTER_NORMAL_X && !shoot_held) {
             if (shoot_release_pending) {
@@ -2850,15 +3427,31 @@ int main(void) {
 
         sprite_t *fourth_supplied_shooting_sprite = NULL;
         const FourthArmorAtlasFrame *fourth_supplied_shooting_frame = NULL;
+        const FourthArmorFullFrame *fourth_full_frame = NULL;
+        sprite_t *fourth_full_frame_sprite = NULL;
         const SpritePoseDef *fourth_pl00_idle_pose = NULL;
+#if FOURTH_ARMOR_FULL_FRAME_RENDERING
+        if (selected_character == CHARACTER_FOURTH_ARMOR &&
+            !fourth_buster_shoot_active) {
+            fourth_full_frame = fourth_full_frame_for_state(
+                fourth_animation, fourth_animation_step, fourth_frame_index);
+            if (fourth_full_frame) {
+                int full_frame_index = (int)(fourth_full_frame -
+                                             fourth_armor_full_frames);
+                if (full_frame_index >= 0 &&
+                    full_frame_index < FOURTH_ARMOR_FULL_FRAME_COUNT) {
+                    fourth_full_frame_sprite =
+                        fourth_armor_full_frame_sprites[full_frame_index];
+                }
+            }
+        }
+#endif
         if (selected_character == CHARACTER_FOURTH_ARMOR &&
             fourth_armor_pl00_component_atlas &&
             !fourth_buster_shoot_active &&
-            fourth_animation == FOURTH_ANIMATION_IDLE &&
-            fourth_frame_index == 0) {
-            // The generated pose table is ordered by standard idle step;
-            // entry zero is the validated PL00 frame-0 pose.
-            fourth_pl00_idle_pose = &fourth_armor_pl00_sprite_set.poses[0];
+            fourth_animation == FOURTH_ANIMATION_IDLE) {
+            fourth_pl00_idle_pose = fourth_pl00_idle_pose_for_frame(
+                fourth_frame_index);
         }
         if (selected_character == CHARACTER_FOURTH_ARMOR &&
             fourth_buster_shoot_active) {
@@ -2880,13 +3473,115 @@ int main(void) {
             fourth_supplied_shooting_sprite->height ==
                 fourth_supplied_shooting_frame->height;
 
+#if FOURTH_ARMOR_SHOOTING_DIAGNOSTIC
+        if (selected_character == CHARACTER_FOURTH_ARMOR &&
+            fourth_buster_shoot_active) {
+            int diagnostic_path = fourth_supplied_shooting_dimensions_match
+                ? 1
+                : fourth_buster_active_layers && fourth_buster_active_frame &&
+                    fourth_buster_active_layers->before_sprite &&
+                    fourth_buster_active_layers->after_sprite
+                    ? 2
+                    : fourth_armor_atlas_frame_is_valid(
+                        fourth_active_frame, fourth_armor_master)
+                        ? 3 : 0;
+            if (fourth_buster_shoot_animation != fourth_shoot_diag_animation ||
+                fourth_buster_shoot_step != fourth_shoot_diag_step ||
+                fourth_shoot_source_frame != fourth_shoot_diag_source_frame ||
+                facing_left != fourth_shoot_diag_facing_left ||
+                diagnostic_path != fourth_shoot_diag_path) {
+                const char *animation_name = NULL;
+                if (fourth_buster_shoot_animation == 0x58) {
+                    animation_name = "58";
+                } else if (fourth_buster_shoot_animation == 0x5A) {
+                    animation_name = "5a";
+                } else if (fourth_buster_shoot_animation == 0x5B) {
+                    animation_name = "5b";
+                }
+                char asset_path[128] = "<unsupported>";
+                if (animation_name && fourth_shoot_source_frame >= 0) {
+                    snprintf(asset_path, sizeof(asset_path),
+                             "rom:/X/Fourth Armor/shooting_corrected/"
+                             "animation_%s/step_%02d_frame_%03d.sprite",
+                             animation_name, fourth_buster_shoot_step,
+                             fourth_shoot_source_frame);
+                }
+                int actual_width = fourth_supplied_shooting_sprite
+                    ? fourth_supplied_shooting_sprite->width : 0;
+                int actual_height = fourth_supplied_shooting_sprite
+                    ? fourth_supplied_shooting_sprite->height : 0;
+                int expected_width = fourth_supplied_shooting_frame
+                    ? fourth_supplied_shooting_frame->width : 0;
+                int expected_height = fourth_supplied_shooting_frame
+                    ? fourth_supplied_shooting_frame->height : 0;
+                const char *path_name = diagnostic_path == 1
+                    ? "complete"
+                    : diagnostic_path == 2
+                        ? "legacy-layers-components"
+                        : diagnostic_path == 3
+                            ? "legacy-atlas" : "none";
+                debugf("fourth shooting diagnostic: animation=0x%02X "
+                       "step=%d source=%d asset=%s load=%s actual=%dx%d "
+                       "expected=%dx%d facing=%s flip=%d path=%s\n",
+                       fourth_buster_shoot_animation,
+                       fourth_buster_shoot_step,
+                       fourth_shoot_source_frame,
+                       asset_path,
+                       fourth_supplied_shooting_sprite ? "ok" : "failed",
+                       actual_width, actual_height,
+                       expected_width, expected_height,
+                       facing_left ? "left" : "right", flip_x, path_name);
+                fourth_shoot_diag_animation = fourth_buster_shoot_animation;
+                fourth_shoot_diag_step = fourth_buster_shoot_step;
+                fourth_shoot_diag_source_frame = fourth_shoot_source_frame;
+                fourth_shoot_diag_facing_left = facing_left;
+                fourth_shoot_diag_path = diagnostic_path;
+            }
+        } else {
+            fourth_shoot_diag_animation = -1;
+            fourth_shoot_diag_step = -1;
+            fourth_shoot_diag_source_frame = -1;
+            fourth_shoot_diag_facing_left = -1;
+            fourth_shoot_diag_path = -1;
+        }
+#endif
+
+#if FOURTH_ARMOR_COMPONENT_DIAGNOSTIC_MODE
+        if (selected_character == CHARACTER_FOURTH_ARMOR) {
+            const SpritePoseDef *diagnostic_pose =
+                &fourth_armor_pl00_sprite_set.poses[0];
+            draw_fourth_component_diagnostic(
+                &player_render_queue,
+                &fourth_armor_pl00_sprite_set,
+                fourth_armor_pl00_component_atlas,
+                diagnostic_pose,
+                FOURTH_ARMOR_COMPONENT_DIAGNOSTIC_POSE_COMPONENT,
+                player_x + player_width / 2,
+                player_y + player_height,
+                facing_left);
+        } else
+#endif
         if (0 && normal_x_ci4_idle && normal_x_ci4_frame0_draw(
                 player_x + player_width / 2,
                 player_y + player_height,
                 facing_left)) {
             /* Normal X idle frame 0 was submitted by the isolated CI4 path. */
+        } else if (fourth_full_frame && fourth_full_frame_sprite) {
+            int origin_x = flip_x && fourth_full_frame->mirror_origin_x
+                ? fourth_full_frame->width - fourth_full_frame->origin_x
+                : fourth_full_frame->origin_x;
+            int draw_x = player_x + player_width / 2 - origin_x;
+            int draw_y = player_y + player_height -
+                         fourth_full_frame->origin_y;
+            SpriteRect full_frame_rect = {
+                0, 0, fourth_full_frame->width, fourth_full_frame->height,
+            };
+            queue_player_sprite_crop(
+                &player_render_queue, fourth_full_frame_sprite,
+                &full_frame_rect, 0, draw_x, draw_y, flip_x);
         } else if (fourth_pl00_idle_pose) {
             draw_component_pose(
+                &player_render_queue,
                 &fourth_armor_pl00_sprite_set,
                 fourth_armor_pl00_component_atlas,
                 fourth_pl00_idle_pose,
@@ -2895,26 +3590,35 @@ int main(void) {
                 facing_left);
         } else if (fourth_supplied_shooting_dimensions_match) {
             // The supplied frame is a complete Fourth Armor pose. Preserve
-            // its native canvas while keeping its bottom edge on the player
-            // ground anchor.
-            int origin_x = fourth_shooting_origin_x(
-                fourth_supplied_shooting_frame->width, flip_x);
+            // its native canvas and extracted anchor on the player ground
+            // anchor. The per-frame anchor is important for the wider and
+            // taller 0x5B shooting poses.
+            int origin_x = (flip_x &&
+                            fourth_supplied_shooting_frame->mirror_origin_x)
+                ? fourth_supplied_shooting_frame->width -
+                    fourth_supplied_shooting_frame->origin_x
+                : fourth_supplied_shooting_frame->origin_x;
             int draw_x = player_x + player_width / 2 - origin_x;
             int draw_y = player_y + player_height -
-                         fourth_supplied_shooting_frame->height;
+                         fourth_supplied_shooting_frame->origin_y;
             SpriteRect supplied_rect = {
                 0, 0, fourth_supplied_shooting_frame->width,
                 fourth_supplied_shooting_frame->height,
             };
-            blit_sprite_crop(fourth_supplied_shooting_sprite, &supplied_rect,
-                             0, draw_x, draw_y, flip_x);
+            queue_player_sprite_crop(
+                &player_render_queue, fourth_supplied_shooting_sprite,
+                &supplied_rect, 0, draw_x, draw_y, flip_x);
         } else if (fourth_buster_active_layers && fourth_buster_active_frame &&
             fourth_buster_active_layers->before_sprite &&
             fourth_buster_active_layers->after_sprite) {
-            int origin_x = fourth_shooting_origin_x(
-                fourth_buster_active_layers->width, flip_x);
+            int origin_x = (flip_x &&
+                            fourth_buster_active_layers->mirror_origin_x)
+                ? fourth_buster_active_layers->width -
+                    fourth_buster_active_layers->origin_x
+                : fourth_buster_active_layers->origin_x;
             int draw_x = player_x + player_width / 2 - origin_x;
-            int draw_y = player_y + player_height - fourth_buster_active_layers->height;
+            int draw_y = player_y + player_height -
+                         fourth_buster_active_layers->origin_y;
             SpriteRect layer_rect = {
                 0, 0, fourth_buster_active_layers->width,
                 fourth_buster_active_layers->height,
@@ -2928,25 +3632,29 @@ int main(void) {
                 facing_left);
             blit_sprite_crop(fourth_buster_active_layers->after_sprite,
                              &layer_rect, 0, draw_x, draw_y, flip_x);
-        } else if (fourth_active_frame) {
+        } else if (fourth_armor_atlas_frame_is_valid(
+                       fourth_active_frame, fourth_armor_master)) {
             SpriteRect fourth_rect = {
                 fourth_active_frame->x,
                 fourth_active_frame->y,
                 fourth_active_frame->width,
                 fourth_active_frame->height,
             };
-            int origin_x = fourth_buster_shoot_active
-                ? fourth_shooting_origin_x(fourth_active_frame->width, flip_x)
-                : (flip_x && fourth_active_frame->mirror_origin_x
+            int origin_x = flip_x && fourth_active_frame->mirror_origin_x
                     ? fourth_active_frame->width - fourth_active_frame->origin_x
-                    : fourth_active_frame->origin_x);
+                    : fourth_active_frame->origin_x;
             int draw_x = player_x + player_width / 2 - origin_x;
             int draw_y = player_y + player_height -
-                         (fourth_buster_shoot_active
-                             ? fourth_active_frame->height
-                             : fourth_active_frame->origin_y);
-            blit_sprite_crop(fourth_armor_master, &fourth_rect, 0,
-                             draw_x, draw_y, flip_x);
+                         fourth_active_frame->origin_y;
+            if (fourth_buster_shoot_active) {
+                /* Keep the special buster fallback immediate in this stage. */
+                blit_sprite_crop(fourth_armor_master, &fourth_rect, 0,
+                                 draw_x, draw_y, flip_x);
+            } else {
+                queue_player_sprite_crop(
+                    &player_render_queue, fourth_armor_master, &fourth_rect,
+                    0, draw_x, draw_y, flip_x);
+            }
         } else if (base_sheet && active_rect) {
             // Existing Normal X rendering path remains unchanged.
             int draw_x;
@@ -2976,7 +3684,14 @@ int main(void) {
                     .flip_x = flip_x,
                 });
             } else {
-                blit_sprite_crop(base_sheet, active_rect, src_y_offset, draw_x, draw_y, flip_x);
+                if (selected_character == CHARACTER_NORMAL_X) {
+                    queue_normal_x_sprite_crop(
+                        &player_render_queue, base_sheet, active_rect,
+                        src_y_offset, draw_x, draw_y, flip_x);
+                } else {
+                    blit_sprite_crop(base_sheet, active_rect, src_y_offset,
+                                     draw_x, draw_y, flip_x);
+                }
             }
 
             // 2. Layer active Fourth Armor pieces over the exact same pose & position.
@@ -3030,46 +3745,140 @@ int main(void) {
                 zero_frame_id >= 29 && zero_frame_id <= 32) {
                 draw_y -= 32;
             }
-            rdpq_set_mode_standard();
-            rdpq_mode_alphacompare(1);
             if (walk_shoot_visible) {
-                blit_sprite_crop(fallback_single_frame, walk_shoot_rect, 0,
-                                 draw_x, draw_y, flip_x);
+                if (selected_character == CHARACTER_NORMAL_X) {
+                    queue_normal_x_sprite_crop(
+                        &player_render_queue, fallback_single_frame,
+                        walk_shoot_rect, 0, draw_x, draw_y, flip_x);
+                } else {
+                    blit_sprite_crop(fallback_single_frame, walk_shoot_rect,
+                                     0, draw_x, draw_y, flip_x);
+                }
             } else {
-                rdpq_sprite_blit(fallback_single_frame, draw_x, draw_y, &(rdpq_blitparms_t){
-                    .flip_x = flip_x,
-                });
+                if (selected_character == CHARACTER_NORMAL_X) {
+                    queue_normal_x_sprite_full(
+                        &player_render_queue, fallback_single_frame,
+                        draw_x, draw_y, flip_x);
+                } else if (selected_character == CHARACTER_ZERO) {
+                    queue_zero_sprite_full(
+                        &player_render_queue, fallback_single_frame,
+                        draw_x, draw_y, flip_x);
+                } else {
+                    rdpq_sprite_blit(fallback_single_frame, draw_x, draw_y,
+                                     &(rdpq_blitparms_t){
+                                         .flip_x = flip_x,
+                                     });
+                }
             }
             if (!zero_saber_rendering && selected_character == CHARACTER_ZERO &&
                 zero_frame_id >= 29 && zero_frame_id <= 32) {
                 sprite_t *lower = zero_movement_lower_frames[zero_frame_id - 29];
                 if (lower) {
-                    rdpq_sprite_blit(lower, draw_x, draw_y + 64, &(rdpq_blitparms_t){
-                        .flip_x = flip_x,
-                    });
+                    queue_zero_sprite_full(
+                        &player_render_queue, lower, draw_x, draw_y + 64,
+                        flip_x);
                 }
             }
         }
+
+#if PLAYER_RENDER_QUEUE_BUCKET_TEST
+        /*
+         * Controlled ordering overlay. Each pair overlaps at one location:
+         *   x=24:  group 0, priority 7 before priority 0
+         *   x=96:  group 1 versus group 0 using slots 4 versus 3
+         *   x=168: group 3 versus group 2 using slots 6 versus 5
+         *   x=240: same group/priority, submission order must win
+         *
+         * The two existing walk-shoot frames make the winning item visible.
+         * This block is compiled out of the default fixed-order build.
+         */
+        if (selected_character == CHARACTER_NORMAL_X &&
+            normal_x_walk_shoot_available) {
+            typedef struct {
+                uint8_t sprite_index;
+                uint8_t group;
+                uint8_t priority;
+                int x;
+                int y;
+            } BucketTestItem;
+            static const BucketTestItem bucket_test_items[] = {
+                { 0, 0, 7, 24, 24 },
+                { 1, 0, 0, 32, 24 },
+                { 1, 1, 0, 96, 24 },
+                { 0, 0, 0, 104, 24 },
+                { 1, 3, 0, 168, 24 },
+                { 0, 2, 0, 176, 24 },
+                { 0, 1, 2, 240, 24 },
+                { 1, 1, 2, 248, 24 },
+            };
+            const uint16_t expected_count =
+                render_queue_count(&player_render_queue) +
+                (uint16_t)(sizeof(bucket_test_items) /
+                           sizeof(bucket_test_items[0]));
+
+            for (size_t i = 0; i < sizeof(bucket_test_items) /
+                                      sizeof(bucket_test_items[0]); i++) {
+                const BucketTestItem *test_item =
+                    &bucket_test_items[i];
+                render_queue_order_t order = {
+                    .group = test_item->group,
+                    .priority = test_item->priority,
+                    .fixed_ot_slot = -1,
+                    .object_id = 0x7E,
+                    .piece_serial = (uint16_t)i,
+                    .category = RENDER_QUEUE_CATEGORY_CHARACTER,
+                };
+                submit_player_sprite_full_with_order(
+                    &player_render_queue, &order,
+                    normal_x_walk_shoot_frames[test_item->sprite_index],
+                    test_item->x, test_item->y, false);
+            }
+
+            if (render_queue_count(&player_render_queue) != expected_count) {
+                debugf("bucket test: command count mismatch\n");
+            }
+        }
+#endif
 
         if (zero_saber_weapon_sprite) {
             int draw_x = player_x + (player_width - 64) / 2 + ZERO_SABER_BASE_CANVAS_ORIGIN_X
                          - ZERO_SABER_CANVAS_ORIGIN_X;
             int draw_y = player_y + player_height - 64;
-            rdpq_set_mode_standard();
-            rdpq_mode_alphacompare(1);
-            rdpq_sprite_blit(zero_saber_weapon_sprite, draw_x, draw_y, &(rdpq_blitparms_t){
-                .flip_x = flip_x,
-            });
+            queue_zero_sprite_full(
+                &player_render_queue, zero_saber_weapon_sprite,
+                draw_x, draw_y, flip_x);
         }
 
         if (selected_character == CHARACTER_NORMAL_X) {
-            draw_normal_x_projectiles(normal_x_projectiles,
-                                      normal_x_buster_frames,
-                                      normal_x_mid_projectile_frames,
-                                      normal_x_mid_muzzle_frames,
-                                      normal_x_full_projectile_frames,
-                                      normal_x_full_ring_frames);
+            /*
+             * No projectile-specific PS1 ordering metadata is available yet.
+             * Use the same bucket as Normal X and submit after the character;
+             * stable serial order preserves the existing character-before-
+             * projectile relationship while retaining each effect/body pair.
+             */
+            draw_normal_x_projectiles(
+                &player_render_queue,
+                normal_x_projectiles,
+                normal_x_buster_frames,
+                normal_x_mid_projectile_frames,
+                normal_x_mid_muzzle_frames,
+                normal_x_full_projectile_frames,
+                normal_x_full_ring_frames);
         }
+
+        render_queue_flush(&player_render_queue, emit_player_render_item, NULL);
+
+#if FOURTH_ARMOR_COMPONENT_DIAGNOSTIC_MODE
+        if (fourth_component_diagnostic_active) {
+            debugf("fourth component diagnostic: submitted=%u immediate=%u "
+                   "emitted=%u final_queue_count=%u\n",
+                   (unsigned)fourth_component_diagnostic_submitted,
+                   (unsigned)fourth_component_diagnostic_immediate,
+                   (unsigned)fourth_component_diagnostic_emitted,
+                   (unsigned)render_queue_count(&player_render_queue));
+            fourth_component_diagnostic_active = 0;
+        }
+#endif
 
         rdpq_detach_show();
     }
