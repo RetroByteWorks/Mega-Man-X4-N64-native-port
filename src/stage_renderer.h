@@ -1,0 +1,270 @@
+#ifndef MMX4_STAGE_RENDERER_H
+#define MMX4_STAGE_RENDERER_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include <libdragon.h>
+
+#include "stage_loader.h"
+
+/* The renderer keeps the stage origin in world coordinates. */
+#define STAGE_RENDERER_VIEWPORT_WIDTH 320u
+#define STAGE_RENDERER_VIEWPORT_HEIGHT 240u
+#define STAGE_RENDERER_DEFAULT_WORLD_X 0
+#define STAGE_RENDERER_DEFAULT_WORLD_Y 256
+
+#ifndef STAGE_CHUNK_CACHE_EXPERIMENTAL
+#define STAGE_CHUNK_CACHE_EXPERIMENTAL 0
+#endif
+
+#ifndef STAGE_RUNTIME_DIAGNOSTICS
+#define STAGE_RUNTIME_DIAGNOSTICS 0
+#endif
+
+#ifndef STAGE_CHUNK_COMPOSITION_ENABLED
+#define STAGE_CHUNK_COMPOSITION_ENABLED 1
+#endif
+
+#define STAGE_CHUNK_CACHE_SIZE 256u
+#define STAGE_CHUNK_COMPOSE_TILE_BUDGET 32u
+/* ST00_00 uses two resident records: the current visible opaque chunk and a
+ * forward neighbor when one is available. */
+#define STAGE_CHUNK_CACHE_RDRAM_BYTES \
+    (STAGE_CHUNK_CACHE_SIZE * STAGE_CHUNK_CACHE_SIZE * 2u)
+#define STAGE_CHUNK_CACHE_MAX_RESIDENT 2u
+
+#define STAGE_SPATIAL_BUCKET_SIZE 256u
+#define STAGE_SPATIAL_BUCKET_COUNT_X STG0_LAYOUT_WIDTH
+#define STAGE_SPATIAL_BUCKET_COUNT_Y STG0_LAYOUT_HEIGHT
+#define STAGE_SPATIAL_BUCKET_COUNT \
+    (STAGE_SPATIAL_BUCKET_COUNT_X * STAGE_SPATIAL_BUCKET_COUNT_Y)
+
+typedef struct {
+    int16_t world_x;
+    int16_t world_y;
+    uint16_t width;
+    uint16_t height;
+} stage_renderer_config_t;
+
+typedef struct stage_tile_metadata_s stage_tile_metadata_t;
+
+typedef enum {
+    STAGE_RENDER_PHASE_PRE_PLAYER = 0,
+    STAGE_RENDER_PHASE_POST_PLAYER = 1,
+} stage_render_phase_t;
+
+typedef enum {
+    STAGE_CHUNK_EMPTY,
+    STAGE_CHUNK_COMPOSING,
+    STAGE_CHUNK_READY,
+} stage_chunk_state_t;
+
+typedef struct {
+    surface_t surface;
+    int16_t world_x;
+    int16_t world_y;
+
+    uint16_t tile_count;
+    uint16_t semitransparent_count;
+    uint16_t palette_uploads;
+    uint16_t texture_uploads;
+    uint32_t compose_us;
+
+    /* Resumable composition state.  The metadata array is already sorted in
+     * final draw order, so this cursor is the next metadata entry to inspect. */
+    uint32_t compose_metadata_index;
+    uint16_t compose_tiles_in_step;
+    uint32_t compose_step_count;
+    bool compose_clear_issued;
+    bool compose_rdp_pending;
+
+    uint32_t last_used_frame;
+    stage_chunk_state_t state;
+} stage_chunk_record_t;
+
+typedef struct {
+    stage_chunk_record_t *records;
+    uint16_t count;
+    uint16_t capacity;
+    uint16_t max_resident;
+    uint32_t use_serial;
+} stage_chunk_cache_t;
+
+typedef struct {
+    uint16_t tile_count;
+    uint16_t semitransparent_count;
+    bool animated_palette;
+    bool has_post_player_tiles;
+} stage_chunk_summary_t;
+
+#if STAGE_CHUNK_CACHE_EXPERIMENTAL && STAGE_SUBSTAGE == 0 && \
+    STAGE_RUNTIME_DIAGNOSTICS
+typedef struct {
+    uint32_t working_set_us;
+    uint32_t compose_enqueue_us;
+    uint32_t compose_metadata_inspected;
+    uint32_t compose_tiles;
+    uint32_t compose_sync_us;
+    uint32_t compose_cache_us;
+    uint32_t compose_steps;
+    uint32_t forward_summary_checks;
+    uint32_t cache_admission_failures;
+    uint32_t mixed_chunk_admissions;
+    uint32_t empty_chunk_rejections;
+    uint32_t fallback_us;
+    uint32_t cached_draw_us;
+    uint32_t fallback_visible_tiles;
+    uint32_t fallback_texture_uploads;
+    uint32_t fallback_palette_uploads;
+    uint32_t fallback_draw_commands;
+    uint16_t visible_ready_chunks;
+    int16_t compose_chunk_x;
+    int16_t compose_chunk_y;
+    uint32_t compose_cursor;
+    bool composition_occurred;
+    bool final_sync_occurred;
+    bool chunk_completed;
+    bool compose_active;
+    bool compose_chunk_valid;
+} stage_renderer_frame_diagnostics_t;
+#endif
+
+typedef struct {
+    const stage_asset_t *asset;
+    stage_renderer_config_t config;
+    stage_tile_metadata_t *cached_tiles;
+    uint32_t cached_tile_count;
+
+    /* Metadata indices are stored in final draw order inside each bucket. */
+    uint16_t *spatial_indices;
+    uint32_t spatial_index_count;
+    uint32_t spatial_bucket_offsets[STAGE_SPATIAL_BUCKET_COUNT + 1u];
+    bool spatial_index_ready;
+
+    /* One ordered, de-duplicated candidate list shared by both draw paths. */
+    uint16_t *visible_candidates;
+    uint32_t visible_candidate_count;
+    uint32_t visible_candidate_capacity;
+    uint32_t visible_bucket_query_count;
+    int16_t visible_candidates_camera_x;
+    int16_t visible_candidates_camera_y;
+    bool visible_candidates_valid;
+
+    /* Mutable active copy of the static STG0 palette.  The original STG0
+     * palette remains untouched in stage_asset_t::palette. */
+    uint16_t tlut_banks[STG0_PALETTE_BANK_COUNT][16]
+        __attribute__((aligned(8)));
+    uint16_t visible_tile_count;
+    uint16_t semitransparent_tile_count;
+    uint16_t used_palette_count;
+    uint16_t invalid_reference_count;
+#if STAGE_CHUNK_CACHE_EXPERIMENTAL && STAGE_SUBSTAGE == 0
+    /* Fixed two-slot record pool for the current experiment. */
+    stage_chunk_cache_t chunk_cache;
+    stage_chunk_summary_t chunk_summaries[STAGE_SPATIAL_BUCKET_COUNT];
+    bool chunk_summaries_ready;
+    uint32_t stats_frame_count;
+    uint64_t stats_frame_us;
+    uint32_t stats_cached_uploads;
+    uint32_t stats_cached_draws;
+    uint32_t stats_reference_uploads;
+    uint32_t stats_reference_palette_uploads;
+    uint32_t stats_reference_draws;
+#if STAGE_RUNTIME_DIAGNOSTICS
+    uint64_t stats_frame_duration_us;
+    uint64_t stats_cached_scan_us;
+    uint64_t stats_reference_pass_us;
+    uint64_t stats_palette_cache_hits;
+    uint64_t stats_palette_cache_misses;
+    uint64_t stats_palette_tlut_uploads;
+    uint64_t stats_palette_rebindings;
+    uint32_t stats_palette_fallbacks;
+    uint8_t stats_palette_fallback_reason;
+    uint64_t stats_visible_candidate_count;
+    uint64_t stats_bucket_query_count;
+    uint32_t stats_cached_visible_tiles;
+    uint32_t stats_reference_visible_tiles;
+    uint32_t stats_indexed_frames;
+    uint32_t stats_full_scan_frames;
+    uint32_t stats_chunk_evictions;
+    uint32_t stats_chunk_recompositions;
+    uint32_t stats_chunk_compose_steps;
+    uint32_t stats_chunk_compose_tiles;
+    uint32_t stats_chunk_compose_final_syncs;
+    uint32_t stats_chunk_completions;
+    uint64_t stats_working_set_us;
+    uint64_t stats_compose_enqueue_us;
+    uint64_t stats_compose_metadata_inspected;
+    uint64_t stats_compose_tiles;
+    uint64_t stats_compose_sync_us;
+    uint64_t stats_compose_cache_us;
+    uint64_t stats_fallback_us;
+    uint64_t stats_cached_draw_us;
+    uint64_t stats_forward_summary_checks;
+    uint64_t stats_cache_admission_failures;
+    uint64_t stats_mixed_chunk_admissions;
+    uint64_t stats_empty_chunk_rejections;
+    uint32_t stats_frames_with_composition;
+    uint32_t stats_frames_with_final_sync;
+    uint32_t stats_frames_with_completion;
+    uint32_t stats_max_frame_duration_us;
+    uint32_t stats_max_draw_us;
+    uint32_t stats_max_working_set_us;
+    uint32_t stats_max_compose_us;
+    uint32_t stats_max_fallback_us;
+    uint32_t stats_max_cached_draw_us;
+    uint32_t stats_slow_frames;
+    uint8_t slow_frame_report_cooldown;
+    stage_renderer_frame_diagnostics_t frame_diag;
+    int16_t stats_camera_first_x;
+    int16_t stats_camera_last_x;
+    int16_t stats_camera_min_x;
+    int16_t stats_camera_max_x;
+    uint8_t stats_region;
+    bool stats_region_valid;
+    uint32_t diag_chunk_compose_count;
+#endif
+#endif
+    bool initialized;
+} stage_renderer_t;
+
+void stage_renderer_config_default(stage_renderer_config_t *config);
+
+/* Build sorted background metadata from a validated STG0 asset. */
+bool stage_renderer_init(stage_renderer_t *renderer,
+                         const stage_asset_t *asset,
+                         const stage_renderer_config_t *config);
+
+/* Move the world-space camera origin used by the cached background metadata. */
+bool stage_renderer_set_camera(stage_renderer_t *renderer,
+                               int16_t world_x, int16_t world_y);
+
+/* Replace one active bank from a PS1 little-endian BGR555+STP frame. */
+bool stage_renderer_set_active_palette_bank_ps1(stage_renderer_t *renderer,
+                                                uint8_t palette_bank,
+                                                const uint16_t *ps1_words);
+
+/* Queue one side of the PS1 player ordering boundary for the current frame. */
+void stage_renderer_draw_phase(stage_renderer_t *renderer,
+                               stage_render_phase_t phase);
+
+/* Queue the complete background for legacy callers.  The two phases are
+ * emitted consecutively because this entry point has no player insertion
+ * point; gameplay uses stage_renderer_draw_phase() around player rendering. */
+void stage_renderer_draw(stage_renderer_t *renderer);
+
+#if STAGE_RUNTIME_DIAGNOSTICS
+/* Diagnostic-only draw entry point carrying the display lifecycle duration. */
+void stage_renderer_draw_diagnostic(stage_renderer_t *renderer,
+                                    uint32_t frame_duration_us);
+
+void stage_renderer_draw_phase_diagnostic(stage_renderer_t *renderer,
+                                          stage_render_phase_t phase,
+                                          uint32_t frame_duration_us);
+#endif
+
+/* Release cached background metadata and clear the renderer handle. */
+void stage_renderer_shutdown(stage_renderer_t *renderer);
+
+#endif

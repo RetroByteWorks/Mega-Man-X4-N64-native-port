@@ -6,6 +6,64 @@
 #include "fourth_armor_full_frame_assets.h"
 #include "normal_x_ci4_frame0.h"
 #include "render_queue.h"
+#include "stage_camera.h"
+#include "stage_collision.h"
+#include "stage_loader.h"
+#include "stage_renderer.h"
+#include "stage_palette_animator.h"
+#include "stage_searchlight.h"
+
+/* Keep stage loading compiled but inactive until runtime rendering is ready. */
+#ifndef STAGE_LOADING_ENABLED
+#define STAGE_LOADING_ENABLED 0
+#endif
+
+#if STAGE_LOADING_ENABLED && STAGE_SUBSTAGE == 0
+static void stage_draw_st00_sky(void)
+{
+    /*
+     * PS1 func_80026720() emits a direct-color TILE at (0, 0) with a
+     * 320x96 extent and setRGB0(sprt, 8, 0x18, 0x31).  libdragon's
+     * RGBA32/color_t path uses the same 8-bit channel range, so preserve
+     * those direct-color values without routing the sky through stage data
+     * or a palette.
+     */
+    rdpq_mode_push();
+    rdpq_set_mode_fill(RGBA32(8, 0x18, 0x31, 255));
+    rdpq_fill_rectangle(0, 0, 320, 96);
+    rdpq_mode_pop();
+}
+#endif
+
+/*
+ * ST00 stage startup placement.  The stage renderer remains a fixed viewport;
+ * the constants provide the initial visual anchor while the runtime collision
+ * module confirms the same surface from the loaded layer-0 descriptors.
+ * The source checkpoint's X coordinate is treated as the sprite center; the
+ * physics coordinate below remains the existing left edge.
+ */
+#if STAGE_LOADING_ENABLED
+#if STAGE_SUBSTAGE == 1
+/* PS1 ST00_01 checkpoint 0: x=144; level-layer 0x38 floor begins at Y=464. */
+#define ST00_STAGE_VISUAL_PLAYER_WORLD_X 144
+#define ST00_STAGE_PLATFORM_WORLD_Y 464
+#else
+/* PS1 ST00_00 checkpoint 0: x=200; level-layer 0x38 floor begins at Y=448. */
+#define ST00_STAGE_VISUAL_PLAYER_WORLD_X 200
+#define ST00_STAGE_PLATFORM_WORLD_Y 448
+#endif
+/*
+ * The original level layer's flat solid tile begins two pixels above the
+ * shared N64 exclusive sprite-bottom anchor.  This is the same source
+ * probe/artwork bridge established for ST00_00 and keeps the existing physics
+ * bounds and character-specific sprite origins unchanged.
+ */
+#define ST00_STAGE_VISUAL_PLAYER_BOTTOM_WORLD_Y \
+    (ST00_STAGE_PLATFORM_WORLD_Y + 2)
+#else
+/* Character-only prototype mode has no stage viewport to convert through. */
+#define ST00_STAGE_PROTOTYPE_PLAYER_SCREEN_X 120
+#endif
 
 /* Set to 1 only for the isolated bucket-ordering overlay test. */
 #ifndef PLAYER_RENDER_QUEUE_BUCKET_TEST
@@ -271,9 +329,54 @@ typedef struct {
 // display_show presents queued buffers on VI interrupts. Count those VBlanks
 // so walking animation time follows display refreshes instead of loop speed.
 static volatile uint32_t display_vblank_count;
+static volatile uint32_t display_last_vblank_ticks;
 
 static void count_display_vblank(void) {
     display_vblank_count++;
+    display_last_vblank_ticks = TICKS_READ();
+}
+
+#define RENDER_CAMERA_VBLANK_HZ 60u
+#define RENDER_CAMERA_FRACTION_ONE 256u
+#define RENDER_CAMERA_MAX_INTERPOLATED_STEP 16
+
+static uint32_t render_camera_interpolation_fraction(
+    uint32_t simulation_vblank_ticks)
+{
+    const uint32_t vblank_period_ticks =
+        TICKS_PER_SECOND / RENDER_CAMERA_VBLANK_HZ;
+    int32_t elapsed_ticks = TICKS_DISTANCE(simulation_vblank_ticks,
+                                           TICKS_READ());
+
+    if (elapsed_ticks <= 0 || vblank_period_ticks == 0) {
+        return 0;
+    }
+    if ((uint32_t)elapsed_ticks >= vblank_period_ticks) {
+        return RENDER_CAMERA_FRACTION_ONE;
+    }
+    return (uint32_t)(((uint64_t)(uint32_t)elapsed_ticks *
+                       RENDER_CAMERA_FRACTION_ONE) /
+                      vblank_period_ticks);
+}
+
+static int render_camera_interpolate_coordinate(int previous,
+                                                int current,
+                                                uint32_t fraction)
+{
+    int64_t numerator = (int64_t)(current - previous) * fraction;
+
+    if (numerator >= 0) {
+        numerator += RENDER_CAMERA_FRACTION_ONE / 2;
+    } else {
+        numerator -= RENDER_CAMERA_FRACTION_ONE / 2;
+    }
+    return previous + (int)(numerator / RENDER_CAMERA_FRACTION_ONE);
+}
+
+static int render_camera_coordinate_delta(int previous, int current)
+{
+    int delta = current - previous;
+    return delta < 0 ? -delta : delta;
 }
 
 static const NormalXBusterMuzzleOffset *normal_x_buster_muzzle_offset(
@@ -390,7 +493,7 @@ static int spawn_normal_x_projectile(
 
 static void update_normal_x_projectiles(
     NormalXBusterProjectile *projectiles, uint32_t elapsed_vblanks,
-    int player_x_fp, int player_y_fp)
+    int player_x_fp, int player_y_fp, int camera_world_x)
 {
     if (elapsed_vblanks == 0) {
         return;
@@ -451,8 +554,8 @@ static void update_normal_x_projectiles(
                 NORMAL_X_FULL_BUSTER_FRAME_COUNT;
         }
         projectile->x_fp += projectile->velocity_x_fp * (int)elapsed_vblanks;
-        int x = projectile->x_fp / PHYSICS_ONE;
-        if (x + NORMAL_X_BUSTER_FRAME_WIDTH < 0 || x > 320) {
+        int screen_x = projectile->x_fp / PHYSICS_ONE - camera_world_x;
+        if (screen_x + NORMAL_X_BUSTER_FRAME_WIDTH < 0 || screen_x > 320) {
             projectile->active = 0;
         }
     }
@@ -469,7 +572,8 @@ static void draw_normal_x_projectiles(
     sprite_t *const *mid_projectile_frames,
     sprite_t *const *mid_muzzle_frames,
     sprite_t *const *full_projectile_frames,
-    sprite_t *const *full_ring_frames)
+    sprite_t *const *full_ring_frames,
+    int camera_world_x, int camera_world_y)
 {
     for (int i = 0; i < NORMAL_X_PROJECTILE_COUNT; i++) {
         const NormalXBusterProjectile *projectile = &projectiles[i];
@@ -497,8 +601,8 @@ static void draw_normal_x_projectiles(
                         .category = RENDER_QUEUE_CATEGORY_PROJECTILE,
                     },
                     muzzle,
-                    projectile->effect_x_fp / PHYSICS_ONE - 16,
-                    projectile->effect_y_fp / PHYSICS_ONE - 16,
+                    projectile->effect_x_fp / PHYSICS_ONE - camera_world_x - 16,
+                    projectile->effect_y_fp / PHYSICS_ONE - camera_world_y - 16,
                     projectile->facing_left);
             }
         } else if (projectile->effect == NORMAL_X_BUSTER_EFFECT_FULL &&
@@ -521,8 +625,8 @@ static void draw_normal_x_projectiles(
                         .category = RENDER_QUEUE_CATEGORY_PROJECTILE,
                     },
                     ring,
-                    projectile->effect_x_fp / PHYSICS_ONE - 32,
-                    projectile->effect_y_fp / PHYSICS_ONE - 40,
+                    projectile->effect_x_fp / PHYSICS_ONE - camera_world_x - 32,
+                    projectile->effect_y_fp / PHYSICS_ONE - camera_world_y - 40,
                     projectile->facing_left);
             }
         }
@@ -562,8 +666,8 @@ static void draw_normal_x_projectiles(
                 .category = RENDER_QUEUE_CATEGORY_PROJECTILE,
             },
             frame,
-            projectile->x_fp / PHYSICS_ONE,
-            projectile->y_fp / PHYSICS_ONE +
+            projectile->x_fp / PHYSICS_ONE - camera_world_x,
+            projectile->y_fp / PHYSICS_ONE - camera_world_y +
                 NORMAL_X_BUSTER_ART_CENTER_Y - frame_y,
             projectile_flip_x);
     }
@@ -1531,10 +1635,300 @@ static int current_fourth_buster_source_frame(int animation, int step)
     return -1;
 }
 
+#define PLAYER_SIM_MAX_CATCH_UP_TICKS 4u
+
+typedef struct {
+    int *player_x_fp;
+    int *player_y_fp;
+    int *vertical_velocity_fp;
+    int *grounded;
+    AirAnimationState *air_animation;
+    int *air_frame_index;
+    int *air_animation_ticks;
+    int *ground_dash_active;
+    int *ground_dash_direction;
+    int *ground_dash_started_with_direction;
+    DashAnimationState *dash_animation_state;
+    int *dash_animation_step;
+    int *dash_animation_ticks;
+    int *dash_animation_just_started;
+    uint32_t *last_dash_vblank_count;
+    int *ground_dash_velocity_fp;
+    int *ground_dash_ticks;
+} player_simulation_state_t;
+
+typedef struct {
+    int jump_velocity_fp;
+    int gravity_fp;
+    int jump_cut_strength_fp;
+    int max_fall_velocity_fp;
+    int movement_speed;
+    int ground_dash_launch_velocity_fp;
+    int ground_dash_deceleration_fp;
+    int ground_dash_min_velocity_fp;
+    int ground_dash_duration_ticks;
+    int player_width;
+    int player_height;
+    int player_world_max_x;
+    int ground_y_fp;
+} player_simulation_config_t;
+
+typedef struct {
+    Character selected_character;
+    int facing_left;
+    int zero_saber_active;
+    int move_left;
+    int move_right;
+    int moving;
+    int dpad_dash_requested;
+    int dpad_dash_direction;
+    int zero_dpad_dash_requested;
+    int zero_dpad_dash_direction;
+    joypad_buttons_t held;
+    joypad_buttons_t pressed;
+    joypad_buttons_t released;
+    uint32_t vblank_count;
+    stage_camera_t *camera;
+    const stage_asset_t *stage;
+    const stage_collision_bounds_t *collision_bounds;
+    int collision_ready;
+} player_simulation_input_t;
+
+typedef struct {
+    int horizontal_position_changed;
+    int dash_stepped;
+} player_simulation_tick_result_t;
+
+static player_simulation_tick_result_t simulate_player_tick(
+    player_simulation_state_t *state,
+    const player_simulation_config_t *config,
+    const player_simulation_input_t *input)
+{
+    player_simulation_tick_result_t result = { 0, 0 };
+    const int previous_player_x_fp = *state->player_x_fp;
+    const int previous_player_y_fp = *state->player_y_fp;
+    const int zero_saber_movement_locked =
+        input->selected_character == CHARACTER_ZERO && input->zero_saber_active;
+    const int player_world_min_x = input->camera ? input->camera->min_x : 0;
+    int landed = 0;
+
+    if (input->pressed.a && *state->grounded) {
+        *state->vertical_velocity_fp = config->jump_velocity_fp;
+        *state->grounded = 0;
+        *state->air_animation = AIR_ANIMATION_JUMP;
+        *state->air_frame_index = 0;
+        *state->air_animation_ticks = 0;
+    } else if ((input->pressed.z || input->dpad_dash_requested ||
+                input->zero_dpad_dash_requested) && *state->grounded &&
+               !*state->ground_dash_active && !zero_saber_movement_locked) {
+        *state->ground_dash_direction = input->dpad_dash_requested
+            ? input->dpad_dash_direction
+            : input->zero_dpad_dash_requested
+                ? input->zero_dpad_dash_direction
+                : (input->facing_left ? -1 : 1);
+        *state->ground_dash_started_with_direction = input->moving;
+        *state->ground_dash_active = 1;
+        *state->ground_dash_velocity_fp =
+            *state->ground_dash_direction * config->ground_dash_launch_velocity_fp;
+        *state->ground_dash_ticks = config->ground_dash_duration_ticks;
+        *state->dash_animation_state = DASH_ANIMATION_START;
+        *state->dash_animation_step = 0;
+        *state->dash_animation_ticks = 0;
+        *state->dash_animation_just_started = 1;
+        *state->last_dash_vblank_count = input->vblank_count;
+    }
+
+    if (*state->ground_dash_active && !zero_saber_movement_locked) {
+        int hit_screen_edge = 0;
+        result.dash_stepped = 1;
+        *state->player_x_fp += *state->ground_dash_velocity_fp;
+
+        if (*state->player_x_fp < player_world_min_x * PHYSICS_ONE) {
+            *state->player_x_fp = player_world_min_x * PHYSICS_ONE;
+            hit_screen_edge = 1;
+        } else if (*state->player_x_fp >
+                   config->player_world_max_x * PHYSICS_ONE) {
+            *state->player_x_fp = config->player_world_max_x * PHYSICS_ONE;
+            hit_screen_edge = 1;
+        }
+
+        if (*state->ground_dash_direction > 0) {
+            *state->ground_dash_velocity_fp -=
+                config->ground_dash_deceleration_fp;
+            if (*state->ground_dash_velocity_fp <
+                config->ground_dash_min_velocity_fp) {
+                *state->ground_dash_velocity_fp =
+                    config->ground_dash_min_velocity_fp;
+            }
+        } else {
+            *state->ground_dash_velocity_fp +=
+                config->ground_dash_deceleration_fp;
+            if (*state->ground_dash_velocity_fp >
+                -config->ground_dash_min_velocity_fp) {
+                *state->ground_dash_velocity_fp =
+                    -config->ground_dash_min_velocity_fp;
+            }
+        }
+
+        (*state->ground_dash_ticks)--;
+        int dash_direction_held = *state->ground_dash_direction > 0
+            ? input->move_right : input->move_left;
+        int opposite_direction_held = *state->ground_dash_direction > 0
+            ? input->move_left : input->move_right;
+        int direction_released =
+            *state->ground_dash_started_with_direction && !dash_direction_held;
+        int all_dash_inputs_released =
+            !input->move_left && !input->move_right && !input->held.z;
+        if (hit_screen_edge || *state->ground_dash_ticks <= 0 ||
+            direction_released || opposite_direction_held ||
+            all_dash_inputs_released) {
+            *state->ground_dash_active = 0;
+            *state->ground_dash_velocity_fp = 0;
+            *state->dash_animation_state = DASH_ANIMATION_END;
+            *state->dash_animation_step = 0;
+            *state->dash_animation_ticks = 0;
+            *state->dash_animation_just_started = 1;
+            *state->last_dash_vblank_count = input->vblank_count;
+        }
+    } else if (!zero_saber_movement_locked) {
+        if (input->move_left) {
+            *state->player_x_fp -= config->movement_speed * PHYSICS_ONE;
+        }
+        if (input->move_right) {
+            *state->player_x_fp += config->movement_speed * PHYSICS_ONE;
+        }
+
+        if (*state->player_x_fp < player_world_min_x * PHYSICS_ONE) {
+            *state->player_x_fp = player_world_min_x * PHYSICS_ONE;
+        }
+        if (*state->player_x_fp > config->player_world_max_x * PHYSICS_ONE) {
+            *state->player_x_fp = config->player_world_max_x * PHYSICS_ONE;
+        }
+    }
+
+    if (input->collision_ready && input->stage && input->collision_bounds) {
+        int horizontal_delta = *state->player_x_fp / PHYSICS_ONE -
+                               previous_player_x_fp / PHYSICS_ONE;
+        (void)stage_collision_resolve_horizontal(
+            input->stage, state->player_x_fp,
+            *state->player_y_fp / PHYSICS_ONE,
+            config->player_width, config->player_height,
+            input->collision_bounds, horizontal_delta);
+    }
+
+    /* Preserve the original order: camera progression occurs after horizontal
+     * movement/collision and before vertical integration. */
+    if (input->camera) {
+        int player_world_x = *state->player_x_fp / PHYSICS_ONE;
+        stage_camera_update(input->camera,
+                            player_world_x + config->player_width / 2,
+                            *state->player_y_fp / PHYSICS_ONE);
+    }
+
+    if (!*state->grounded) {
+        *state->player_y_fp += *state->vertical_velocity_fp;
+        if ((!input->held.a || input->released.a) &&
+            *state->vertical_velocity_fp < 0) {
+            *state->vertical_velocity_fp += config->jump_cut_strength_fp;
+        }
+        *state->vertical_velocity_fp += config->gravity_fp;
+        if (*state->vertical_velocity_fp > config->max_fall_velocity_fp) {
+            *state->vertical_velocity_fp = config->max_fall_velocity_fp;
+        }
+
+        if (input->collision_ready && input->stage && input->collision_bounds &&
+            *state->vertical_velocity_fp >= 0) {
+            int surface_y;
+            uint8_t surface_attribute;
+            if (stage_collision_find_ground(
+                    input->stage,
+                    *state->player_x_fp / PHYSICS_ONE,
+                    previous_player_y_fp / PHYSICS_ONE,
+                    *state->player_y_fp / PHYSICS_ONE,
+                    config->player_width, config->player_height,
+                    input->collision_bounds, &surface_y,
+                    &surface_attribute)) {
+                *state->player_y_fp =
+                    (surface_y + STAGE_COLLISION_VISUAL_FOOT_OFFSET -
+                     config->player_height) * PHYSICS_ONE;
+                *state->vertical_velocity_fp = 0;
+                *state->grounded = 1;
+                landed = 1;
+                *state->air_animation = AIR_ANIMATION_NONE;
+                (void)surface_attribute;
+            }
+        }
+
+        if (!landed && !input->collision_ready &&
+            *state->player_y_fp >= config->ground_y_fp) {
+            *state->player_y_fp = config->ground_y_fp;
+            *state->vertical_velocity_fp = 0;
+            *state->grounded = 1;
+            *state->air_animation = AIR_ANIMATION_NONE;
+        }
+        if (!*state->grounded && !landed &&
+            *state->air_animation == AIR_ANIMATION_JUMP &&
+            *state->vertical_velocity_fp >= 0) {
+            *state->air_animation = AIR_ANIMATION_FALL;
+            *state->air_frame_index = 0;
+            *state->air_animation_ticks = 0;
+        }
+    }
+
+    if (input->collision_ready && input->stage && input->collision_bounds &&
+        *state->grounded) {
+        int surface_y;
+        uint8_t surface_attribute;
+        if (stage_collision_find_ground(
+                input->stage,
+                *state->player_x_fp / PHYSICS_ONE,
+                *state->player_y_fp / PHYSICS_ONE,
+                *state->player_y_fp / PHYSICS_ONE,
+                config->player_width, config->player_height,
+                input->collision_bounds, &surface_y, &surface_attribute)) {
+            *state->player_y_fp =
+                (surface_y + STAGE_COLLISION_VISUAL_FOOT_OFFSET -
+                 config->player_height) * PHYSICS_ONE;
+            (void)surface_attribute;
+        } else {
+            *state->grounded = 0;
+            *state->vertical_velocity_fp = 0;
+            if (*state->air_animation == AIR_ANIMATION_NONE) {
+                *state->air_animation = AIR_ANIMATION_FALL;
+                *state->air_frame_index = 0;
+                *state->air_animation_ticks = 0;
+            }
+        }
+    }
+
+    if (!*state->grounded && *state->air_animation != AIR_ANIMATION_NONE) {
+        const int *durations = *state->air_animation == AIR_ANIMATION_JUMP
+            ? jump_frame_durations : fall_frame_durations;
+        int frame_count = *state->air_animation == AIR_ANIMATION_JUMP
+            ? JUMP_FRAME_COUNT : FALL_FRAME_COUNT;
+        if (*state->air_frame_index < frame_count - 1) {
+            (*state->air_animation_ticks)++;
+            if (*state->air_animation_ticks >=
+                durations[*state->air_frame_index]) {
+                *state->air_animation_ticks = 0;
+                (*state->air_frame_index)++;
+            }
+        }
+    }
+
+    result.horizontal_position_changed =
+        *state->player_x_fp / PHYSICS_ONE !=
+        previous_player_x_fp / PHYSICS_ONE;
+    return result;
+}
+
 int main(void) {
     // ========================================================================
     // STAGE 2: HARDWARE INIT, ASSET LOADING, AND SHARED FRAME SIZE
     // ========================================================================
+    /* Enable libdragon's emulator debug channel so one-time loader diagnostics
+     * can be captured through Gopher64's ISViewer interface. */
+    debug_init(DEBUG_FEATURE_LOG_EMU);
     display_init(RESOLUTION_320x240, DEPTH_16_BPP, 2,
                  GAMMA_NONE, FILTERS_RESAMPLE);
     register_VI_handler(count_display_vblank);
@@ -1543,6 +1937,50 @@ int main(void) {
     joypad_init();
     dfs_init(DFS_DEFAULT_LOCATION);
     render_queue_init(&player_render_queue, RENDER_QUEUE_FIXED_ORDER, NULL);
+
+#if STAGE_LOADING_ENABLED
+    stage_camera_t st00_camera;
+    stage_camera_init(&st00_camera, STAGE_SUBSTAGE);
+    stage_asset_t st00_stage;
+    stage_renderer_t st00_renderer;
+#if STAGE_SUBSTAGE == 0
+    stage_searchlight_t st00_searchlight;
+    stage_palette_animator_t st00_palette_animator;
+    bool st00_palette_animator_ready = false;
+#endif
+    bool st00_renderer_ready = false;
+    bool st00_collision_ready = false;
+    stage_asset_init(&st00_stage);
+    if (!stage_asset_load(&st00_stage)) {
+        debugf("stage: ST00_%02d_X.stg unavailable; continuing without stage data\n",
+               STAGE_SUBSTAGE);
+    } else {
+        st00_collision_ready = true;
+        stage_renderer_config_t stage_config;
+        stage_renderer_config_default(&stage_config);
+        stage_config.world_x = st00_camera.world_x;
+        stage_config.world_y = st00_camera.world_y;
+        st00_renderer_ready = stage_renderer_init(&st00_renderer,
+                                                  &st00_stage,
+                                                  &stage_config);
+        if (!st00_renderer_ready) {
+            debugf("stage renderer: initialization failed; continuing without background\n");
+        } else {
+#if STAGE_SUBSTAGE == 0
+            stage_searchlight_init(&st00_searchlight);
+            stage_searchlight_set_camera(&st00_searchlight,
+                                         st00_camera.world_x,
+                                         st00_camera.world_y);
+            st00_palette_animator_ready =
+                stage_palette_animator_init(&st00_palette_animator,
+                                            &st00_renderer);
+            if (!st00_palette_animator_ready) {
+                debugf("stage palette anim: unavailable; keeping static palettes\n");
+            }
+#endif
+        }
+    }
+#endif
 
     /* Frame 0 is an isolated idle-only path; failure keeps RGBA32 fallback. */
     normal_x_ci4_frame0_init();
@@ -1967,8 +2405,15 @@ int main(void) {
     // Armor flags start at 0 (normal X).
     FourthArmorFlags armor_flags = { 0, 0, 0, 0 };
 
-    // 8.8 fixed point: 1 pixel = PHYSICS_ONE (256).
-    int player_x_fp = 120 * PHYSICS_ONE;
+    // 8.8 fixed point: 1 pixel = PHYSICS_ONE (256).  In stage mode these
+    // values remain in world space; screen coordinates are derived after the
+    // shared camera has been updated below.
+#if STAGE_LOADING_ENABLED
+    int player_x_fp = (ST00_STAGE_VISUAL_PLAYER_WORLD_X - player_width / 2) *
+                      PHYSICS_ONE;
+#else
+    int player_x_fp = ST00_STAGE_PROTOTYPE_PLAYER_SCREEN_X * PHYSICS_ONE;
+#endif
     int facing_left = 0;
     int ground_dash_active = 0;
     int ground_dash_direction = 1;
@@ -1988,7 +2433,41 @@ int main(void) {
     int zero_dash_tap_ticks = 0;
     int zero_dash_tap_waiting_for_release = 0;
     uint32_t zero_dash_tap_vblank_count = display_vblank_count;
+    /*
+     * The original level-layer attributes mark the selected section's flat
+     * floor tile as solid.  Source X/Fourth and Zero poses each put their last
+     * visible boot row one pixel below their terrain probe; the current N64
+     * canvas/draw convention makes the player bottom one further pixel below
+     * that row.  This remains the startup fallback for character-only builds
+     * or a missing stage asset; stage builds use layer-0 descriptor probes.
+     */
+#if STAGE_LOADING_ENABLED
+    const int st00_platform_screen_y =
+        ST00_STAGE_VISUAL_PLAYER_BOTTOM_WORLD_Y -
+        st00_camera.world_y;
+    const int ground_y_fp =
+        (ST00_STAGE_VISUAL_PLAYER_BOTTOM_WORLD_Y - player_height) * PHYSICS_ONE;
+    debugf("player: ST00_%02d platform_world_y=%d player_bottom_world_y=%d "
+           "screen_bottom=(%d,%d) left=%d ground_top=%d sprite=%dx%d "
+           "collision=%s\n",
+           STAGE_SUBSTAGE,
+           ST00_STAGE_PLATFORM_WORLD_Y,
+           ST00_STAGE_VISUAL_PLAYER_BOTTOM_WORLD_Y,
+           STAGE_CAMERA_FOLLOW_SCREEN_X,
+           st00_platform_screen_y,
+           player_x_fp / PHYSICS_ONE,
+           ground_y_fp / PHYSICS_ONE,
+           player_width, player_height,
+           st00_collision_ready ? "STG0 layer-0 descriptors" : "fallback");
+#else
     const int ground_y_fp = 100 * PHYSICS_ONE;
+#endif
+    const int player_world_max_x =
+#if STAGE_LOADING_ENABLED
+        STAGE_CAMERA_WORLD_WIDTH - player_width;
+#else
+        320 - player_width;
+#endif
     int player_y_fp = ground_y_fp;
     int vertical_velocity_fp = 0;
     int grounded = 1;
@@ -2006,6 +2485,59 @@ int main(void) {
     const int ground_dash_min_velocity_fp = 1056;
     const int ground_dash_duration_ticks = 30;
 
+    player_simulation_config_t simulation_config = {
+        .jump_velocity_fp = jump_velocity_fp,
+        .gravity_fp = gravity_fp,
+        .jump_cut_strength_fp = jump_cut_strength_fp,
+        .max_fall_velocity_fp = max_fall_velocity_fp,
+        .movement_speed = movement_speed,
+        .ground_dash_launch_velocity_fp = ground_dash_launch_velocity_fp,
+        .ground_dash_deceleration_fp = ground_dash_deceleration_fp,
+        .ground_dash_min_velocity_fp = ground_dash_min_velocity_fp,
+        .ground_dash_duration_ticks = ground_dash_duration_ticks,
+        .player_width = player_width,
+        .player_height = player_height,
+        .player_world_max_x = player_world_max_x,
+        .ground_y_fp = ground_y_fp,
+    };
+    player_simulation_state_t simulation_state = {
+        .player_x_fp = &player_x_fp,
+        .player_y_fp = &player_y_fp,
+        .vertical_velocity_fp = &vertical_velocity_fp,
+        .grounded = &grounded,
+        .air_animation = &air_animation,
+        .air_frame_index = &air_frame_index,
+        .air_animation_ticks = &air_animation_ticks,
+        .ground_dash_active = &ground_dash_active,
+        .ground_dash_direction = &ground_dash_direction,
+        .ground_dash_started_with_direction =
+            &ground_dash_started_with_direction,
+        .dash_animation_state = &dash_animation_state,
+        .dash_animation_step = &dash_animation_step,
+        .dash_animation_ticks = &dash_animation_ticks,
+        .dash_animation_just_started = &dash_animation_just_started,
+        .last_dash_vblank_count = &last_dash_vblank_count,
+        .ground_dash_velocity_fp = &ground_dash_velocity_fp,
+        .ground_dash_ticks = &ground_dash_ticks,
+    };
+    uint32_t last_simulation_vblank_ticks = display_last_vblank_ticks;
+    uint32_t last_simulation_vblank = display_vblank_count;
+    uint32_t simulation_tick_debt = 0;
+#if STAGE_LOADING_ENABLED
+    int16_t previous_simulation_camera_x = st00_camera.world_x;
+    int16_t previous_simulation_camera_y = st00_camera.world_y;
+    int16_t current_simulation_camera_x = st00_camera.world_x;
+    int16_t current_simulation_camera_y = st00_camera.world_y;
+    uint8_t simulation_camera_substage = st00_camera.substage;
+    bool camera_interpolation_valid = false;
+#endif
+    joypad_buttons_t pending_simulation_pressed = { 0 };
+    joypad_buttons_t pending_simulation_released = { 0 };
+    int pending_dpad_dash_requested = 0;
+    int pending_dpad_dash_direction = 0;
+    int pending_zero_dpad_dash_requested = 0;
+    int pending_zero_dpad_dash_direction = 0;
+
     while (1) {
         // ====================================================================
         // STAGE 3: INPUT, PHYSICS, SHOOTING, AND ARMOR TOGGLES
@@ -2013,7 +2545,10 @@ int main(void) {
         joypad_poll();
         joypad_buttons_t buttons = joypad_get_buttons_held(JOYPAD_PORT_1);
         joypad_buttons_t pressed = joypad_get_buttons_pressed(JOYPAD_PORT_1);
+        joypad_buttons_t released = joypad_get_buttons_released(JOYPAD_PORT_1);
         joypad_inputs_t inputs = joypad_get_inputs(JOYPAD_PORT_1);
+        pending_simulation_pressed.raw |= pressed.raw;
+        pending_simulation_released.raw |= released.raw;
         uint32_t shoot_input_vblank_count = display_vblank_count;
         uint32_t shoot_input_elapsed_vblanks =
             shoot_input_vblank_count - last_shoot_input_vblank_count;
@@ -2157,6 +2692,15 @@ int main(void) {
             zero_dash_tap_direction = 0;
             zero_dash_tap_ticks = 0;
             zero_dash_tap_waiting_for_release = 0;
+        }
+
+        if (dpad_dash_requested) {
+            pending_dpad_dash_requested = 1;
+            pending_dpad_dash_direction = dpad_dash_direction;
+        }
+        if (zero_dpad_dash_requested) {
+            pending_zero_dpad_dash_requested = 1;
+            pending_zero_dpad_dash_direction = zero_dpad_dash_direction;
         }
 
         // Preserve the original C-Left Normal X <-> Zero toggle. C-Right is
@@ -2390,123 +2934,204 @@ int main(void) {
             last_zero_saber_vblank_count = display_vblank_count;
         }
 
-        if (pressed.a && grounded) {
-            vertical_velocity_fp = jump_velocity_fp;
-            grounded = 0;
-            air_animation = AIR_ANIMATION_JUMP;
-            air_frame_index = 0;
-            air_animation_ticks = 0;
-        } else if ((pressed.z || dpad_dash_requested ||
-                    zero_dpad_dash_requested) && grounded &&
-                   !ground_dash_active &&
-                   !(selected_character == CHARACTER_ZERO &&
-                     zero_saber_active)) {
-            ground_dash_direction = dpad_dash_requested
-                ? dpad_dash_direction
-                : zero_dpad_dash_requested
-                    ? zero_dpad_dash_direction
-                    : (facing_left ? -1 : 1);
-            ground_dash_started_with_direction = moving;
-            ground_dash_active = 1;
-            ground_dash_velocity_fp = ground_dash_direction * ground_dash_launch_velocity_fp;
-            ground_dash_ticks = ground_dash_duration_ticks;
-            dash_animation_state = DASH_ANIMATION_START;
-            dash_animation_step = 0;
-            dash_animation_ticks = 0;
-            dash_animation_just_started = 1;
-            last_dash_vblank_count = display_vblank_count;
+        uint32_t simulation_vblank_count = display_vblank_count;
+        uint32_t simulation_vblank_ticks = display_last_vblank_ticks;
+        uint32_t elapsed_simulation_vblanks =
+            simulation_vblank_count - last_simulation_vblank;
+        last_simulation_vblank = simulation_vblank_count;
+        if (elapsed_simulation_vblanks >
+                PLAYER_SIM_MAX_CATCH_UP_TICKS - simulation_tick_debt) {
+            simulation_tick_debt = PLAYER_SIM_MAX_CATCH_UP_TICKS;
+        } else {
+            simulation_tick_debt += elapsed_simulation_vblanks;
         }
 
-        int previous_player_x_fp = player_x_fp;
-        int dash_stepped_this_tick = 0;
-        int zero_saber_movement_locked =
-            selected_character == CHARACTER_ZERO && zero_saber_active;
-        if (ground_dash_active && !zero_saber_movement_locked) {
-            dash_stepped_this_tick = 1;
-            player_x_fp += ground_dash_velocity_fp;
+        int frame_start_player_x_fp = player_x_fp;
+        int batch_horizontal_position_changed = 0;
+        int batch_dash_stepped = 0;
+        stage_collision_bounds_t collision_bounds;
+        stage_collision_bounds_for_character(selected_character,
+                                              &collision_bounds);
+        uint32_t simulation_ticks = simulation_tick_debt;
 
-            int max_player_x_fp = (320 - player_width) * PHYSICS_ONE;
-            int hit_screen_edge = 0;
-            if (player_x_fp < 0) {
-                player_x_fp = 0;
-                hit_screen_edge = 1;
-            } else if (player_x_fp > max_player_x_fp) {
-                player_x_fp = max_player_x_fp;
-                hit_screen_edge = 1;
-            }
+        for (uint32_t simulation_tick = 0;
+             simulation_tick < simulation_ticks; simulation_tick++) {
+#if STAGE_LOADING_ENABLED
+            int16_t camera_before_tick_x = st00_camera.world_x;
+            int16_t camera_before_tick_y = st00_camera.world_y;
+            uint8_t camera_before_tick_substage = st00_camera.substage;
+#endif
+            player_simulation_input_t simulation_input = {
+                .selected_character = selected_character,
+                .facing_left = facing_left,
+                .zero_saber_active = zero_saber_active,
+                .move_left = move_left,
+                .move_right = move_right,
+                .moving = moving,
+                .dpad_dash_requested = simulation_tick == 0
+                    ? pending_dpad_dash_requested : 0,
+                .dpad_dash_direction = pending_dpad_dash_direction,
+                .zero_dpad_dash_requested = simulation_tick == 0
+                    ? pending_zero_dpad_dash_requested : 0,
+                .zero_dpad_dash_direction = pending_zero_dpad_dash_direction,
+                .held = buttons,
+                .pressed = simulation_tick == 0
+                    ? pending_simulation_pressed : (joypad_buttons_t){ 0 },
+                .released = simulation_tick == 0
+                    ? pending_simulation_released : (joypad_buttons_t){ 0 },
+                .vblank_count = simulation_vblank_count,
+#if STAGE_LOADING_ENABLED
+                .camera = &st00_camera,
+                .stage = &st00_stage,
+                .collision_bounds = &collision_bounds,
+                .collision_ready = st00_collision_ready,
+#else
+                .camera = NULL,
+                .stage = NULL,
+                .collision_bounds = NULL,
+                .collision_ready = 0,
+#endif
+            };
+            player_simulation_tick_result_t tick_result =
+                simulate_player_tick(&simulation_state, &simulation_config,
+                                     &simulation_input);
+            batch_horizontal_position_changed |=
+                tick_result.horizontal_position_changed;
+            batch_dash_stepped |= tick_result.dash_stepped;
 
-            if (ground_dash_direction > 0) {
-                ground_dash_velocity_fp -= ground_dash_deceleration_fp;
-                if (ground_dash_velocity_fp < ground_dash_min_velocity_fp) {
-                    ground_dash_velocity_fp = ground_dash_min_velocity_fp;
-                }
+#if STAGE_LOADING_ENABLED
+            bool camera_transition =
+                !camera_interpolation_valid ||
+                camera_before_tick_substage != st00_camera.substage ||
+                simulation_camera_substage != st00_camera.substage ||
+                render_camera_coordinate_delta(camera_before_tick_x,
+                                               st00_camera.world_x) >
+                    RENDER_CAMERA_MAX_INTERPOLATED_STEP ||
+                render_camera_coordinate_delta(camera_before_tick_y,
+                                               st00_camera.world_y) >
+                    RENDER_CAMERA_MAX_INTERPOLATED_STEP;
+            if (camera_transition) {
+                previous_simulation_camera_x = st00_camera.world_x;
+                previous_simulation_camera_y = st00_camera.world_y;
             } else {
-                ground_dash_velocity_fp += ground_dash_deceleration_fp;
-                if (ground_dash_velocity_fp > -ground_dash_min_velocity_fp) {
-                    ground_dash_velocity_fp = -ground_dash_min_velocity_fp;
+                previous_simulation_camera_x = camera_before_tick_x;
+                previous_simulation_camera_y = camera_before_tick_y;
+            }
+            current_simulation_camera_x = st00_camera.world_x;
+            current_simulation_camera_y = st00_camera.world_y;
+            simulation_camera_substage = st00_camera.substage;
+            camera_interpolation_valid = true;
+#if STAGE_SUBSTAGE == 0
+            if (st00_palette_animator_ready) {
+                stage_palette_animator_update(&st00_palette_animator);
+            }
+#endif
+#endif
+
+            int tick_dash_animation =
+                dash_animation_state != DASH_ANIMATION_NONE ||
+                ground_dash_active || tick_result.dash_stepped;
+            int tick_animation_moving = moving || tick_dash_animation;
+            if (tick_animation_moving != was_moving) {
+                animation_ticks = 0;
+                was_moving = tick_animation_moving;
+            }
+            if (!dash_master && tick_dash_animation && walk_loaded_count > 0) {
+                animation_ticks++;
+                if (animation_ticks >= IDLE_FRAME_TICKS) {
+                    animation_ticks = 0;
+                    walk_frame_index =
+                        (walk_frame_index + 1) % walk_loaded_count;
+                }
+            } else if (!tick_animation_moving && idle_loaded_count > 1) {
+                animation_ticks++;
+                if (animation_ticks >= IDLE_FRAME_TICKS) {
+                    animation_ticks = 0;
+                    idle_frame_index = (idle_frame_index + 1) % idle_loaded_count;
                 }
             }
-
-            ground_dash_ticks--;
-            int dash_direction_held = ground_dash_direction > 0 ? move_right : move_left;
-            int opposite_direction_held = ground_dash_direction > 0 ? move_left : move_right;
-            int direction_released = ground_dash_started_with_direction && !dash_direction_held;
-            int all_dash_inputs_released = !move_left && !move_right && !buttons.z;
-            if (hit_screen_edge || ground_dash_ticks <= 0 || direction_released ||
-                opposite_direction_held || all_dash_inputs_released) {
-                ground_dash_active = 0;
-                ground_dash_velocity_fp = 0;
-                dash_animation_state = DASH_ANIMATION_END;
-                dash_animation_step = 0;
-                dash_animation_ticks = 0;
-                dash_animation_just_started = 1;
-                last_dash_vblank_count = display_vblank_count;
-            }
-        } else if (!zero_saber_movement_locked) {
-            if (move_left) {
-                player_x_fp -= movement_speed * PHYSICS_ONE;
-            }
-            if (move_right) {
-                player_x_fp += movement_speed * PHYSICS_ONE;
-            }
-
-            int max_player_x_fp = (320 - player_width) * PHYSICS_ONE;
-            if (player_x_fp < 0) {
-                player_x_fp = 0;
-            }
-            if (player_x_fp > max_player_x_fp) {
-                player_x_fp = max_player_x_fp;
-            }
         }
-        int player_x = player_x_fp / PHYSICS_ONE;
-        int previous_player_x = previous_player_x_fp / PHYSICS_ONE;
-        int horizontal_position_changed = player_x != previous_player_x;
+        simulation_tick_debt -= simulation_ticks;
+        if (simulation_ticks != 0) {
+            last_simulation_vblank_ticks = simulation_vblank_ticks;
+            pending_simulation_pressed.raw = 0;
+            pending_simulation_released.raw = 0;
+            pending_dpad_dash_requested = 0;
+            pending_dpad_dash_direction = 0;
+            pending_zero_dpad_dash_requested = 0;
+            pending_zero_dpad_dash_direction = 0;
+        }
+
+#if STAGE_LOADING_ENABLED
+        int player_world_x = player_x_fp / PHYSICS_ONE;
+        if (camera_interpolation_valid &&
+            (simulation_camera_substage != st00_camera.substage ||
+             render_camera_coordinate_delta(current_simulation_camera_x,
+                                            st00_camera.world_x) >
+                 RENDER_CAMERA_MAX_INTERPOLATED_STEP ||
+             render_camera_coordinate_delta(current_simulation_camera_y,
+                                            st00_camera.world_y) >
+                 RENDER_CAMERA_MAX_INTERPOLATED_STEP)) {
+            previous_simulation_camera_x = st00_camera.world_x;
+            previous_simulation_camera_y = st00_camera.world_y;
+            current_simulation_camera_x = st00_camera.world_x;
+            current_simulation_camera_y = st00_camera.world_y;
+            simulation_camera_substage = st00_camera.substage;
+            camera_interpolation_valid = false;
+        }
+
+        int render_camera_world_x = st00_camera.world_x;
+        int render_camera_world_y = st00_camera.world_y;
+        if (camera_interpolation_valid) {
+            uint32_t camera_fraction = render_camera_interpolation_fraction(
+                last_simulation_vblank_ticks);
+            render_camera_world_x = render_camera_interpolate_coordinate(
+                previous_simulation_camera_x,
+                current_simulation_camera_x,
+                camera_fraction);
+            render_camera_world_y = render_camera_interpolate_coordinate(
+                previous_simulation_camera_y,
+                current_simulation_camera_y,
+                camera_fraction);
+        }
+        if (st00_renderer_ready &&
+            !stage_renderer_set_camera(&st00_renderer,
+                                       (int16_t)render_camera_world_x,
+                                       (int16_t)render_camera_world_y)) {
+            debugf("stage camera: renderer update failed at origin=(%d,%d)\n",
+                   render_camera_world_x, render_camera_world_y);
+        }
+#if STAGE_SUBSTAGE == 0
+        stage_searchlight_set_camera(&st00_searchlight,
+                                     (int16_t)render_camera_world_x,
+                                     (int16_t)render_camera_world_y);
+#endif
+        int camera_world_x = render_camera_world_x;
+        int camera_world_y = render_camera_world_y;
+#else
+        int player_world_x = player_x_fp / PHYSICS_ONE;
+        int camera_world_x = 0;
+        int camera_world_y = 0;
+#endif
+        int previous_player_world_x = frame_start_player_x_fp / PHYSICS_ONE;
+        int player_x;
+#if STAGE_LOADING_ENABLED
+        player_x = player_world_x - camera_world_x;
+#else
+        player_x = player_world_x;
+#endif
+        int horizontal_position_changed = batch_horizontal_position_changed ||
+            player_world_x != previous_player_world_x;
         int dash_animation = dash_animation_state != DASH_ANIMATION_NONE ||
-                             ground_dash_active || dash_stepped_this_tick;
+                             ground_dash_active || batch_dash_stepped;
         int animation_moving = moving || dash_animation;
-
-        if (!grounded) {
-            player_y_fp += vertical_velocity_fp;
-            if (!buttons.a && vertical_velocity_fp < 0) {
-                vertical_velocity_fp += jump_cut_strength_fp;
-            }
-            vertical_velocity_fp += gravity_fp;
-            if (vertical_velocity_fp > max_fall_velocity_fp) {
-                vertical_velocity_fp = max_fall_velocity_fp;
-            }
-
-            if (player_y_fp >= ground_y_fp) {
-                player_y_fp = ground_y_fp;
-                vertical_velocity_fp = 0;
-                grounded = 1;
-                air_animation = AIR_ANIMATION_NONE;
-            } else if (air_animation == AIR_ANIMATION_JUMP && vertical_velocity_fp >= 0) {
-                air_animation = AIR_ANIMATION_FALL;
-                air_frame_index = 0;
-                air_animation_ticks = 0;
-            }
-        }
-        int player_y = player_y_fp / PHYSICS_ONE;
+        int player_world_y = player_y_fp / PHYSICS_ONE;
+        int player_y;
+#if STAGE_LOADING_ENABLED
+        player_y = player_world_y - camera_world_y;
+#else
+        player_y = player_world_y;
+#endif
 
         uint32_t projectile_vblank_count = display_vblank_count;
         uint32_t projectile_elapsed_vblanks =
@@ -2515,7 +3140,7 @@ int main(void) {
         if (selected_character == CHARACTER_NORMAL_X) {
             update_normal_x_projectiles(
                 normal_x_projectiles, projectile_elapsed_vblanks,
-                player_x_fp, player_y_fp);
+                player_x_fp, player_y_fp, camera_world_x);
         } else {
             for (int i = 0; i < NORMAL_X_PROJECTILE_COUNT; i++) {
                 normal_x_projectiles[i].active = 0;
@@ -2769,25 +3394,6 @@ int main(void) {
             zero_was_grounded = grounded;
         }
 
-        if (!grounded && air_animation != AIR_ANIMATION_NONE) {
-            const int *durations = air_animation == AIR_ANIMATION_JUMP
-                ? jump_frame_durations : fall_frame_durations;
-            int frame_count = air_animation == AIR_ANIMATION_JUMP
-                ? JUMP_FRAME_COUNT : FALL_FRAME_COUNT;
-            if (air_frame_index < frame_count - 1) {
-                air_animation_ticks++;
-                if (air_animation_ticks >= durations[air_frame_index]) {
-                    air_animation_ticks = 0;
-                    air_frame_index++;
-                }
-            }
-        }
-
-        if (animation_moving != was_moving) {
-            animation_ticks = 0;
-            was_moving = animation_moving;
-        }
-
         int walking_state = grounded && moving && horizontal_position_changed &&
                             !dash_animation;
         int entering_walking_state = walking_state && !was_walking_state;
@@ -2797,19 +3403,6 @@ int main(void) {
             walk_animation_ticks = 0;
         }
 
-        if (!dash_master && dash_animation && walk_loaded_count > 0) {
-            animation_ticks++;
-            if (animation_ticks >= IDLE_FRAME_TICKS) {
-                animation_ticks = 0;
-                walk_frame_index = (walk_frame_index + 1) % walk_loaded_count;
-            }
-        } else if (!animation_moving && idle_loaded_count > 1) {
-            animation_ticks++;
-            if (animation_ticks >= IDLE_FRAME_TICKS) {
-                animation_ticks = 0;
-                idle_frame_index = (idle_frame_index + 1) % idle_loaded_count;
-            }
-        }
         was_walking_state = walking_state;
 
         if (dash_animation_state != DASH_ANIMATION_NONE) {
@@ -2857,7 +3450,7 @@ int main(void) {
             }
         }
         dash_animation = dash_animation_state != DASH_ANIMATION_NONE ||
-                        ground_dash_active || dash_stepped_this_tick;
+                        ground_dash_active || batch_dash_stepped;
 
         if (selected_character == CHARACTER_FOURTH_ARMOR && fourth_armor_master) {
             FourthArmorAnimation next_animation;
@@ -2978,7 +3571,7 @@ int main(void) {
             shoot_pose_ticks = 0;
             shoot_just_started = 0;
         }
-        
+
         if (shoot_active) {
             uint32_t vblank_count = display_vblank_count;
 
@@ -3118,7 +3711,13 @@ int main(void) {
             fourth_buster_shoot_pose_ticks = 0;
         }
         surface_t *disp = display_get();
-        
+#if STAGE_RUNTIME_DIAGNOSTICS && STAGE_LOADING_ENABLED
+        /* libdragon measures time since the last complete display frame.
+         * This is sampled once per frame, immediately after display_get(). */
+        uint32_t frame_duration_us = (uint32_t)(
+            display_get_delta_time() * 1000000.0f + 0.5f);
+#endif
+
         // Normal X walking animation: 2 startup poses, then 14-pose loop.
         // The dedicated moving-shot state owns its own timing below.
         if (walking_state && !normal_x_walk_shoot_active) {
@@ -3255,6 +3854,25 @@ int main(void) {
         } else {
             rdpq_clear((color_t){0, 0, 0, 0});
         }
+
+#if STAGE_LOADING_ENABLED
+        if (st00_renderer_ready) {
+#if STAGE_SUBSTAGE == 0
+            stage_draw_st00_sky();
+#endif
+#if STAGE_RUNTIME_DIAGNOSTICS
+            stage_renderer_draw_phase_diagnostic(
+                &st00_renderer, STAGE_RENDER_PHASE_PRE_PLAYER,
+                0);
+#else
+            stage_renderer_draw_phase(
+                &st00_renderer, STAGE_RENDER_PHASE_PRE_PLAYER);
+#endif
+#if STAGE_SUBSTAGE == 0
+            stage_searchlight_draw(&st00_searchlight);
+#endif
+        }
+#endif
         render_queue_reset(&player_render_queue);
 
 #if FOURTH_ARMOR_COMPONENT_DIAGNOSTIC_MODE
@@ -3572,7 +4190,7 @@ int main(void) {
                 : fourth_full_frame->origin_x;
             int draw_x = player_x + player_width / 2 - origin_x;
             int draw_y = player_y + player_height -
-                         fourth_full_frame->origin_y;
+                         fourth_full_frame->foot_anchor_y;
             SpriteRect full_frame_rect = {
                 0, 0, fourth_full_frame->width, fourth_full_frame->height,
             };
@@ -3863,10 +4481,24 @@ int main(void) {
                 normal_x_mid_projectile_frames,
                 normal_x_mid_muzzle_frames,
                 normal_x_full_projectile_frames,
-                normal_x_full_ring_frames);
+                normal_x_full_ring_frames,
+                camera_world_x, camera_world_y);
         }
 
         render_queue_flush(&player_render_queue, emit_player_render_item, NULL);
+
+#if STAGE_LOADING_ENABLED
+        if (st00_renderer_ready) {
+#if STAGE_RUNTIME_DIAGNOSTICS
+            stage_renderer_draw_phase_diagnostic(
+                &st00_renderer, STAGE_RENDER_PHASE_POST_PLAYER,
+                frame_duration_us);
+#else
+            stage_renderer_draw_phase(
+                &st00_renderer, STAGE_RENDER_PHASE_POST_PLAYER);
+#endif
+        }
+#endif
 
 #if FOURTH_ARMOR_COMPONENT_DIAGNOSTIC_MODE
         if (fourth_component_diagnostic_active) {
