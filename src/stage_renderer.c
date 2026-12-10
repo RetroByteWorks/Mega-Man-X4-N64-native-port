@@ -50,6 +50,37 @@ struct stage_tile_metadata_s {
     uint32_t sequence;
 };
 
+#if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
+
+#define STAGE_GLASS_SPAN_CACHE_MAX_SPANS 128u
+
+typedef struct {
+    uint8_t x0;
+    uint8_t x1;
+} stage_glass_span_t;
+
+struct stage_glass_span_cache_entry_s {
+    uint8_t page;
+    uint8_t u;
+    uint8_t v;
+    uint16_t span_count;
+    uint16_t row_offsets[17];
+    uint8_t indices[16 * 16];
+    stage_glass_span_t spans[STAGE_GLASS_SPAN_CACHE_MAX_SPANS];
+};
+
+typedef struct {
+    uint32_t tiles;
+    uint32_t pixels;
+    uint32_t spans;
+    uint32_t batches;
+    uint32_t rdp_wait_us;
+    uint32_t cache_sync_us;
+    uint32_t cpu_us;
+} stage_glass_span_metrics_t;
+
+#endif
+
 /* The section stores ten values in the original table order:
  * [object0, object1, object2, object3,
  *  layer0-back, layer0-front, layer1-back, layer1-front,
@@ -125,6 +156,133 @@ static void sort_draw_ops(stage_tile_metadata_t *ops, uint32_t count)
         ops[insert] = current;
     }
 }
+
+#if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
+
+static stage_glass_span_cache_entry_t *stage_glass_span_find(
+    stage_renderer_t *renderer, uint8_t page, uint8_t u, uint8_t v)
+{
+    for (uint16_t index = 0; index < renderer->glass_span_cache_count;
+         index++) {
+        stage_glass_span_cache_entry_t *entry =
+            &renderer->glass_span_cache[index];
+        if (entry->page == page && entry->u == u && entry->v == v) {
+            return entry;
+        }
+    }
+    return NULL;
+}
+
+static bool stage_glass_span_build_entry(const stage_asset_t *asset,
+                                         stage_glass_span_cache_entry_t *entry)
+{
+    const uint8_t *page_data = stage_asset_texture_page(asset, entry->page);
+
+    if (!page_data) {
+        return false;
+    }
+
+    entry->span_count = 0;
+    for (uint32_t y = 0; y < 16; y++) {
+        entry->row_offsets[y] = entry->span_count;
+        for (uint32_t x = 0; x < 16; x++) {
+            uint8_t packed = page_data[(entry->v + y) * 128u +
+                                       (entry->u + x) / 2u];
+            uint8_t index = (x & 1u) == 0
+                ? (uint8_t)(packed >> 4) : (uint8_t)(packed & 0x0Fu);
+            entry->indices[y * 16u + x] = index;
+        }
+
+        uint32_t x = 0;
+        while (x < 16) {
+            while (x < 16 && entry->indices[y * 16u + x] == 0) {
+                x++;
+            }
+            if (x == 16) {
+                break;
+            }
+            uint32_t x0 = x;
+            while (x < 16 && entry->indices[y * 16u + x] != 0) {
+                x++;
+            }
+            if (entry->span_count >= STAGE_GLASS_SPAN_CACHE_MAX_SPANS) {
+                return false;
+            }
+            entry->spans[entry->span_count++] = (stage_glass_span_t){
+                .x0 = (uint8_t)x0,
+                .x1 = (uint8_t)x,
+            };
+        }
+    }
+    entry->row_offsets[16] = entry->span_count;
+    return true;
+}
+
+static bool stage_glass_span_cache_build(stage_renderer_t *renderer)
+{
+    uint16_t unique_count;
+    uint32_t setup_start = TICKS_READ();
+
+    /* Use the tile count as a temporary upper bound while collecting unique
+     * (page,u,v) keys, then shrink the allocation before building masks. */
+    renderer->glass_span_cache = calloc(
+        renderer->cached_tile_count, sizeof(*renderer->glass_span_cache));
+    if (renderer->cached_tile_count != 0 && !renderer->glass_span_cache) {
+        return false;
+    }
+    renderer->glass_span_cache_count = 0;
+    for (uint32_t index = 0; index < renderer->cached_tile_count; index++) {
+        const stage_tile_metadata_t *tile = &renderer->cached_tiles[index];
+        if (!tile->semitransparent || stage_glass_span_find(
+                renderer, tile->page, tile->u, tile->v)) {
+            continue;
+        }
+        stage_glass_span_cache_entry_t *entry = &renderer->glass_span_cache[
+            renderer->glass_span_cache_count++];
+        entry->page = tile->page;
+        entry->u = tile->u;
+        entry->v = tile->v;
+    }
+
+    unique_count = renderer->glass_span_cache_count;
+    if (unique_count != 0) {
+        stage_glass_span_cache_entry_t *shrunk = realloc(
+            renderer->glass_span_cache,
+            unique_count * sizeof(*renderer->glass_span_cache));
+        if (!shrunk) {
+            free(renderer->glass_span_cache);
+            renderer->glass_span_cache = NULL;
+            renderer->glass_span_cache_count = 0;
+            return false;
+        }
+        renderer->glass_span_cache = shrunk;
+    }
+
+    for (uint16_t index = 0; index < unique_count; index++) {
+        stage_glass_span_cache_entry_t *entry =
+            &renderer->glass_span_cache[index];
+        if (!stage_glass_span_build_entry(renderer->asset, entry)) {
+            free(renderer->glass_span_cache);
+            renderer->glass_span_cache = NULL;
+            renderer->glass_span_cache_count = 0;
+            return false;
+        }
+    }
+
+    debugf("stage glass span CPU: setup_us=%u source_rects=%u\n",
+           (unsigned)TICKS_TO_US(TICKS_DISTANCE(setup_start, TICKS_READ())),
+           (unsigned)renderer->glass_span_cache_count);
+    return true;
+}
+
+static void stage_glass_span_cache_shutdown(stage_renderer_t *renderer)
+{
+    free(renderer->glass_span_cache);
+    renderer->glass_span_cache = NULL;
+    renderer->glass_span_cache_count = 0;
+}
+
+#endif
 
 static bool collect_stage_tile_metadata(stage_renderer_t *renderer,
                                         stage_tile_metadata_t *tiles,
@@ -696,6 +854,20 @@ static void stage_rebind_ci4_palette(uint8_t palette_slot)
     });
 }
 
+/* ST00_00 background tiles use the PS1 tile-entry 0x4000 bit to enable
+ * primitive semitransparency.  The stage's PS1 tpage mode is abr=1, which is
+ * the additive blender.  Keep indexed transparency active in both states:
+ * palette index zero must still fail alpha compare. */
+static void stage_set_indexed_blend_state(bool additive)
+{
+    rdpq_set_mode_standard();
+    rdpq_mode_tlut(TLUT_RGBA16);
+    rdpq_mode_alphacompare(1);
+    if (additive) {
+        rdpq_mode_blender(RDPQ_BLENDER_ADDITIVE);
+    }
+}
+
 static void stage_report_tlut_fallback(stage_draw_stats_t *stats,
                                        stage_tlut_fallback_reason_t reason)
 {
@@ -766,6 +938,10 @@ static bool build_stage_chunk_summaries(stage_renderer_t *renderer)
             }
             if (renderer->chunk_summaries[summary_index].has_post_player_tiles) {
                 debugf("stage chunk cache: fallback post-player geometry chunk=(%u,%u)\n",
+                       (unsigned)chunk_x, (unsigned)chunk_y);
+            }
+            if (renderer->chunk_summaries[summary_index].semitransparent_count != 0) {
+                debugf("stage chunk cache: fallback semitransparent chunk=(%u,%u)\n",
                        (unsigned)chunk_x, (unsigned)chunk_y);
             }
         }
@@ -955,12 +1131,12 @@ static bool stage_chunk_validate_cacheable(stage_renderer_t *renderer,
     summary = &renderer->chunk_summaries[summary_index];
     record->tile_count = summary->tile_count;
     record->semitransparent_count = summary->semitransparent_count;
-    if (summary->animated_palette || summary->has_post_player_tiles) {
+    if (summary->animated_palette || summary->has_post_player_tiles ||
+        summary->semitransparent_count != 0) {
         return false;
     }
-    /* The current N64 fallback path uses alpha compare for both tile classes;
-     * the semitransparent metadata flag does not select a blend mode.  Mixed
-     * chunks are therefore cacheable without changing the current output. */
+    /* Framebuffer-dependent PS1 additive blending cannot be baked into an
+     * RGBA16 surface.  Keep these chunks in the indexed fallback path. */
     return record->tile_count != 0;
 }
 
@@ -1352,6 +1528,7 @@ static uint32_t draw_stage_tiles(stage_renderer_t *renderer,
     uint32_t resident_u = 0;
     uint32_t resident_v = 0;
     bool resident_source_valid = false;
+    bool additive_blender_enabled = false;
     const bool indexed_visibility = viewport_clip && !chunk_only_record
         ? prepare_visible_candidates(renderer) : false;
     const uint32_t iteration_count = indexed_visibility
@@ -1473,11 +1650,18 @@ static uint32_t draw_stage_tiles(stage_renderer_t *renderer,
             stats->palette_rebindings++;
 #endif
         }
+        if (tile->semitransparent != additive_blender_enabled) {
+            stage_set_indexed_blend_state(tile->semitransparent);
+            additive_blender_enabled = tile->semitransparent;
+        }
         rdpq_texture_rectangle(TILE0, screen_x, screen_y,
                                screen_x + 16, screen_y + 16,
                                (int)u, (int)v);
         stats->draw_commands++;
         tiles_drawn++;
+    }
+    if (additive_blender_enabled) {
+        stage_set_indexed_blend_state(false);
     }
 #if STAGE_RUNTIME_DIAGNOSTICS
     stats->pass_us = TICKS_TO_US(TICKS_DISTANCE(pass_start, TICKS_READ()));
@@ -2153,6 +2337,16 @@ bool stage_renderer_init(stage_renderer_t *renderer,
         debugf("stage renderer: spatial visibility index unavailable; using full scans\n");
     }
 
+#if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
+    if (!stage_glass_span_cache_build(renderer)) {
+        debugf("stage glass span CPU: source span cache unavailable\n");
+        release_spatial_visibility_index(renderer);
+        free(renderer->cached_tiles);
+        renderer->cached_tiles = NULL;
+        return false;
+    }
+#endif
+
 #if STAGE_CHUNK_CACHE_EXPERIMENTAL && STAGE_SUBSTAGE == 0
     if (!build_stage_chunk_summaries(renderer)) {
         debugf("stage chunk cache: chunk summaries unavailable; using reference renderer\n");
@@ -2181,7 +2375,7 @@ bool stage_renderer_init(stage_renderer_t *renderer,
            (unsigned)renderer->used_palette_count,
            (unsigned)renderer->invalid_reference_count,
            (unsigned)renderer->semitransparent_tile_count);
-    debugf("stage renderer: CI4 high-nibble, palette index 0 alpha-compare transparent; STP and semitrans flags preserved for later blending\n");
+    debugf("stage renderer: CI4 high-nibble, palette index 0 alpha-compare transparent; 0x4000 tiles use indexed abr=1 additive blending\n");
     return true;
 }
 
@@ -2227,6 +2421,9 @@ bool stage_renderer_set_active_palette_bank_ps1(stage_renderer_t *renderer,
     return true;
 }
 
+#if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
+__attribute__((unused))
+#endif
 static void stage_renderer_draw_internal(stage_renderer_t *renderer,
                                          stage_render_phase_t phase,
                                          uint32_t frame_duration_us)
@@ -2255,6 +2452,7 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
     uint32_t resident_u = 0;
     uint32_t resident_v = 0;
     bool resident_source_valid = false;
+    bool additive_blender_enabled = false;
     uint32_t visible_count = 0;
     uint32_t semitransparent_count = 0;
     uint32_t palette_count = 0;
@@ -2353,9 +2551,17 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
             palette_stats.palette_rebindings++;
 #endif
         }
+        if (tile->semitransparent != additive_blender_enabled) {
+            stage_set_indexed_blend_state(tile->semitransparent);
+            additive_blender_enabled = tile->semitransparent;
+        }
         rdpq_texture_rectangle(TILE0, screen_x, screen_y,
                                screen_x + 16, screen_y + 16,
                                (int)u, (int)v);
+    }
+
+    if (additive_blender_enabled) {
+        stage_set_indexed_blend_state(false);
     }
 
     renderer->visible_tile_count = (uint16_t)visible_count;
@@ -2479,10 +2685,387 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
 }
 #endif
 
+#if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
+
+typedef struct {
+    int last_palette_bank;
+    uint32_t resident_page;
+    uint32_t resident_u;
+    uint32_t resident_v;
+    bool resident_source_valid;
+} stage_glass_span_rdp_state_t;
+
+static void stage_glass_span_rdp_reset(
+    stage_glass_span_rdp_state_t *state)
+{
+    stage_set_indexed_blend_state(false);
+    state->last_palette_bank = -1;
+    state->resident_page = 0;
+    state->resident_u = 0;
+    state->resident_v = 0;
+    state->resident_source_valid = false;
+}
+
+static bool stage_glass_span_emit_opaque_tile(
+    stage_renderer_t *renderer, const stage_tile_metadata_t *tile,
+    int screen_x, int screen_y, stage_glass_span_rdp_state_t *state)
+{
+    const stage_asset_t *asset = renderer->asset;
+    const uint8_t *page_data = stage_asset_texture_page(asset, tile->page);
+    surface_t page_surface;
+
+    if (!page_data || tile->palette_bank >= asset->palette_bank_count) {
+        return false;
+    }
+
+    if (state->last_palette_bank != tile->palette_bank) {
+        rdpq_tex_upload_tlut((uint16_t *)renderer->tlut_banks[
+                                  tile->palette_bank], 0, 16);
+        state->last_palette_bank = tile->palette_bank;
+    }
+
+    page_surface = surface_make((void *)page_data, FMT_CI4,
+                                 STG0_TEXTURE_PAGE_WIDTH,
+                                 STG0_TEXTURE_PAGE_HEIGHT,
+                                 STG0_TEXTURE_PAGE_WIDTH / 2u);
+    if (!state->resident_source_valid ||
+        state->resident_page != tile->page ||
+        state->resident_u != tile->u || state->resident_v != tile->v) {
+        rdpq_tex_upload_sub(TILE0, &page_surface, &(rdpq_texparms_t){
+            .palette = 0,
+        }, tile->u, tile->v, tile->u + 16, tile->v + 16);
+        state->resident_page = tile->page;
+        state->resident_u = tile->u;
+        state->resident_v = tile->v;
+        state->resident_source_valid = true;
+    }
+
+    rdpq_texture_rectangle(TILE0, screen_x, screen_y,
+                           screen_x + 16, screen_y + 16,
+                           tile->u, tile->v);
+    return true;
+}
+
+static uint16_t stage_glass_span_blend_pixel(uint16_t destination,
+                                             uint16_t foreground,
+                                             bool semitransparent,
+                                             bool stp)
+{
+    const uint8_t destination_red = (uint8_t)((destination >> 11) & 0x1F);
+    const uint8_t destination_green = (uint8_t)((destination >> 6) & 0x1F);
+    const uint8_t destination_blue = (uint8_t)((destination >> 1) & 0x1F);
+    const uint8_t foreground_red = (uint8_t)((foreground >> 11) & 0x1F);
+    const uint8_t foreground_green = (uint8_t)((foreground >> 6) & 0x1F);
+    const uint8_t foreground_blue = (uint8_t)((foreground >> 1) & 0x1F);
+    const uint8_t red = semitransparent && stp
+        ? (destination_red + foreground_red > 31
+            ? 31 : destination_red + foreground_red)
+        : foreground_red;
+    const uint8_t green = semitransparent && stp
+        ? (destination_green + foreground_green > 31
+            ? 31 : destination_green + foreground_green)
+        : foreground_green;
+    const uint8_t blue = semitransparent && stp
+        ? (destination_blue + foreground_blue > 31
+            ? 31 : destination_blue + foreground_blue)
+        : foreground_blue;
+
+    return (uint16_t)((red << 11) | (green << 6) | (blue << 1) |
+                      (destination & 1));
+}
+
+static uint32_t stage_glass_span_sync_rows(
+    const surface_t *target, const uint16_t *row_min,
+    const uint16_t *row_max, bool invalidate)
+{
+    uint32_t bytes = 0;
+    for (uint32_t y = 0; y < STAGE_RENDERER_VIEWPORT_HEIGHT; y++) {
+        if (row_min[y] >= row_max[y]) {
+            continue;
+        }
+        uintptr_t row_start = (uintptr_t)target->buffer +
+            y * target->stride + row_min[y] * 2u;
+        uintptr_t row_end = (uintptr_t)target->buffer +
+            y * target->stride + row_max[y] * 2u;
+        uintptr_t aligned_start = row_start & ~(uintptr_t)15u;
+        uintptr_t aligned_end = (row_end + 15u) & ~(uintptr_t)15u;
+        unsigned long length = (unsigned long)(aligned_end - aligned_start);
+
+        if (invalidate) {
+            data_cache_hit_invalidate((volatile void *)aligned_start, length);
+        } else {
+            data_cache_hit_writeback((volatile void *)aligned_start, length);
+        }
+        bytes += (uint32_t)length;
+    }
+    return bytes;
+}
+
+static bool stage_glass_span_cpu_batch(
+    stage_renderer_t *renderer, const surface_t *target,
+    stage_render_phase_t phase, bool indexed_visibility,
+    uint32_t iteration_start, uint32_t iteration_end,
+    stage_glass_span_metrics_t *metrics)
+{
+    uint16_t row_min[STAGE_RENDERER_VIEWPORT_HEIGHT];
+    uint16_t row_max[STAGE_RENDERER_VIEWPORT_HEIGHT];
+    volatile uint16_t *framebuffer = (volatile uint16_t *)target->buffer;
+    const uint32_t stride_pixels = target->stride / 2u;
+
+    for (uint32_t y = 0; y < STAGE_RENDERER_VIEWPORT_HEIGHT; y++) {
+        row_min[y] = STAGE_RENDERER_VIEWPORT_WIDTH;
+        row_max[y] = 0;
+    }
+
+    for (uint32_t iteration = iteration_start;
+         iteration < iteration_end; iteration++) {
+        uint32_t index = indexed_visibility
+            ? renderer->visible_candidates[iteration] : iteration;
+        const stage_tile_metadata_t *tile = &renderer->cached_tiles[index];
+        stage_glass_span_cache_entry_t *entry;
+        int screen_x;
+        int screen_y;
+
+        if (tile->render_phase != phase || !tile->semitransparent ||
+            !tile_screen_position(renderer, tile, &screen_x, &screen_y)) {
+            continue;
+        }
+        entry = stage_glass_span_find(renderer, tile->page, tile->u, tile->v);
+        if (!entry) {
+            debugf("stage glass span CPU: missing source cache entry\n");
+            return false;
+        }
+        metrics->tiles++;
+
+        for (uint32_t y = 0; y < 16; y++) {
+            int destination_y = screen_y + (int)y;
+            if (destination_y < 0 ||
+                destination_y >= STAGE_RENDERER_VIEWPORT_HEIGHT) {
+                continue;
+            }
+            for (uint16_t span_index = entry->row_offsets[y];
+                 span_index < entry->row_offsets[y + 1u]; span_index++) {
+                const stage_glass_span_t *span = &entry->spans[span_index];
+                int x0 = screen_x + span->x0;
+                int x1 = screen_x + span->x1;
+                if (x0 < 0) x0 = 0;
+                if (x1 > STAGE_RENDERER_VIEWPORT_WIDTH) {
+                    x1 = STAGE_RENDERER_VIEWPORT_WIDTH;
+                }
+                if (x0 >= x1) {
+                    continue;
+                }
+                if ((uint16_t)x0 < row_min[destination_y]) {
+                    row_min[destination_y] = (uint16_t)x0;
+                }
+                if ((uint16_t)x1 > row_max[destination_y]) {
+                    row_max[destination_y] = (uint16_t)x1;
+                }
+                metrics->spans++;
+                metrics->pixels += (uint32_t)(x1 - x0);
+            }
+        }
+    }
+
+    if (metrics->pixels == 0) {
+        return true;
+    }
+
+    uint32_t invalidate_start = TICKS_READ();
+    stage_glass_span_sync_rows(target, row_min, row_max, true);
+    uint32_t invalidate_end = TICKS_READ();
+    uint32_t cpu_start = TICKS_READ();
+
+    for (uint32_t iteration = iteration_start;
+         iteration < iteration_end; iteration++) {
+        uint32_t index = indexed_visibility
+            ? renderer->visible_candidates[iteration] : iteration;
+        const stage_tile_metadata_t *tile = &renderer->cached_tiles[index];
+        stage_glass_span_cache_entry_t *entry;
+        int screen_x;
+        int screen_y;
+
+        if (tile->render_phase != phase || !tile->semitransparent ||
+            !tile_screen_position(renderer, tile, &screen_x, &screen_y)) {
+            continue;
+        }
+        entry = stage_glass_span_find(renderer, tile->page, tile->u, tile->v);
+        const uint16_t *palette = renderer->tlut_banks[tile->palette_bank];
+
+        for (uint32_t y = 0; y < 16; y++) {
+            int destination_y = screen_y + (int)y;
+            if (destination_y < 0 ||
+                destination_y >= STAGE_RENDERER_VIEWPORT_HEIGHT) {
+                continue;
+            }
+            for (uint16_t span_index = entry->row_offsets[y];
+                 span_index < entry->row_offsets[y + 1u]; span_index++) {
+                const stage_glass_span_t *span = &entry->spans[span_index];
+                int source_x0 = span->x0;
+                int source_x1 = span->x1;
+                int destination_x0 = screen_x + source_x0;
+                int destination_x1 = screen_x + source_x1;
+                if (destination_x0 < 0) {
+                    source_x0 -= destination_x0;
+                    destination_x0 = 0;
+                }
+                if (destination_x1 > STAGE_RENDERER_VIEWPORT_WIDTH) {
+                    source_x1 -= destination_x1 - STAGE_RENDERER_VIEWPORT_WIDTH;
+                    destination_x1 = STAGE_RENDERER_VIEWPORT_WIDTH;
+                }
+                for (int destination_x = destination_x0;
+                     destination_x < destination_x1; destination_x++) {
+                    uint8_t source_index = entry->indices[
+                        y * 16u + (uint32_t)(source_x0 +
+                                             destination_x - destination_x0)];
+                    uint16_t ps1_word = stage_asset_palette_word(
+                        renderer->asset, tile->palette_bank, source_index);
+                    uint16_t destination = framebuffer[
+                        destination_y * stride_pixels + destination_x];
+                    framebuffer[destination_y * stride_pixels + destination_x] =
+                        stage_glass_span_blend_pixel(
+                            destination, palette[source_index],
+                            tile->semitransparent,
+                            (ps1_word & 0x8000u) != 0);
+                }
+            }
+        }
+    }
+
+    uint32_t cpu_end = TICKS_READ();
+    uint32_t writeback_start = TICKS_READ();
+    stage_glass_span_sync_rows(target, row_min, row_max, false);
+    uint32_t writeback_end = TICKS_READ();
+    metrics->cpu_us += TICKS_TO_US(TICKS_DISTANCE(cpu_start, cpu_end));
+    metrics->cache_sync_us += TICKS_TO_US(
+        TICKS_DISTANCE(invalidate_start, invalidate_end) +
+        TICKS_DISTANCE(writeback_start, writeback_end));
+    return true;
+}
+
+static const stage_tile_metadata_t *stage_glass_span_candidate(
+    stage_renderer_t *renderer, bool indexed_visibility, uint32_t iteration)
+{
+    uint32_t index = indexed_visibility
+        ? renderer->visible_candidates[iteration] : iteration;
+    return &renderer->cached_tiles[index];
+}
+
+static bool stage_glass_span_tile_visible(const stage_renderer_t *renderer,
+                                          const stage_tile_metadata_t *tile)
+{
+    int screen_x;
+    int screen_y;
+    return tile_screen_position(renderer, tile, &screen_x, &screen_y);
+}
+
+static void stage_renderer_draw_phase_span_cpu_diagnostic(
+    stage_renderer_t *renderer, stage_render_phase_t phase)
+{
+    const surface_t *target = rdpq_get_attached();
+    stage_glass_span_rdp_state_t rdp_state;
+    stage_glass_span_metrics_t metrics = { 0 };
+    const bool indexed_visibility = prepare_visible_candidates(renderer);
+    const uint32_t iteration_count = indexed_visibility
+        ? renderer->visible_candidate_count : renderer->cached_tile_count;
+    uint32_t phase_start;
+
+    if (!rdpq_is_attached() || !target ||
+        surface_get_format(target) != FMT_RGBA16) {
+        debugf("stage glass span CPU: active RGBA16 attachment unavailable; "
+               "diagnostic stopped\n");
+        return;
+    }
+
+    /* Cached RGBA16 strips are intentionally bypassed here. They cannot be
+     * interleaved with CPU read-modify-write batches without changing the
+     * preserved tile ordering. */
+    stage_glass_span_rdp_reset(&rdp_state);
+    phase_start = TICKS_READ();
+
+    for (uint32_t iteration = 0; iteration < iteration_count;) {
+        const stage_tile_metadata_t *tile = stage_glass_span_candidate(
+            renderer, indexed_visibility, iteration);
+        int screen_x;
+        int screen_y;
+
+        if (tile->render_phase != phase ||
+            !stage_glass_span_tile_visible(renderer, tile)) {
+            iteration++;
+            continue;
+        }
+        tile_screen_position(renderer, tile, &screen_x, &screen_y);
+
+        if (!tile->semitransparent) {
+            if (!stage_glass_span_emit_opaque_tile(
+                    renderer, tile, screen_x, screen_y, &rdp_state)) {
+                debugf("stage glass span CPU: opaque tile emission failed\n");
+                return;
+            }
+            iteration++;
+            continue;
+        }
+
+        uint32_t batch_start = iteration;
+        uint32_t batch_end = iteration;
+        while (batch_end < iteration_count) {
+            const stage_tile_metadata_t *next = stage_glass_span_candidate(
+                renderer, indexed_visibility, batch_end);
+            if (next->render_phase != phase ||
+                !stage_glass_span_tile_visible(renderer, next)) {
+                batch_end++;
+                continue;
+            }
+            if (!next->semitransparent) {
+                break;
+            }
+            batch_end++;
+        }
+
+        uint32_t wait_start = TICKS_READ();
+        rdpq_detach_wait();
+        metrics.rdp_wait_us += TICKS_TO_US(
+            TICKS_DISTANCE(wait_start, TICKS_READ()));
+        metrics.batches++;
+        if (!stage_glass_span_cpu_batch(
+                renderer, target, phase, indexed_visibility,
+                batch_start, batch_end, &metrics)) {
+            rdpq_attach(target, NULL);
+            stage_glass_span_rdp_reset(&rdp_state);
+            debugf("stage glass span CPU: batch aborted; diagnostic stopped\n");
+            return;
+        }
+        rdpq_attach(target, NULL);
+        stage_glass_span_rdp_reset(&rdp_state);
+        iteration = batch_end;
+    }
+
+    /* Include trailing opaque RDP work in the diagnostic phase measurement. */
+    rspq_wait();
+    debugf("stage glass span CPU: phase=%s total_us=%u rdp_wait_us=%u "
+           "cache_sync_us=%u cpu_us=%u batches=%u tiles=%u spans=%u "
+           "pixels=%u cache_bypassed=1\n",
+           phase == STAGE_RENDER_PHASE_PRE_PLAYER ? "pre" : "post",
+           (unsigned)TICKS_TO_US(TICKS_DISTANCE(phase_start, TICKS_READ())),
+           (unsigned)metrics.rdp_wait_us,
+           (unsigned)metrics.cache_sync_us,
+           (unsigned)metrics.cpu_us,
+           (unsigned)metrics.batches,
+           (unsigned)metrics.tiles,
+           (unsigned)metrics.spans,
+           (unsigned)metrics.pixels);
+}
+
+#endif
+
 void stage_renderer_draw_phase(stage_renderer_t *renderer,
                                stage_render_phase_t phase)
 {
+#if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
+    stage_renderer_draw_phase_span_cpu_diagnostic(renderer, phase);
+#else
     stage_renderer_draw_internal(renderer, phase, 0);
+#endif
 }
 
 void stage_renderer_draw(stage_renderer_t *renderer)
@@ -2496,7 +3079,12 @@ void stage_renderer_draw_phase_diagnostic(stage_renderer_t *renderer,
                                           stage_render_phase_t phase,
                                           uint32_t frame_duration_us)
 {
+#if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
+    (void)frame_duration_us;
+    stage_renderer_draw_phase_span_cpu_diagnostic(renderer, phase);
+#else
     stage_renderer_draw_internal(renderer, phase, frame_duration_us);
+#endif
 }
 
 void stage_renderer_draw_diagnostic(stage_renderer_t *renderer,
@@ -2521,6 +3109,9 @@ void stage_renderer_shutdown(stage_renderer_t *renderer)
     rspq_wait();
 #if STAGE_CHUNK_CACHE_EXPERIMENTAL && STAGE_SUBSTAGE == 0
     stage_chunk_cache_shutdown(renderer);
+#endif
+#if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
+    stage_glass_span_cache_shutdown(renderer);
 #endif
     release_spatial_visibility_index(renderer);
     if (renderer->cached_tiles) {

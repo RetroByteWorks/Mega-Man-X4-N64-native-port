@@ -85,6 +85,10 @@ bool stage_collision_is_spike(uint8_t attribute)
 
 bool stage_collision_is_ground(uint8_t attribute)
 {
+    /* The PS1's 0x01-0x1C slope family is intentionally not included here;
+     * stage_collision_find_ground currently resolves only flat descriptor
+     * rows. Those attributes remain non-solid until the slope pass ports
+     * func_8002CF98()/func_8002D180(). */
     switch (attribute) {
     case 0x21:
     case 0x22:
@@ -115,6 +119,18 @@ bool stage_collision_is_wall(uint8_t attribute)
     }
 }
 
+bool stage_collision_is_wall_climbable(uint8_t attribute)
+{
+    switch (attribute) {
+    case 0x38:
+    case 0x3A:
+    case 0x3C:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static int collision_anchor_y(int player_top, int player_height,
                               const stage_collision_bounds_t *bounds)
 {
@@ -128,6 +144,13 @@ static int collision_probe_foot_y(int player_top, int player_height)
      * descriptor row. The visual bridge keeps the artwork two pixels below
      * that shared stage probe. */
     return player_top + player_height - STAGE_COLLISION_VISUAL_FOOT_OFFSET;
+}
+
+static int collision_probe_top_y(int player_top, int player_height,
+                                const stage_collision_bounds_t *bounds)
+{
+    return collision_anchor_y(player_top, player_height, bounds) +
+           bounds->y_offset - bounds->half_height;
 }
 
 static int collision_probe_x(const stage_collision_bounds_t *bounds,
@@ -277,6 +300,49 @@ uint8_t stage_collision_resolve_horizontal(const stage_asset_t *asset,
         }
         if (stage_collision_is_spike(current_attribute)) {
             flags |= STAGE_COLLISION_SPIKES;
+        }
+        if (stage_collision_is_wall_climbable(current_attribute)) {
+            flags |= STAGE_COLLISION_CLIMBABLE_WALL;
+        }
+        break;
+    }
+
+    return flags;
+}
+
+uint8_t stage_collision_resolve_ceiling(const stage_asset_t *asset,
+                                        int *player_top,
+                                        int player_left,
+                                        int player_width,
+                                        int player_height,
+                                        const stage_collision_bounds_t *bounds,
+                                        int vertical_delta)
+{
+    uint8_t flags = 0;
+    int top_y;
+
+    if (!asset || !player_top || !bounds || vertical_delta >= 0) {
+        return 0;
+    }
+
+    top_y = collision_probe_top_y(*player_top, player_height, bounds);
+    for (int sample = 0; sample < 3; sample++) {
+        int x = collision_probe_x(bounds, player_left, player_width, sample);
+        uint8_t current_attribute = stage_collision_attribute(asset, x, top_y);
+        if (!stage_collision_is_wall(current_attribute)) {
+            continue;
+        }
+
+        /* Match the PS1 ceiling correction: move the collision probe to the
+         * bottom edge of the solid 16-pixel tile and clear its fractional
+         * position at the caller's fixed-point boundary. */
+        *player_top += floor_to_16(top_y) + 16 - top_y;
+        flags |= STAGE_COLLISION_CEILING;
+        if (stage_collision_is_spike(current_attribute)) {
+            flags |= STAGE_COLLISION_SPIKES;
+        }
+        if (stage_collision_is_wall_climbable(current_attribute)) {
+            flags |= STAGE_COLLISION_CLIMBABLE_WALL;
         }
         break;
     }

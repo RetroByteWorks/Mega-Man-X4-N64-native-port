@@ -26,8 +26,17 @@
 #define STAGE_CHUNK_COMPOSITION_ENABLED 1
 #endif
 
+#ifndef STAGE_GLASS_SPAN_CPU_DIAGNOSTIC
+#define STAGE_GLASS_SPAN_CPU_DIAGNOSTIC 0
+#endif
+
 #define STAGE_CHUNK_CACHE_SIZE 256u
 #define STAGE_CHUNK_COMPOSE_TILE_BUDGET 32u
+
+#if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
+typedef struct stage_glass_span_cache_entry_s
+    stage_glass_span_cache_entry_t;
+#endif
 /* ST00_00 uses two resident records: the current visible opaque chunk and a
  * forward neighbor when one is available. */
 #define STAGE_CHUNK_CACHE_RDRAM_BYTES \
@@ -159,6 +168,11 @@ typedef struct {
     uint16_t semitransparent_tile_count;
     uint16_t used_palette_count;
     uint16_t invalid_reference_count;
+#if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
+    /* Diagnostic-only CI4 masks and nontransparent scanline spans. */
+    stage_glass_span_cache_entry_t *glass_span_cache;
+    uint16_t glass_span_cache_count;
+#endif
 #if STAGE_CHUNK_CACHE_EXPERIMENTAL && STAGE_SUBSTAGE == 0
     /* Fixed two-slot record pool for the current experiment. */
     stage_chunk_cache_t chunk_cache;

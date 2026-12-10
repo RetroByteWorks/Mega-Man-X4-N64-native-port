@@ -12,6 +12,8 @@
 #include "stage_renderer.h"
 #include "stage_palette_animator.h"
 #include "stage_searchlight.h"
+#include "stage_glass_diagnostic.h"
+#include "wall_animation_runtime.h"
 
 /* Keep stage loading compiled but inactive until runtime rendering is ready. */
 #ifndef STAGE_LOADING_ENABLED
@@ -174,6 +176,15 @@ typedef enum {
     DASH_ANIMATION_LOOP,
     DASH_ANIMATION_END,
 } DashAnimationState;
+
+typedef enum {
+    WALL_STATE_NONE,
+    WALL_STATE_CLING,
+    WALL_STATE_JUMP_PUSH,
+    WALL_STATE_JUMP_RISE,
+    WALL_STATE_SLIDE,
+    WALL_STATE_SLIDE_RELEASE,
+} WallMovementState;
 
 typedef enum {
     CHARACTER_NORMAL_X,
@@ -1655,6 +1666,9 @@ typedef struct {
     uint32_t *last_dash_vblank_count;
     int *ground_dash_velocity_fp;
     int *ground_dash_ticks;
+    WallMovementState *wall_state;
+    int *wall_side;
+    int *wall_timer;
 } player_simulation_state_t;
 
 typedef struct {
@@ -1695,6 +1709,68 @@ typedef struct {
 } player_simulation_input_t;
 
 typedef struct {
+    int left;
+    int right;
+    int left_climbable;
+    int right_climbable;
+} player_wall_contact_t;
+
+/*
+ * Query both sides without changing the player's position.  The existing
+ * horizontal resolver is intentionally used for this probe so wall solidity,
+ * spike handling, and the 0x38/0x39 attribute distinction stay in one place.
+ */
+static player_wall_contact_t player_wall_contact(
+    const player_simulation_input_t *input,
+    const player_simulation_config_t *config,
+    int player_x_fp, int player_y_fp)
+{
+    player_wall_contact_t contact = { 0, 0, 0, 0 };
+
+    if (!input->collision_ready || !input->stage ||
+        !input->collision_bounds || !config) {
+        return contact;
+    }
+
+    int player_left = player_x_fp / PHYSICS_ONE;
+    int player_top = player_y_fp / PHYSICS_ONE;
+    int probe_left = player_left;
+    uint8_t right_flags = stage_collision_resolve_horizontal(
+        input->stage, &probe_left, player_top, config->player_width,
+        config->player_height, input->collision_bounds, 1);
+    probe_left = player_left;
+    uint8_t left_flags = stage_collision_resolve_horizontal(
+        input->stage, &probe_left, player_top, config->player_width,
+        config->player_height, input->collision_bounds, -1);
+
+    contact.right = (right_flags & STAGE_COLLISION_RIGHT_WALL) != 0;
+    contact.left = (left_flags & STAGE_COLLISION_LEFT_WALL) != 0;
+    contact.right_climbable =
+        (right_flags & STAGE_COLLISION_CLIMBABLE_WALL) != 0;
+    contact.left_climbable =
+        (left_flags & STAGE_COLLISION_CLIMBABLE_WALL) != 0;
+    return contact;
+}
+
+static int player_wall_is_pushing(const player_wall_contact_t *contact,
+                                  int move_left, int move_right,
+                                  int wall_side)
+{
+    if (!contact) {
+        return 0;
+    }
+    return wall_side > 0 ? (contact->right && move_right)
+                         : (contact->left && move_left);
+}
+
+static int player_wall_is_climbable(const player_wall_contact_t *contact,
+                                    int wall_side)
+{
+    return wall_side > 0 ? contact->right_climbable
+                         : contact->left_climbable;
+}
+
+typedef struct {
     int horizontal_position_changed;
     int dash_stepped;
 } player_simulation_tick_result_t;
@@ -1710,35 +1786,146 @@ static player_simulation_tick_result_t simulate_player_tick(
     const int zero_saber_movement_locked =
         input->selected_character == CHARACTER_ZERO && input->zero_saber_active;
     const int player_world_min_x = input->camera ? input->camera->min_x : 0;
+    player_wall_contact_t contact_before = player_wall_contact(
+        input, config, *state->player_x_fp, *state->player_y_fp);
+    int wall_vertical_integrate = 0;
+    int wall_gravity_enabled = 1;
+    int wall_release_finished = 0;
     int landed = 0;
 
-    if (input->pressed.a && *state->grounded) {
-        *state->vertical_velocity_fp = config->jump_velocity_fp;
-        *state->grounded = 0;
-        *state->air_animation = AIR_ANIMATION_JUMP;
-        *state->air_frame_index = 0;
-        *state->air_animation_ticks = 0;
-    } else if ((input->pressed.z || input->dpad_dash_requested ||
-                input->zero_dpad_dash_requested) && *state->grounded &&
-               !*state->ground_dash_active && !zero_saber_movement_locked) {
-        *state->ground_dash_direction = input->dpad_dash_requested
-            ? input->dpad_dash_direction
-            : input->zero_dpad_dash_requested
-                ? input->zero_dpad_dash_direction
-                : (input->facing_left ? -1 : 1);
-        *state->ground_dash_started_with_direction = input->moving;
-        *state->ground_dash_active = 1;
-        *state->ground_dash_velocity_fp =
-            *state->ground_dash_direction * config->ground_dash_launch_velocity_fp;
-        *state->ground_dash_ticks = config->ground_dash_duration_ticks;
-        *state->dash_animation_state = DASH_ANIMATION_START;
-        *state->dash_animation_step = 0;
-        *state->dash_animation_ticks = 0;
-        *state->dash_animation_just_started = 1;
-        *state->last_dash_vblank_count = input->vblank_count;
+    if (*state->wall_state == WALL_STATE_NONE) {
+        if (input->pressed.a && *state->grounded) {
+            *state->vertical_velocity_fp = config->jump_velocity_fp;
+            *state->grounded = 0;
+            *state->air_animation = AIR_ANIMATION_JUMP;
+            *state->air_frame_index = 0;
+            *state->air_animation_ticks = 0;
+        } else if ((input->pressed.z || input->dpad_dash_requested ||
+                    input->zero_dpad_dash_requested) && *state->grounded &&
+                   !*state->ground_dash_active && !zero_saber_movement_locked) {
+            *state->ground_dash_direction = input->dpad_dash_requested
+                ? input->dpad_dash_direction
+                : input->zero_dpad_dash_requested
+                    ? input->zero_dpad_dash_direction
+                    : (input->facing_left ? -1 : 1);
+            *state->ground_dash_started_with_direction = input->moving;
+            *state->ground_dash_active = 1;
+            *state->ground_dash_velocity_fp =
+                *state->ground_dash_direction * config->ground_dash_launch_velocity_fp;
+            *state->ground_dash_ticks = config->ground_dash_duration_ticks;
+            *state->dash_animation_state = DASH_ANIMATION_START;
+            *state->dash_animation_step = 0;
+            *state->dash_animation_ticks = 0;
+            *state->dash_animation_just_started = 1;
+            *state->last_dash_vblank_count = input->vblank_count;
+        }
+    } else {
+        int wall_side = *state->wall_side;
+        int wall_climbable = player_wall_is_climbable(&contact_before, wall_side);
+        int wall_contacted = wall_side > 0 ? contact_before.right
+                                          : contact_before.left;
+        if (*state->grounded ||
+            (((*state->wall_state == WALL_STATE_CLING) ||
+              (*state->wall_state == WALL_STATE_SLIDE)) &&
+             (!wall_contacted || !wall_climbable))) {
+            *state->wall_state = WALL_STATE_NONE;
+            *state->wall_timer = 0;
+            if (!*state->grounded) {
+                *state->vertical_velocity_fp = 0;
+                *state->air_animation = AIR_ANIMATION_FALL;
+                *state->air_frame_index = 0;
+                *state->air_animation_ticks = 0;
+            }
+        } else if (input->pressed.a && wall_climbable &&
+                   (*state->wall_state == WALL_STATE_CLING ||
+                    *state->wall_state == WALL_STATE_SLIDE ||
+                    *state->wall_state == WALL_STATE_JUMP_RISE)) {
+            /* PS1 func_800349F4: jump off the contacted side.  Z held at
+             * entry selects the original dash wall-kick velocity. */
+            *state->wall_state = WALL_STATE_JUMP_PUSH;
+            *state->wall_timer = 10;
+            *state->wall_side = wall_side;
+            *state->vertical_velocity_fp = -1440;
+            *state->grounded = 0;
+            *state->air_animation = AIR_ANIMATION_NONE;
+            *state->air_frame_index = 0;
+            *state->air_animation_ticks = 0;
+            *state->ground_dash_active = 0;
+            *state->ground_dash_velocity_fp = 0;
+            *state->dash_animation_state = DASH_ANIMATION_NONE;
+            *state->dash_animation_step = 0;
+            *state->dash_animation_ticks = 0;
+            *state->dash_animation_just_started = 0;
+            *state->vertical_velocity_fp = -1440;
+            *state->wall_timer = 10;
+            /* A right wall kicks left; a left wall kicks right. */
+            *state->ground_dash_direction = wall_side > 0 ? -1 : 1;
+            *state->ground_dash_started_with_direction = 0;
+            *state->ground_dash_velocity_fp =
+                (wall_side > 0 ? -1 : 1) *
+                ((input->held.z) ? 1056 : 512);
+            wall_vertical_integrate = 1;
+        } else if (*state->wall_state == WALL_STATE_CLING) {
+            (*state->wall_timer)--;
+            if (*state->wall_timer <= 0) {
+                *state->wall_state = WALL_STATE_SLIDE;
+                *state->vertical_velocity_fp = 368;
+            }
+        } else if (*state->wall_state == WALL_STATE_SLIDE) {
+            if (player_wall_is_pushing(&contact_before, input->move_left,
+                                       input->move_right, wall_side)) {
+                /* func_80034B64 is not entered while the player is pressing
+                 * into the wall: the slide velocity remains 1.4375 px/tick. */
+                *state->vertical_velocity_fp = 368;
+                wall_vertical_integrate = 1;
+                wall_gravity_enabled = 0;
+            } else {
+                *state->wall_state = WALL_STATE_SLIDE_RELEASE;
+                *state->wall_timer = 4;
+                *state->ground_dash_velocity_fp =
+                    (wall_side > 0 ? -1 : 1) * 512;
+                *state->vertical_velocity_fp = 0;
+                wall_vertical_integrate = 1;
+            }
+        } else if (*state->wall_state == WALL_STATE_SLIDE_RELEASE) {
+            wall_vertical_integrate = 1;
+            if (*state->wall_timer > 0) {
+                (*state->wall_timer)--;
+            }
+            if (*state->wall_timer <= 0) {
+                wall_release_finished = 1;
+            }
+        } else if (*state->wall_state == WALL_STATE_JUMP_PUSH) {
+            wall_vertical_integrate = 1;
+            if (*state->wall_timer > 0) {
+                (*state->wall_timer)--;
+            }
+            if (*state->wall_timer <= 0) {
+                *state->wall_state = WALL_STATE_JUMP_RISE;
+                *state->ground_dash_velocity_fp = 0;
+            }
+        } else if (*state->wall_state == WALL_STATE_JUMP_RISE) {
+            wall_vertical_integrate = 1;
+            if ((!input->held.a || input->released.a) &&
+                *state->vertical_velocity_fp < 0) {
+                *state->vertical_velocity_fp += config->jump_cut_strength_fp;
+            }
+        }
     }
 
-    if (*state->ground_dash_active && !zero_saber_movement_locked) {
+    if (*state->wall_state == WALL_STATE_JUMP_PUSH ||
+        *state->wall_state == WALL_STATE_SLIDE_RELEASE) {
+        *state->player_x_fp += *state->ground_dash_velocity_fp;
+    } else if (*state->wall_state == WALL_STATE_JUMP_RISE &&
+               !zero_saber_movement_locked) {
+        if (input->move_left) {
+            *state->player_x_fp -= config->movement_speed * PHYSICS_ONE;
+        }
+        if (input->move_right) {
+            *state->player_x_fp += config->movement_speed * PHYSICS_ONE;
+        }
+    } else if (*state->wall_state == WALL_STATE_NONE &&
+               *state->ground_dash_active && !zero_saber_movement_locked) {
         int hit_screen_edge = 0;
         result.dash_stepped = 1;
         *state->player_x_fp += *state->ground_dash_velocity_fp;
@@ -1790,7 +1977,8 @@ static player_simulation_tick_result_t simulate_player_tick(
             *state->dash_animation_just_started = 1;
             *state->last_dash_vblank_count = input->vblank_count;
         }
-    } else if (!zero_saber_movement_locked) {
+    } else if (*state->wall_state == WALL_STATE_NONE &&
+               !zero_saber_movement_locked) {
         if (input->move_left) {
             *state->player_x_fp -= config->movement_speed * PHYSICS_ONE;
         }
@@ -1807,13 +1995,39 @@ static player_simulation_tick_result_t simulate_player_tick(
     }
 
     if (input->collision_ready && input->stage && input->collision_bounds) {
+        int player_left = *state->player_x_fp / PHYSICS_ONE;
         int horizontal_delta = *state->player_x_fp / PHYSICS_ONE -
                                previous_player_x_fp / PHYSICS_ONE;
-        (void)stage_collision_resolve_horizontal(
-            input->stage, state->player_x_fp,
+        uint8_t collision_flags = stage_collision_resolve_horizontal(
+            input->stage, &player_left,
             *state->player_y_fp / PHYSICS_ONE,
             config->player_width, config->player_height,
             input->collision_bounds, horizontal_delta);
+        if (collision_flags & (STAGE_COLLISION_LEFT_WALL |
+                               STAGE_COLLISION_RIGHT_WALL)) {
+            /* Collision corrections are pixel-aligned in the original
+             * terrain routines. Convert the resolved pixel position back to
+             * the simulation's 8.8 representation; preserve the existing
+             * fractional position when no wall was hit. */
+            *state->player_x_fp = player_left * PHYSICS_ONE;
+        }
+    }
+
+    if (*state->wall_state == WALL_STATE_JUMP_PUSH) {
+        player_wall_contact_t contact_after_horizontal = player_wall_contact(
+            input, config, *state->player_x_fp, *state->player_y_fp);
+        int opposite_wall_hit = *state->wall_side > 0
+            ? contact_after_horizontal.left
+            : contact_after_horizontal.right;
+        if (opposite_wall_hit) {
+            *state->wall_state = WALL_STATE_NONE;
+            *state->wall_timer = 0;
+            *state->vertical_velocity_fp = 0;
+            *state->air_animation = AIR_ANIMATION_FALL;
+            *state->air_frame_index = 0;
+            *state->air_animation_ticks = 0;
+            wall_vertical_integrate = 0;
+        }
     }
 
     /* Preserve the original order: camera progression occurs after horizontal
@@ -1827,13 +2041,45 @@ static player_simulation_tick_result_t simulate_player_tick(
 
     if (!*state->grounded) {
         *state->player_y_fp += *state->vertical_velocity_fp;
-        if ((!input->held.a || input->released.a) &&
-            *state->vertical_velocity_fp < 0) {
-            *state->vertical_velocity_fp += config->jump_cut_strength_fp;
+        if (wall_vertical_integrate) {
+            if (wall_gravity_enabled) {
+                *state->vertical_velocity_fp += config->gravity_fp;
+            }
+        } else {
+            if ((!input->held.a || input->released.a) &&
+                *state->vertical_velocity_fp < 0) {
+                *state->vertical_velocity_fp += config->jump_cut_strength_fp;
+            }
+            *state->vertical_velocity_fp += config->gravity_fp;
         }
-        *state->vertical_velocity_fp += config->gravity_fp;
         if (*state->vertical_velocity_fp > config->max_fall_velocity_fp) {
             *state->vertical_velocity_fp = config->max_fall_velocity_fp;
+        }
+
+        if (input->collision_ready && input->stage && input->collision_bounds &&
+            *state->vertical_velocity_fp < 0) {
+            /* Ceiling collision is kept separate from downward ground
+             * resolution so the existing jump/gravity timing is unchanged. */
+            int player_top = *state->player_y_fp / PHYSICS_ONE;
+            int player_left = *state->player_x_fp / PHYSICS_ONE;
+            int vertical_delta = player_top -
+                                 previous_player_y_fp / PHYSICS_ONE;
+            if (stage_collision_resolve_ceiling(
+                    input->stage, &player_top, player_left,
+                    config->player_width,
+                    config->player_height, input->collision_bounds,
+                    vertical_delta) & STAGE_COLLISION_CEILING) {
+                *state->player_y_fp = player_top * PHYSICS_ONE;
+                *state->vertical_velocity_fp = 0;
+                if (*state->wall_state == WALL_STATE_JUMP_PUSH ||
+                    *state->wall_state == WALL_STATE_JUMP_RISE) {
+                    *state->wall_state = WALL_STATE_NONE;
+                    *state->wall_timer = 0;
+                    *state->air_animation = AIR_ANIMATION_FALL;
+                    *state->air_frame_index = 0;
+                    *state->air_animation_ticks = 0;
+                }
+            }
         }
 
         if (input->collision_ready && input->stage && input->collision_bounds &&
@@ -1853,6 +2099,8 @@ static player_simulation_tick_result_t simulate_player_tick(
                      config->player_height) * PHYSICS_ONE;
                 *state->vertical_velocity_fp = 0;
                 *state->grounded = 1;
+                *state->wall_state = WALL_STATE_NONE;
+                *state->wall_timer = 0;
                 landed = 1;
                 *state->air_animation = AIR_ANIMATION_NONE;
                 (void)surface_attribute;
@@ -1864,6 +2112,8 @@ static player_simulation_tick_result_t simulate_player_tick(
             *state->player_y_fp = config->ground_y_fp;
             *state->vertical_velocity_fp = 0;
             *state->grounded = 1;
+            *state->wall_state = WALL_STATE_NONE;
+            *state->wall_timer = 0;
             *state->air_animation = AIR_ANIMATION_NONE;
         }
         if (!*state->grounded && !landed &&
@@ -1872,6 +2122,42 @@ static player_simulation_tick_result_t simulate_player_tick(
             *state->air_animation = AIR_ANIMATION_FALL;
             *state->air_frame_index = 0;
             *state->air_animation_ticks = 0;
+        }
+    }
+
+    if (*state->wall_state == WALL_STATE_JUMP_RISE &&
+        *state->vertical_velocity_fp >= 0) {
+        *state->wall_state = WALL_STATE_NONE;
+        *state->wall_timer = 0;
+        *state->air_animation = AIR_ANIMATION_FALL;
+        *state->air_frame_index = 0;
+        *state->air_animation_ticks = 0;
+    }
+
+    if (wall_release_finished) {
+        *state->wall_state = WALL_STATE_NONE;
+        *state->wall_timer = 0;
+        *state->ground_dash_velocity_fp = 0;
+    }
+
+    /* A rise that reaches another climbable wall re-enters the original
+     * contact state, enabling repeated wall jumps without a special-case
+     * gameplay path. */
+    if (!*state->grounded &&
+        (*state->wall_state == WALL_STATE_NONE ||
+         *state->wall_state == WALL_STATE_JUMP_RISE)) {
+        player_wall_contact_t contact_after = player_wall_contact(
+            input, config, *state->player_x_fp, *state->player_y_fp);
+        int candidate_side = contact_after.right_climbable ? 1
+            : contact_after.left_climbable ? -1 : 0;
+        if (candidate_side != 0 &&
+            player_wall_is_pushing(&contact_after, input->move_left,
+                                   input->move_right, candidate_side)) {
+            *state->wall_state = WALL_STATE_CLING;
+            *state->wall_side = candidate_side;
+            *state->wall_timer = 8;
+            *state->vertical_velocity_fp = 0;
+            *state->air_animation = AIR_ANIMATION_NONE;
         }
     }
 
@@ -2289,6 +2575,17 @@ int main(void) {
         }
     }
 
+    /* Wall assets are lazy-loaded by the active character path.  The Fourth
+     * Armor wall atlas is the established composed runtime representation; its
+     * per-layer files remain available for contact-sheet/audit tooling and are
+     * not redundantly loaded into the player renderer. */
+    sprite_t *normal_x_wall_atlas = NULL;
+    sprite_t *fourth_armor_wall_atlas = NULL;
+    sprite_t *zero_wall_frame_sprites[66] = { 0 };
+    static const int zero_wall_frame_ids[] = {
+        22, 23, 35, 36, 37, 38, 39, 40, 41, 42, 43,
+    };
+
     // Optional Fourth Armor overlay sheets (NULL until ready; base X still draws).
     sprite_t *armor_leg_sheet  = NULL;
     sprite_t *armor_body_sheet = NULL;
@@ -2347,6 +2644,10 @@ int main(void) {
     int zero_dash_animation_just_started = 0;
     uint32_t last_zero_dash_vblank_count = display_vblank_count;
     int zero_was_grounded = 1;
+    int wall_animation_id = 0;
+    int wall_animation_step = 0;
+    int wall_animation_ticks = 0;
+    uint32_t last_wall_animation_vblank_count = display_vblank_count;
     int zero_saber_active = 0;
     int zero_saber_animation_index = 0;
     int zero_saber_step = 0;
@@ -2471,6 +2772,9 @@ int main(void) {
     int player_y_fp = ground_y_fp;
     int vertical_velocity_fp = 0;
     int grounded = 1;
+    WallMovementState wall_state = WALL_STATE_NONE;
+    int wall_side = 0;
+    int wall_timer = 0;
     AirAnimationState air_animation = AIR_ANIMATION_NONE;
     int air_frame_index = 0;
     int air_animation_ticks = 0;
@@ -2519,6 +2823,9 @@ int main(void) {
         .last_dash_vblank_count = &last_dash_vblank_count,
         .ground_dash_velocity_fp = &ground_dash_velocity_fp,
         .ground_dash_ticks = &ground_dash_ticks,
+        .wall_state = &wall_state,
+        .wall_side = &wall_side,
+        .wall_timer = &wall_timer,
     };
     uint32_t last_simulation_vblank_ticks = display_last_vblank_ticks;
     uint32_t last_simulation_vblank = display_vblank_count;
@@ -2726,6 +3033,34 @@ int main(void) {
         }
 
         if (character_selection_changed) {
+            if (selected_character != CHARACTER_NORMAL_X && normal_x_wall_atlas) {
+                sprite_free(normal_x_wall_atlas);
+                normal_x_wall_atlas = NULL;
+            }
+            if (selected_character != CHARACTER_FOURTH_ARMOR &&
+                fourth_armor_wall_atlas) {
+                sprite_free(fourth_armor_wall_atlas);
+                fourth_armor_wall_atlas = NULL;
+            }
+            if (selected_character != CHARACTER_ZERO) {
+                for (size_t i = 0; i < sizeof(zero_wall_frame_ids) /
+                                    sizeof(zero_wall_frame_ids[0]); i++) {
+                    int frame_id = zero_wall_frame_ids[i];
+                    if (zero_wall_frame_sprites[frame_id]) {
+                        sprite_free(zero_wall_frame_sprites[frame_id]);
+                        zero_wall_frame_sprites[frame_id] = NULL;
+                    }
+                }
+            }
+            /* Character switching is a debug presentation toggle; do not
+             * carry a wall-specific state or animation across character
+             * architectures.  Position and ordinary physics remain shared. */
+            wall_state = WALL_STATE_NONE;
+            wall_side = 0;
+            wall_timer = 0;
+            wall_animation_id = 0;
+            wall_animation_step = 0;
+            wall_animation_ticks = 0;
             if (selected_character == CHARACTER_ZERO) {
                 zero_idle_step = 0;
                 zero_idle_ticks = 0;
@@ -2767,6 +3102,57 @@ int main(void) {
                 fourth_shoot_cooldown_ticks = 0;
                 last_fourth_shoot_input_vblank_count = display_vblank_count;
                 armor_flags = (FourthArmorFlags){ 0, 0, 0, 0 };
+            }
+        }
+
+        if (selected_character == CHARACTER_NORMAL_X && !normal_x_wall_atlas) {
+            normal_x_wall_atlas = sprite_load(
+                "rom:/X/wall/x_wall_atlas.sprite");
+            if (!normal_x_wall_atlas || normal_x_wall_atlas->width != 640 ||
+                normal_x_wall_atlas->height != 160) {
+                normal_x_wall_atlas = NULL;
+            }
+        }
+        if (selected_character == CHARACTER_FOURTH_ARMOR &&
+            !fourth_armor_wall_atlas) {
+            fourth_armor_wall_atlas = sprite_load(
+                "rom:/X/Fourth Armor/wall/x_wall_atlas.sprite");
+            if (!fourth_armor_wall_atlas ||
+                fourth_armor_wall_atlas->width != 640 ||
+                fourth_armor_wall_atlas->height != 160) {
+                fourth_armor_wall_atlas = NULL;
+            }
+        }
+        if (selected_character == CHARACTER_ZERO) {
+            for (size_t i = 0; i < sizeof(zero_wall_frame_ids) /
+                                sizeof(zero_wall_frame_ids[0]); i++) {
+                int frame_id = zero_wall_frame_ids[i];
+                if (zero_wall_frame_sprites[frame_id]) {
+                    continue;
+                }
+                char path[80];
+                snprintf(path, sizeof(path),
+                         "rom:/Zero/wall/resource_0/frame_%03d.sprite",
+                         frame_id);
+                zero_wall_frame_sprites[frame_id] = sprite_load(path);
+                const WallSpriteFrameDef *metadata = NULL;
+                for (int animation = 0; animation < 3 && !metadata; animation++) {
+                    for (int step = 0;
+                         step < zero_wall_animation_frame_counts[animation];
+                         step++) {
+                        const WallSpriteFrameDef *candidate =
+                            &zero_wall_animation_frames[animation][step];
+                        if (candidate->frame_id == frame_id) {
+                            metadata = candidate;
+                            break;
+                        }
+                    }
+                }
+                if (!metadata || !zero_wall_frame_sprites[frame_id] ||
+                    zero_wall_frame_sprites[frame_id]->width != metadata->width ||
+                    zero_wall_frame_sprites[frame_id]->height != metadata->height) {
+                    zero_wall_frame_sprites[frame_id] = NULL;
+                }
             }
         }
 
@@ -3151,6 +3537,48 @@ int main(void) {
         // STAGE 4: ANIMATION TIMERS AND LAYERED RENDERING
         // ====================================================================
         int zero_frame_id = -1;
+        int desired_wall_animation_id =
+            wall_state == WALL_STATE_CLING ? 0x0D :
+            (wall_state == WALL_STATE_JUMP_PUSH ||
+             wall_state == WALL_STATE_JUMP_RISE) ? 0x0E :
+            wall_state == WALL_STATE_SLIDE ? 0x0F : 0;
+        if (desired_wall_animation_id != wall_animation_id) {
+            wall_animation_id = desired_wall_animation_id;
+            wall_animation_step = 0;
+            wall_animation_ticks = 0;
+            last_wall_animation_vblank_count = display_vblank_count;
+        }
+        if (wall_animation_id != 0) {
+            uint32_t elapsed_vblanks = display_vblank_count -
+                last_wall_animation_vblank_count;
+            last_wall_animation_vblank_count = display_vblank_count;
+            if (selected_character == CHARACTER_ZERO) {
+                int frame_count = zero_wall_animation_frame_counts[
+                    wall_animation_id - 0x0D];
+                while (elapsed_vblanks-- > 0 && wall_animation_step < frame_count - 1) {
+                    const WallSpriteFrameDef *frame =
+                        &zero_wall_animation_frames[wall_animation_id - 0x0D]
+                            [wall_animation_step];
+                    wall_animation_ticks++;
+                    if (wall_animation_ticks >= frame->duration) {
+                        wall_animation_ticks = 0;
+                        wall_animation_step++;
+                    }
+                }
+            } else {
+                const WallAtlasAnimationDef *animation =
+                    &x_wall_animations[wall_animation_id - 0x0D];
+                while (elapsed_vblanks-- > 0 &&
+                       wall_animation_step < animation->frame_count - 1) {
+                    wall_animation_ticks++;
+                    if (wall_animation_ticks >=
+                        animation->frames[wall_animation_step].duration) {
+                        wall_animation_ticks = 0;
+                        wall_animation_step++;
+                    }
+                }
+            }
+        }
         if (selected_character == CHARACTER_ZERO) {
             uint32_t vblank_count = display_vblank_count;
             if (zero_saber_active) {
@@ -3855,6 +4283,19 @@ int main(void) {
             rdpq_clear((color_t){0, 0, 0, 0});
         }
 
+#if STAGE_GLASS_BLEND_DIAGNOSTIC && STAGE_LOADING_ENABLED && \
+    STAGE_SUBSTAGE == 0
+        if (st00_renderer_ready) {
+            stage_glass_blend_diagnostic_run(&st00_renderer, disp);
+            /* The isolated diagnostic fully detaches and synchronizes each
+             * test target before returning.  There is no active attachment
+             * left for rdpq_detach_show(); schedule the completed display
+             * surface directly. */
+            display_show(disp);
+            continue;
+        }
+#endif
+
 #if STAGE_LOADING_ENABLED
         if (st00_renderer_ready) {
 #if STAGE_SUBSTAGE == 0
@@ -3912,6 +4353,11 @@ int main(void) {
         int flip_x = !facing_left;
         sprite_t *base_sheet = NULL;
         const SpriteRect *active_rect = NULL;
+        sprite_t *wall_x_sheet = NULL;
+        const WallAtlasFrameDef *wall_x_frame = NULL;
+        const WallSpriteFrameDef *wall_zero_frame = NULL;
+        int wall_x_rendering = 0;
+        int wall_rendering = wall_animation_id != 0;
         const FourthArmorAtlasFrame *fourth_active_frame = NULL;
         FourthBusterLayerFrame *fourth_buster_active_layers = NULL;
         FourthBusterFrame *fourth_buster_active_frame = NULL;
@@ -3931,7 +4377,27 @@ int main(void) {
             !shoot_active && !shoot_release_pending;
 
         // Choose base X's sprite sheet and crop rect for this tick.
-        if (selected_character == CHARACTER_ZERO) {
+        if (wall_rendering && selected_character != CHARACTER_ZERO) {
+            wall_x_rendering = 1;
+            wall_x_sheet = selected_character == CHARACTER_FOURTH_ARMOR
+                ? fourth_armor_wall_atlas : normal_x_wall_atlas;
+            const WallAtlasAnimationDef *animation =
+                &x_wall_animations[wall_animation_id - 0x0D];
+            if (wall_animation_step >= 0 &&
+                wall_animation_step < animation->frame_count) {
+                wall_x_frame = &animation->frames[wall_animation_step];
+            }
+        } else if (wall_rendering && selected_character == CHARACTER_ZERO) {
+            const WallSpriteFrameDef *frames =
+                zero_wall_animation_frames[wall_animation_id - 0x0D];
+            int frame_count = zero_wall_animation_frame_counts[
+                wall_animation_id - 0x0D];
+            if (wall_animation_step >= 0 && wall_animation_step < frame_count) {
+                wall_zero_frame = &frames[wall_animation_step];
+                fallback_single_frame = wall_zero_frame
+                    ? zero_wall_frame_sprites[wall_zero_frame->frame_id] : NULL;
+            }
+        } else if (selected_character == CHARACTER_ZERO) {
             if (zero_saber_rendering) {
                 fallback_single_frame = zero_saber_player_sprites
                     [zero_saber_animation_index][zero_saber_step];
@@ -4184,6 +4650,21 @@ int main(void) {
                 player_y + player_height,
                 facing_left)) {
             /* Normal X idle frame 0 was submitted by the isolated CI4 path. */
+        } else if (wall_x_rendering && wall_x_sheet && wall_x_frame) {
+            SpriteRect wall_rect = {
+                wall_x_frame->x,
+                wall_x_frame->y,
+                wall_x_frame->width,
+                wall_x_frame->height,
+            };
+            int origin_x = flip_x
+                ? wall_x_frame->width - wall_x_frame->anchor_x
+                : wall_x_frame->anchor_x;
+            int draw_x = player_x + player_width / 2 - origin_x;
+            int draw_y = player_y + player_height - wall_x_frame->anchor_y;
+            queue_player_sprite_crop(
+                &player_render_queue, wall_x_sheet, &wall_rect, 0,
+                draw_x, draw_y, flip_x);
         } else if (fourth_full_frame && fourth_full_frame_sprite) {
             int origin_x = flip_x && fourth_full_frame->mirror_origin_x
                 ? fourth_full_frame->width - fourth_full_frame->origin_x
@@ -4324,7 +4805,13 @@ int main(void) {
             int walk_shoot_visible = selected_character == CHARACTER_NORMAL_X &&
                 normal_x_walk_shoot_active && normal_x_walk_shoot_available;
             const SpriteRect *walk_shoot_rect = NULL;
-            if (walk_shoot_visible) {
+            if (wall_rendering && wall_zero_frame) {
+                int origin_x = flip_x
+                    ? wall_zero_frame->width - wall_zero_frame->anchor_x
+                    : wall_zero_frame->anchor_x;
+                draw_x = player_x + player_width / 2 - origin_x;
+                draw_y = player_y + player_height - wall_zero_frame->anchor_y;
+            } else if (walk_shoot_visible) {
                 int frame_index = normal_x_walk_shoot_starting
                     ? normal_x_walk_shoot_start_frame_indices[
                         normal_x_walk_shoot_start_step]
@@ -4363,7 +4850,11 @@ int main(void) {
                 zero_frame_id >= 29 && zero_frame_id <= 32) {
                 draw_y -= 32;
             }
-            if (walk_shoot_visible) {
+            if (wall_rendering && wall_zero_frame) {
+                queue_zero_sprite_full(
+                    &player_render_queue, fallback_single_frame,
+                    draw_x, draw_y, flip_x);
+            } else if (walk_shoot_visible) {
                 if (selected_character == CHARACTER_NORMAL_X) {
                     queue_normal_x_sprite_crop(
                         &player_render_queue, fallback_single_frame,

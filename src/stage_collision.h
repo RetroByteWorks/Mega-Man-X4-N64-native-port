@@ -25,6 +25,7 @@ enum {
     STAGE_COLLISION_LEFT_WALL = 1u << 2,
     STAGE_COLLISION_RIGHT_WALL = 1u << 3,
     STAGE_COLLISION_SPIKES = 1u << 4,
+    STAGE_COLLISION_CLIMBABLE_WALL = 1u << 5,
 };
 
 /* The current renderer keeps a two-pixel artwork bridge below the PS1 tile
@@ -42,6 +43,7 @@ uint8_t stage_collision_attribute(const stage_asset_t *asset,
 bool stage_collision_is_ground(uint8_t attribute);
 bool stage_collision_is_wall(uint8_t attribute);
 bool stage_collision_is_spike(uint8_t attribute);
+bool stage_collision_is_wall_climbable(uint8_t attribute);
 
 /* Find a real flat terrain surface crossed by the player's downward probes. */
 bool stage_collision_find_ground(const stage_asset_t *asset,
@@ -62,5 +64,16 @@ uint8_t stage_collision_resolve_horizontal(const stage_asset_t *asset,
                                            int player_height,
                                            const stage_collision_bounds_t *bounds,
                                            int horizontal_delta);
+
+/* Resolve an upward step against the original flat ceiling terrain. The
+ * position is expressed in integer pixels at this API boundary; callers that
+ * keep 8.8 state must convert a correction back to fixed point. */
+uint8_t stage_collision_resolve_ceiling(const stage_asset_t *asset,
+                                        int *player_top,
+                                        int player_left,
+                                        int player_width,
+                                        int player_height,
+                                        const stage_collision_bounds_t *bounds,
+                                        int vertical_delta);
 
 #endif
