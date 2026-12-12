@@ -263,6 +263,23 @@ void stage_asset_init(stage_asset_t *asset)
     }
 }
 
+static size_t stage_override_count(const stage_asset_t *asset)
+{
+    return asset ? (size_t)asset->layer_count * asset->layout_width *
+        asset->layout_height * asset->block_side * asset->block_side : 0;
+}
+
+static void stage_asset_free_overrides(stage_asset_t *asset)
+{
+    if (!asset) {
+        return;
+    }
+    free(asset->tile_overrides);
+    free(asset->tile_override_valid);
+    asset->tile_overrides = NULL;
+    asset->tile_override_valid = NULL;
+}
+
 bool stage_asset_load(stage_asset_t *asset)
 {
     int loaded_size = 0;
@@ -298,6 +315,16 @@ bool stage_asset_load(stage_asset_t *asset)
         return false;
     }
 
+    size_t override_count = stage_override_count(asset);
+    asset->tile_overrides = calloc(override_count, sizeof(uint16_t));
+    asset->tile_override_valid = calloc(override_count, sizeof(uint8_t));
+    if (!asset->tile_overrides || !asset->tile_override_valid) {
+        stage_asset_free_overrides(asset);
+        free(asset->buffer);
+        stage_asset_init(asset);
+        return false;
+    }
+
     debugf("stage: loaded %s (%u bytes); STG0 validation passed\n",
            STAGE_ASSET_DFS_PATH, (unsigned)asset->size);
     log_validated_asset(asset);
@@ -312,6 +339,7 @@ void stage_asset_unload(stage_asset_t *asset)
     if (asset->buffer) {
         free(asset->buffer);
     }
+    stage_asset_free_overrides(asset);
     stage_asset_init(asset);
 }
 
@@ -353,6 +381,124 @@ uint16_t stage_asset_block_tile(const stage_asset_t *asset,
     index = (block * asset->block_side * asset->block_side +
              tile_y * asset->block_side + tile_x) * 2u;
     return read_le16(asset->blocks + index);
+}
+
+uint16_t stage_asset_world_tile_entry(const stage_asset_t *asset,
+                                      uint32_t layer, uint32_t tile_x,
+                                      uint32_t tile_y)
+{
+    uint32_t world_width;
+    uint32_t world_height;
+    size_t index;
+    uint8_t block;
+
+    if (!asset || layer >= asset->layer_count || asset->block_side == 0) {
+        return 0;
+    }
+    world_width = (uint32_t)asset->layout_width * asset->block_side;
+    world_height = (uint32_t)asset->layout_height * asset->block_side;
+    if (tile_x >= world_width || tile_y >= world_height) {
+        return 0;
+    }
+    index = ((size_t)layer * world_height + tile_y) * world_width + tile_x;
+    if (asset->tile_override_valid && asset->tile_override_valid[index]) {
+        return asset->tile_overrides[index];
+    }
+    block = stage_asset_layer_map(asset, layer,
+                                  tile_x / asset->block_side,
+                                  tile_y / asset->block_side);
+    return stage_asset_block_tile(asset, block,
+                                  tile_x % asset->block_side,
+                                  tile_y % asset->block_side);
+}
+
+bool stage_asset_world_tile_is_overridden(const stage_asset_t *asset,
+                                          uint32_t layer, uint32_t tile_x,
+                                          uint32_t tile_y)
+{
+    uint32_t world_width;
+    uint32_t world_height;
+    size_t index;
+
+    if (!asset || !asset->tile_override_valid ||
+        layer >= asset->layer_count || asset->block_side == 0) {
+        return false;
+    }
+    world_width = (uint32_t)asset->layout_width * asset->block_side;
+    world_height = (uint32_t)asset->layout_height * asset->block_side;
+    if (tile_x >= world_width || tile_y >= world_height) {
+        return false;
+    }
+    index = ((size_t)layer * world_height + tile_y) * world_width + tile_x;
+    return asset->tile_override_valid[index] != 0;
+}
+
+static void stage_asset_set_world_tile(stage_asset_t *asset, uint32_t layer,
+                                       uint32_t tile_x, uint32_t tile_y,
+                                       uint16_t value)
+{
+    uint32_t world_width;
+    uint32_t world_height;
+    size_t index;
+    if (!asset || !asset->tile_overrides || !asset->tile_override_valid ||
+        layer >= asset->layer_count || asset->block_side == 0) {
+        return;
+    }
+    world_width = (uint32_t)asset->layout_width * asset->block_side;
+    world_height = (uint32_t)asset->layout_height * asset->block_side;
+    if (tile_x >= world_width || tile_y >= world_height) {
+        return;
+    }
+    index = ((size_t)layer * world_height + tile_y) * world_width + tile_x;
+    asset->tile_overrides[index] = value;
+    asset->tile_override_valid[index] = 1;
+}
+
+bool stage_asset_apply_tile_effect(stage_asset_t *asset, uint8_t effect_id)
+{
+    static const uint16_t core_wall[5][10] = {
+        { 0x0005, 0x0015, 0x000B, 0x001B, 0x0027, 0x0037, 0x0047, 0x0057, 0x0067, 0x0076 },
+        { 0x0006, 0x0016, 0x000C, 0x001C, 0x0000, 0x0038, 0x0048, 0x0058, 0x0068, 0x0077 },
+        { 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0069, 0x0072 },
+        { 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0064, 0x0073 },
+        { 0x8000, 0x8019, 0x800F, 0x801F, 0x802B, 0x803B, 0x8045, 0x8055, 0x8065, 0x8074 },
+    };
+    static const uint16_t side_walls[9][6] = {
+        { 0x0020, 0x0021, 0x0022, 0x0003, 0x000D, 0x800E },
+        { 0x0030, 0x0031, 0x0032, 0x0000, 0x002D, 0x802E },
+        { 0x0040, 0x0041, 0x0042, 0x0000, 0x0000, 0x802F },
+        { 0x0000, 0x0051, 0x0052, 0x0000, 0x0000, 0x0000 },
+        { 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x8035 },
+        { 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x8045 },
+        { 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x8055 },
+        { 0x0060, 0x0061, 0x0062, 0x0063, 0x0064, 0x8065 },
+        { 0x006F, 0x0070, 0x0071, 0x0072, 0x0073, 0x8074 },
+    };
+    int base_x;
+
+    if (!asset || effect_id > 3) {
+        return false;
+    }
+    if (effect_id == 0) {
+        for (int column = 0; column < 5; column++) {
+            for (int row = 0; row < 10; row++) {
+                stage_asset_set_world_tile(asset, 0,
+                    (0xC90 / 16) + column, (0x120 / 16) + row,
+                    core_wall[column][row]);
+            }
+        }
+        return true;
+    }
+    base_x = effect_id == 1 ? 0x680 : effect_id == 2 ? 0x880 : 0xA80;
+    for (int row = 0; row < 9; row++) {
+        for (int column = 0; column < 6; column++) {
+            stage_asset_set_world_tile(asset, 0,
+                (uint32_t)(base_x / 16) + (uint32_t)column,
+                (uint32_t)(0x130 / 16) + (uint32_t)row,
+                side_walls[row][column]);
+        }
+    }
+    return true;
 }
 
 uint32_t stage_asset_descriptor(const stage_asset_t *asset,

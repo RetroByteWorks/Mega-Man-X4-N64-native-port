@@ -33,6 +33,11 @@
 #define STAGE_CHUNK_CACHE_SIZE 256u
 #define STAGE_CHUNK_COMPOSE_TILE_BUDGET 32u
 
+/* ST00_00's four PS1 mutable regions contain at most 50 + 3*54 entries.
+ * The pool is part of the renderer object so combat never allocates. */
+#define STAGE_TILE_EFFECT_COUNT 4u
+#define STAGE_DYNAMIC_EFFECT_TILE_CAPACITY 212u
+
 #if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
 typedef struct stage_glass_span_cache_entry_s
     stage_glass_span_cache_entry_t;
@@ -56,12 +61,39 @@ typedef struct {
     uint16_t height;
 } stage_renderer_config_t;
 
-typedef struct stage_tile_metadata_s stage_tile_metadata_t;
-
 typedef enum {
     STAGE_RENDER_PHASE_PRE_PLAYER = 0,
     STAGE_RENDER_PHASE_POST_PLAYER = 1,
 } stage_render_phase_t;
+
+/* A visible indexed object region to be redrawn as a silhouette.  The region
+ * is clipped to the object's artwork bounds; palette index zero remains
+ * transparent, so this never paints a bounding rectangle over unrelated stage
+ * graphics. */
+typedef struct {
+    int16_t world_x;
+    int16_t world_y;
+    uint16_t width;
+    uint16_t height;
+    uint8_t layer;
+} stage_flash_target_t;
+
+typedef struct stage_tile_metadata_s {
+    int16_t world_x;
+    int16_t world_y;
+    uint16_t descriptor_index;
+    uint8_t priority;
+    uint8_t ordering_lane;
+    uint8_t layer;
+    uint8_t back_layer;
+    stage_render_phase_t render_phase;
+    uint8_t semitransparent;
+    uint8_t page;
+    uint8_t palette_bank;
+    uint8_t u;
+    uint8_t v;
+    uint32_t sequence;
+} stage_tile_metadata_t;
 
 typedef enum {
     STAGE_CHUNK_EMPTY,
@@ -144,6 +176,14 @@ typedef struct {
     stage_renderer_config_t config;
     stage_tile_metadata_t *cached_tiles;
     uint32_t cached_tile_count;
+
+    /* Fixed, targeted replacement metadata for applied ST00_00 tile effects.
+     * It contains no RDP-owned memory and is rebuilt without allocation. */
+    stage_tile_metadata_t dynamic_effect_tiles[
+        STAGE_DYNAMIC_EFFECT_TILE_CAPACITY];
+    uint16_t dynamic_effect_tile_count;
+    uint8_t applied_tile_effects;
+    bool dynamic_effects_active;
 
     /* Metadata indices are stored in final draw order inside each bucket. */
     uint16_t *spatial_indices;
@@ -254,6 +294,13 @@ bool stage_renderer_init(stage_renderer_t *renderer,
 bool stage_renderer_set_camera(stage_renderer_t *renderer,
                                int16_t world_x, int16_t world_y);
 
+bool stage_renderer_refresh(stage_renderer_t *renderer);
+
+/* Synchronize already-applied stage tile overlays into the fixed replacement
+ * metadata pool.  Call only while the current frame is safely attached. */
+bool stage_renderer_sync_tile_effects(stage_renderer_t *renderer,
+                                      uint8_t effect_mask);
+
 /* Replace one active bank from a PS1 little-endian BGR555+STP frame. */
 bool stage_renderer_set_active_palette_bank_ps1(stage_renderer_t *renderer,
                                                 uint8_t palette_bank,
@@ -262,6 +309,14 @@ bool stage_renderer_set_active_palette_bank_ps1(stage_renderer_t *renderer,
 /* Queue one side of the PS1 player ordering boundary for the current frame. */
 void stage_renderer_draw_phase(stage_renderer_t *renderer,
                                stage_render_phase_t phase);
+
+/* Redraw one indexed object's visible pixels as a solid white silhouette.
+ * This is intentionally separate from stage_renderer_draw_phase(): it does
+ * not rebuild cached metadata, mutate the stage palette, or redraw the stage.
+ * The target bounds are caller-supplied so the same pass can be reused for
+ * future enemy sprites. */
+void stage_renderer_draw_silhouette_target(
+    stage_renderer_t *renderer, const stage_flash_target_t *target);
 
 /* Queue the complete background for legacy callers.  The two phases are
  * emitted consecutively because this entry point has no player insertion

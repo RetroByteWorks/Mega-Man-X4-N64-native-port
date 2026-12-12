@@ -66,8 +66,24 @@ uint8_t stage_collision_attribute(const stage_asset_t *asset,
         return 0;
     }
 
-    tile_entry = stage_asset_block_tile(asset, block, (uint32_t)tile_x,
-                                        (uint32_t)tile_y);
+    if (asset->tile_override_valid && asset->tile_overrides &&
+        asset->block_side != 0) {
+        uint32_t world_width = (uint32_t)asset->layout_width * asset->block_side;
+        size_t override_index = (size_t)(tile_y + block_y * asset->block_side) *
+            world_width + (uint32_t)(tile_x + block_x * asset->block_side);
+        size_t override_count = (size_t)asset->layer_count * world_width *
+            (uint32_t)asset->layout_height * asset->block_side;
+        if (override_index < override_count &&
+            asset->tile_override_valid[override_index]) {
+            tile_entry = asset->tile_overrides[override_index];
+        } else {
+            tile_entry = stage_asset_block_tile(asset, block,
+                (uint32_t)tile_x, (uint32_t)tile_y);
+        }
+    } else {
+        tile_entry = stage_asset_block_tile(asset, block, (uint32_t)tile_x,
+                                            (uint32_t)tile_y);
+    }
     descriptor_index = tile_entry & 0x3FFFu;
     if (descriptor_index >= asset->descriptor_count) {
         return 0;
@@ -85,10 +101,6 @@ bool stage_collision_is_spike(uint8_t attribute)
 
 bool stage_collision_is_ground(uint8_t attribute)
 {
-    /* The PS1's 0x01-0x1C slope family is intentionally not included here;
-     * stage_collision_find_ground currently resolves only flat descriptor
-     * rows. Those attributes remain non-solid until the slope pass ports
-     * func_8002CF98()/func_8002D180(). */
     switch (attribute) {
     case 0x21:
     case 0x22:
@@ -100,8 +112,14 @@ bool stage_collision_is_ground(uint8_t attribute)
     case 0x3F:
         return true;
     default:
-        return false;
+        return stage_collision_is_slope(attribute);
     }
+}
+
+bool stage_collision_is_slope(uint8_t attribute)
+{
+    return (attribute >= 1 && attribute <= 12) ||
+           (attribute >= 17 && attribute <= 28);
 }
 
 bool stage_collision_is_wall(uint8_t attribute)
@@ -153,6 +171,81 @@ static int collision_probe_top_y(int player_top, int player_height,
            bounds->y_offset - bounds->half_height;
 }
 
+/* Port of func_8002CF98's local-x-to-height tables. The returned height is
+ * measured down from the top of the 16-pixel tile, exactly as the PS1's
+ * func_8002D180 call expects. */
+static int collision_slope_height(uint8_t attribute, int world_x)
+{
+    int local_x = world_x & 0xF;
+    int slope_index = attribute & 0xF;
+
+    if (attribute >= 9 && attribute <= 12) {
+        if (slope_index == 0xA) {
+            local_x |= 0x10;
+        }
+        if (slope_index == 0xC) {
+            local_x += 0x10;
+        }
+        return slope_index >= 0xB ? local_x / 2 : 0xF - local_x / 2;
+    }
+
+    if (slope_index == 2) {
+        local_x |= 0x10;
+    }
+    if (slope_index == 6) {
+        local_x += 0x10;
+    }
+    if (slope_index == 3 || slope_index == 7) {
+        local_x += 0x20;
+    }
+    if (slope_index == 4 || slope_index == 8) {
+        local_x += 0x30;
+    }
+    return slope_index >= 5 ? local_x / 4 : 0xF - local_x / 4;
+}
+
+static bool collision_surface_for_attribute(const stage_asset_t *asset,
+                                             int world_x,
+                                             int tile_y,
+                                             int current_foot,
+                                             bool airborne,
+                                             int *surface_y,
+                                             uint8_t *attribute)
+{
+    uint8_t current_attribute = stage_collision_attribute(asset, world_x,
+                                                           tile_y);
+    int surface;
+
+    if (current_attribute == 0x10) {
+        /* func_8002CF98 treats 0x10 as a one-tile step and re-reads the
+         * terrain immediately above it. Preserve that special case without
+         * changing the player's world-space origin before the query. */
+        int upper_tile_y = tile_y - 16;
+        current_attribute = stage_collision_attribute(asset, world_x,
+                                                       upper_tile_y);
+        tile_y = upper_tile_y;
+    }
+
+    if (!stage_collision_is_ground(current_attribute)) {
+        return false;
+    }
+
+    surface = floor_to_16(tile_y);
+    if (stage_collision_is_slope(current_attribute)) {
+        surface += collision_slope_height(current_attribute, world_x);
+        /* This is the observable form of func_8002D180's airborne slope
+         * guard: an airborne player cannot be accepted before the sloped
+         * surface reaches the bottom probe. */
+        if (airborne && surface > current_foot) {
+            return false;
+        }
+    }
+
+    *surface_y = surface;
+    *attribute = current_attribute;
+    return true;
+}
+
 static int collision_probe_x(const stage_collision_bounds_t *bounds,
                              int player_left, int player_width, int index)
 {
@@ -173,6 +266,7 @@ bool stage_collision_find_ground(const stage_asset_t *asset,
                                 int player_width,
                                 int player_height,
                                 const stage_collision_bounds_t *bounds,
+                                bool airborne,
                                 int *surface_y,
                                 uint8_t *attribute)
 {
@@ -193,30 +287,53 @@ bool stage_collision_find_ground(const stage_asset_t *asset,
     first_row = floor_div_16(previous_foot);
     last_row = floor_div_16(current_foot);
     if (last_row < first_row) {
+        int row = first_row;
         first_row = last_row;
+        last_row = row;
     }
 
     /* The original ground probes are three X samples at the collision
      * bounds. For a downward step, inspect every crossed tile row so a small
      * N64 frame step cannot tunnel through a one-tile surface. */
     for (int row = first_row; row <= last_row; row++) {
-        int candidate_surface = row * 16;
-        if (candidate_surface > current_foot) {
-            continue;
-        }
+        int candidate_tile_y = row * 16;
+        /* The center probe is first in func_8002CDD4 because it gets the
+         * slope resolver before the left/right flat fallback. */
         for (int sample = 0; sample < 3; sample++) {
             int x = collision_probe_x(bounds, player_left, player_width, sample);
-            uint8_t current_attribute = stage_collision_attribute(
-                asset, x, candidate_surface);
-            if (!stage_collision_is_ground(current_attribute)) {
+            int candidate_surface;
+            uint8_t current_attribute;
+            if (!collision_surface_for_attribute(asset, x, candidate_tile_y,
+                                                 current_foot, airborne,
+                                                 &candidate_surface,
+                                                 &current_attribute)) {
+                continue;
+            }
+            /* func_8002CDD4 only permits the left/right slope fallback while
+             * air_state == 0. An airborne player uses the center slope or a
+             * flat ground class, never a side slope. */
+            if (airborne && sample != 0 &&
+                stage_collision_is_slope(current_attribute)) {
+                continue;
+            }
+            if (candidate_surface > current_foot ||
+                candidate_surface < previous_foot) {
                 continue;
             }
             if (!found || candidate_surface < best_surface) {
-                /* The PS1 ground probe resolves to the top coordinate of the
-                 * solid descriptor row, which is the stage contact height. */
+                /* Choose the first surface crossed while falling, rather
+                 * than the oldest solid row in the scan range. */
                 best_surface = candidate_surface;
                 best_attribute = current_attribute;
                 found = true;
+                /* func_8002CDD4 gives the center slope resolver priority;
+                 * side probes are only a fallback when it declines. */
+                if (sample == 0 &&
+                    stage_collision_is_slope(current_attribute)) {
+                    *surface_y = best_surface;
+                    *attribute = best_attribute;
+                    return true;
+                }
             }
         }
     }
@@ -227,11 +344,16 @@ bool stage_collision_find_ground(const stage_asset_t *asset,
         int candidate_surface = floor_to_16(current_foot);
         for (int sample = 0; sample < 3; sample++) {
             int x = collision_probe_x(bounds, player_left, player_width, sample);
-            uint8_t current_attribute = stage_collision_attribute(
-                asset, x, candidate_surface);
-            if (stage_collision_is_ground(current_attribute)) {
-                best_surface = candidate_surface;
-                best_attribute = current_attribute;
+            int support_surface;
+            uint8_t support_attribute;
+            if (collision_surface_for_attribute(asset, x, candidate_surface,
+                                                 current_foot, airborne,
+                                                 &support_surface,
+                                                 &support_attribute) &&
+                support_surface <= current_foot &&
+                support_surface >= current_foot - 16) {
+                best_surface = support_surface;
+                best_attribute = support_attribute;
                 found = true;
                 break;
             }
@@ -256,25 +378,108 @@ uint8_t stage_collision_resolve_horizontal(const stage_asset_t *asset,
                                            int horizontal_delta)
 {
     int anchor_y;
-    int center_x;
-    int wall_x;
-    int resolved_anchor_x;
-    uint8_t flags = 0;
+    int start_left;
+    int direction;
+    int distance;
 
     if (!asset || !player_left || !bounds || horizontal_delta == 0) {
         return 0;
     }
 
     anchor_y = collision_anchor_y(player_top, player_height, bounds);
-    center_x = *player_left + player_width / 2 + bounds->x_offset;
-    if (horizontal_delta > 0) {
-        wall_x = center_x + bounds->half_width;
-    } else {
-        wall_x = center_x - bounds->half_width - 1;
+    start_left = *player_left - horizontal_delta;
+    direction = horizontal_delta > 0 ? 1 : -1;
+    distance = horizontal_delta > 0 ? horizontal_delta : -horizontal_delta;
+
+    /* func_8002CA18/CB58 tests only the leading edge, but the original game
+     * performs that test as the player advances. Sweeping integer pixels here
+     * retains those probe coordinates and prevents a dash from skipping a
+     * one-tile wall between its previous and current positions. */
+    for (int step = 1; step <= distance; step++) {
+        int candidate_left = start_left + step * direction;
+        int center_x = candidate_left + player_width / 2 + bounds->x_offset;
+        int wall_x = horizontal_delta > 0
+            ? center_x + bounds->half_width - 1
+            : center_x - bounds->half_width;
+
+        /* func_8002D5E4's order is center, top, bottom. */
+        for (int sample = 0; sample < 3; sample++) {
+            int y;
+            if (sample == 0) {
+                y = anchor_y + bounds->y_offset;
+            } else if (sample == 1) {
+                y = anchor_y + bounds->y_offset - bounds->half_height;
+            } else {
+                y = anchor_y + bounds->y_offset + bounds->half_height - 1;
+            }
+            uint8_t current_attribute = stage_collision_attribute(asset,
+                                                                   wall_x, y);
+            if (!stage_collision_is_wall(current_attribute)) {
+                continue;
+            }
+
+            if (horizontal_delta > 0) {
+                /* right edge is center + half_width - 1 */
+                int resolved_center = floor_to_16(wall_x) -
+                                       bounds->half_width;
+                *player_left = resolved_center - player_width / 2 -
+                               bounds->x_offset;
+            } else {
+                /* left edge is center - half_width */
+                int resolved_center = floor_to_16(wall_x) + 16 +
+                                       bounds->half_width;
+                *player_left = resolved_center - player_width / 2 -
+                               bounds->x_offset;
+            }
+
+            uint8_t flags = horizontal_delta > 0
+                ? STAGE_COLLISION_RIGHT_WALL : STAGE_COLLISION_LEFT_WALL;
+            if (stage_collision_is_spike(current_attribute)) {
+                flags |= STAGE_COLLISION_SPIKES;
+            }
+            if (stage_collision_is_wall_climbable(current_attribute)) {
+                flags |= STAGE_COLLISION_CLIMBABLE_WALL;
+            }
+            return flags;
+        }
     }
 
+    return 0;
+}
+
+uint8_t stage_collision_sample_wall_contact(const stage_asset_t *asset,
+                                            int player_left,
+                                            int player_top,
+                                            int player_width,
+                                            int player_height,
+                                            const stage_collision_bounds_t *bounds,
+                                            int wall_side)
+{
+    int anchor_y;
+    int center_x;
+    int wall_x;
+    uint8_t flags = 0;
+
+    if (!asset || !bounds || (wall_side != -1 && wall_side != 1)) {
+        return 0;
+    }
+
+    anchor_y = collision_anchor_y(player_top, player_height, bounds);
+    center_x = player_left + player_width / 2 + bounds->x_offset;
+    /* Match func_8002C808: left uses center-half_width, while the right
+     * contact is the boundary immediately beyond the inclusive right edge. */
+    wall_x = wall_side > 0
+        ? center_x + bounds->half_width
+        : center_x - bounds->half_width - 1;
+
+    /* func_8002D5E4 checks top, center, then bottom and stops at the first
+     * solid result.  Preserve that ordering because wall_climbable is a
+     * single per-contact value: a non-climbable top tile must not be
+     * overwritten by a climbable lower sample. */
     for (int sample = 0; sample < 3; sample++) {
         int y;
+        uint8_t attribute;
+
         if (sample == 0) {
             y = anchor_y + bounds->y_offset - bounds->half_height;
         } else if (sample == 1) {
@@ -282,26 +487,18 @@ uint8_t stage_collision_resolve_horizontal(const stage_asset_t *asset,
         } else {
             y = anchor_y + bounds->y_offset + bounds->half_height - 1;
         }
-        uint8_t current_attribute = stage_collision_attribute(asset, wall_x, y);
-        if (!stage_collision_is_wall(current_attribute)) {
+
+        attribute = stage_collision_attribute(asset, wall_x, y);
+        if (!stage_collision_is_wall(attribute)) {
             continue;
         }
 
-        if (horizontal_delta > 0) {
-            resolved_anchor_x = floor_to_16(wall_x) - bounds->half_width;
-            *player_left = resolved_anchor_x - player_width / 2 -
-                           bounds->x_offset;
-            flags |= STAGE_COLLISION_RIGHT_WALL;
-        } else {
-            resolved_anchor_x = floor_to_16(wall_x) + 16 + bounds->half_width;
-            *player_left = resolved_anchor_x - player_width / 2 -
-                           bounds->x_offset;
-            flags |= STAGE_COLLISION_LEFT_WALL;
-        }
-        if (stage_collision_is_spike(current_attribute)) {
+        flags |= wall_side > 0 ? STAGE_COLLISION_RIGHT_WALL
+                               : STAGE_COLLISION_LEFT_WALL;
+        if (stage_collision_is_spike(attribute)) {
             flags |= STAGE_COLLISION_SPIKES;
         }
-        if (stage_collision_is_wall_climbable(current_attribute)) {
+        if (stage_collision_is_wall_climbable(attribute)) {
             flags |= STAGE_COLLISION_CLIMBABLE_WALL;
         }
         break;
@@ -319,32 +516,45 @@ uint8_t stage_collision_resolve_ceiling(const stage_asset_t *asset,
                                         int vertical_delta)
 {
     uint8_t flags = 0;
-    int top_y;
+    int current_top;
+    int previous_top;
+    int distance;
 
     if (!asset || !player_top || !bounds || vertical_delta >= 0) {
         return 0;
     }
 
-    top_y = collision_probe_top_y(*player_top, player_height, bounds);
-    for (int sample = 0; sample < 3; sample++) {
-        int x = collision_probe_x(bounds, player_left, player_width, sample);
-        uint8_t current_attribute = stage_collision_attribute(asset, x, top_y);
-        if (!stage_collision_is_wall(current_attribute)) {
-            continue;
-        }
+    current_top = *player_top;
+    previous_top = current_top - vertical_delta;
+    distance = -vertical_delta;
 
-        /* Match the PS1 ceiling correction: move the collision probe to the
-         * bottom edge of the solid 16-pixel tile and clear its fractional
-         * position at the caller's fixed-point boundary. */
-        *player_top += floor_to_16(top_y) + 16 - top_y;
-        flags |= STAGE_COLLISION_CEILING;
-        if (stage_collision_is_spike(current_attribute)) {
-            flags |= STAGE_COLLISION_SPIKES;
+    /* The PS1 samples the upward leading edge at the current movement step.
+     * Sweep the same integer edge between the previous and current positions
+     * so a fast jump cannot cross a one-tile ceiling. */
+    for (int step = 1; step <= distance; step++) {
+        int candidate_top = previous_top - step;
+        int top_y = collision_probe_top_y(candidate_top, player_height,
+                                           bounds);
+        for (int sample = 0; sample < 3; sample++) {
+            int x = collision_probe_x(bounds, player_left, player_width, sample);
+            uint8_t current_attribute = stage_collision_attribute(asset, x,
+                                                                   top_y);
+            if (!stage_collision_is_wall(current_attribute)) {
+                continue;
+            }
+
+            /* Match func_8002CD70/func_8002D25C: put the leading probe on
+             * the bottom edge of the solid tile. */
+            *player_top = candidate_top + floor_to_16(top_y) + 16 - top_y;
+            flags |= STAGE_COLLISION_CEILING;
+            if (stage_collision_is_spike(current_attribute)) {
+                flags |= STAGE_COLLISION_SPIKES;
+            }
+            if (stage_collision_is_wall_climbable(current_attribute)) {
+                flags |= STAGE_COLLISION_CLIMBABLE_WALL;
+            }
+            return flags;
         }
-        if (stage_collision_is_wall_climbable(current_attribute)) {
-            flags |= STAGE_COLLISION_CLIMBABLE_WALL;
-        }
-        break;
     }
 
     return flags;

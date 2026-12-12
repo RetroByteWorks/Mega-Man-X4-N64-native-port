@@ -1,0 +1,305 @@
+#include "stage_objects.h"
+
+#include <string.h>
+
+typedef struct {
+    uint8_t object_id;
+    uint8_t subtype;
+    int16_t world_x;
+    int16_t world_y;
+} core_spawn_record_t;
+
+/* stage_object_records.c records 0..3 for item 0x04.  The following item
+ * 0x08 record at (4848,544) is deliberately not part of this table. */
+static const core_spawn_record_t core_spawn_records[
+    ST00_DESTRUCTIBLE_CORE_COUNT] = {
+    { 0x04, 0, 0x0CC0, 0x0168 },
+    { 0x04, 1, 0x06C8, 0x0198 },
+    { 0x04, 2, 0x08C8, 0x0198 },
+    { 0x04, 3, 0x0AC8, 0x0198 },
+};
+
+static const combat_box_t core_boxes[ST00_DESTRUCTIBLE_CORE_COUNT] = {
+    { -24, -88, 24, 160 },
+    { -24, -40, 24, 80 }, { -24, -40, 24, 80 },
+    { -24, -40, 24, 80 },
+};
+
+static const uint8_t rubble_animation_frames[14] = {
+    4, 5, 6, 7, 14, 15, 16, 17, 12, 13, 8, 9, 10, 11,
+};
+
+static uint32_t stage_effect_random(stage_objects_t *objects)
+{
+    uint32_t value;
+
+    if (objects->effect_random_state == 0) {
+        objects->effect_random_state = 0x4D595DFDu;
+    }
+    value = objects->effect_random_state;
+    value ^= value << 13;
+    value ^= value >> 17;
+    value ^= value << 5;
+    objects->effect_random_state = value;
+    return value;
+}
+
+static void stage_objects_push_visual_event(stage_objects_t *objects,
+                                            stage_visual_event_type_t type,
+                                            uint8_t variant,
+                                            int16_t world_x,
+                                            int16_t world_y)
+{
+    uint8_t next_tail;
+
+    if (!objects) {
+        return;
+    }
+    next_tail = (uint8_t)((objects->visual_event_tail + 1u) %
+                          STAGE_VISUAL_EVENT_CAPACITY);
+    if (next_tail == objects->visual_event_head) {
+        /* A full queue must not stall gameplay.  The original object pools
+         * also drop a visual spawn when no misc slot is available. */
+        return;
+    }
+    objects->visual_events[objects->visual_event_tail] = (stage_visual_event_t){
+        .type = type,
+        .variant = variant,
+        .world_x = world_x,
+        .world_y = world_y,
+    };
+    objects->visual_event_tail = next_tail;
+}
+
+/* PS1 weapon IDs 0, 9, and 0x12 are the only accepted entries in
+ * D_80108504 for this target.  Saber IDs 0x18..0x1B intentionally reject. */
+static int core_damage_for_weapon(uint8_t weapon_id)
+{
+    switch (weapon_id) {
+    case 0x00: return 3;
+    case 0x09: return 15;
+    case 0x12: return 8;
+    default: return 0;
+    }
+}
+
+void stage_objects_init(stage_objects_t *objects, int checkpoint)
+{
+    if (!objects) {
+        return;
+    }
+    memset(objects, 0, sizeof(*objects));
+    for (int index = 0; index < ST00_DESTRUCTIBLE_CORE_COUNT; index++) {
+        stage_destructible_core_t *core = &objects->cores[index];
+        core->subtype = core_spawn_records[index].subtype;
+        core->object_id = core_spawn_records[index].object_id;
+        core->tile_effect_id = (uint8_t)index;
+        core->progression_index = (uint8_t)index;
+        core->world_x = core_spawn_records[index].world_x;
+        core->world_y = core_spawn_records[index].world_y;
+        core->hurtbox = (combat_hurtbox_t){
+            .x = core->world_x, .y = core->world_y,
+            .local_box = core_boxes[index],
+            .hp = index == 0 ? 0x50 : 0x20,
+            .max_hp = index == 0 ? 0x50 : 0x20,
+        };
+        core->health_bar_max = 100;
+        core->health_bar_fill = 100;
+        core->animation_frame = rubble_animation_frames[0];
+        if (checkpoint >= 2 && index == 0) {
+            core->state = STAGE_CORE_FINISHING;
+            core->destruction_timer = 0;
+            objects->progression_flags[index] = 1;
+            objects->dragon_exit_requested = true;
+        }
+    }
+    objects->effect_random_state = 0x4D595DFDu;
+}
+
+static void core_destroy(stage_objects_t *objects, stage_asset_t *stage,
+                          stage_destructible_core_t *core)
+{
+    core->state = STAGE_CORE_DESTROYED;
+    core->destruction_timer = core->subtype == 0 ? 0x50 : 0x1E;
+    objects->progression_flags[core->progression_index] = 1;
+    if (core->subtype == 0) {
+        objects->dragon_exit_requested = true;
+    }
+    if (stage) {
+        stage_asset_apply_tile_effect(stage, core->tile_effect_id);
+    }
+    objects->pending_tile_effects |=
+        (uint8_t)(1u << core->tile_effect_id);
+    objects->terrain_revision++;
+}
+
+bool stage_objects_apply_attack(stage_objects_t *objects,
+                                stage_asset_t *stage,
+                                const combat_attack_t *attack)
+{
+    if (!objects || !attack) {
+        return false;
+    }
+    for (int index = 0; index < ST00_DESTRUCTIBLE_CORE_COUNT; index++) {
+        stage_destructible_core_t *core = &objects->cores[index];
+        int damage;
+        combat_hit_result_t result;
+        if (core->state != STAGE_CORE_INTACT) {
+            continue;
+        }
+        damage = core_damage_for_weapon(attack->weapon_id);
+        if (damage == 0 || !combat_attack_intersects(attack, &core->hurtbox)) {
+            continue;
+        }
+        result = combat_apply_hit(&core->hurtbox, attack, damage);
+        if (result == COMBAT_HIT_NONE || result == COMBAT_HIT_REJECTED) {
+            continue;
+        }
+        /* The PS1 routine writes the flash palette on the impact frame and
+         * once more on the following frame.  The main loop advances object
+         * clocks before drawing, so retain the newly-started flash for this
+         * frame and let stage_objects_update consume it on the next pass. */
+        core->feedback_ticks = STAGE_DAMAGE_FLASH_FRAMES;
+        core->flash_started_this_frame = true;
+        core->flash_palette_phase = 0;
+        core->health_bar_fill = (uint8_t)((core->hurtbox.hp * 100) /
+                                          core->hurtbox.max_hp);
+        if (result == COMBAT_HIT_DESTROYED) {
+            core_destroy(objects, stage, core);
+        }
+        return attack->consumes_on_hit;
+    }
+    return false;
+}
+
+void stage_objects_update(stage_objects_t *objects, stage_asset_t *stage)
+{
+    uint32_t effect_frame_counter;
+
+    (void)stage;
+    if (!objects) {
+        return;
+    }
+    /* The PS1 uses the global WEAPON_FRAME_COUNTER for destruction feedback;
+     * keep an equivalent stage-object clock so separate cores share the same
+     * four/eight/sixteen-frame phase instead of each starting a private one. */
+    effect_frame_counter = objects->effect_frame_counter++;
+    for (int index = 0; index < ST00_DESTRUCTIBLE_CORE_COUNT; index++) {
+        stage_destructible_core_t *core = &objects->cores[index];
+        if (core->feedback_ticks != 0) {
+            if (core->flash_started_this_frame) {
+                core->flash_started_this_frame = false;
+            } else {
+                core->feedback_ticks--;
+                if (core->feedback_ticks != 0) {
+                    core->flash_palette_phase ^= 1u;
+                }
+            }
+        }
+        if (core->state != STAGE_CORE_DESTROYED) {
+            continue;
+        }
+        if (core->destruction_timer > 0) {
+            core->destruction_timer--;
+            if ((effect_frame_counter & 3u) == 0) {
+                uint32_t random_x = stage_effect_random(objects);
+                uint32_t random_y = stage_effect_random(objects);
+                int x_offset = (int)(random_x & 0x20u);
+                int y_range = core->subtype == 0 ? 0x70 : 0x30;
+                int y_offset = (int)(random_y & (uint32_t)y_range);
+                if (stage_effect_random(objects) & 1u) {
+                    x_offset = -x_offset;
+                }
+                if (stage_effect_random(objects) & 1u) {
+                    y_offset = -y_offset;
+                }
+                stage_objects_push_visual_event(
+                    objects, STAGE_VISUAL_EVENT_EXPLOSION,
+                    (uint8_t)((objects->explosion_variant_toggle++ & 1u) ^ 1u),
+                    (int16_t)(core->world_x + x_offset),
+                    (int16_t)(core->world_y + y_offset));
+            }
+            core->animation_frame = rubble_animation_frames[
+                core->destruction_events % 14u];
+            core->destruction_events += 1;
+            if ((effect_frame_counter & 3u) == 0) {
+                core->debris_events++;
+            }
+            if ((effect_frame_counter & 15u) == 0) {
+                core->sound_events++;
+            }
+        } else {
+            core->state = STAGE_CORE_FINISHING;
+            if (core->subtype == 0) {
+                objects->background_object_relocated = true;
+            }
+        }
+    }
+}
+
+const stage_destructible_core_t *stage_objects_core(
+    const stage_objects_t *objects, int index)
+{
+    if (!objects || index < 0 || index >= ST00_DESTRUCTIBLE_CORE_COUNT) {
+        return NULL;
+    }
+    return &objects->cores[index];
+}
+
+uint8_t stage_objects_pending_tile_effects(const stage_objects_t *objects)
+{
+    return objects ? objects->pending_tile_effects : 0;
+}
+
+void stage_objects_clear_tile_effects(stage_objects_t *objects,
+                                      uint8_t effect_mask)
+{
+    if (objects) {
+        objects->pending_tile_effects &= (uint8_t)~effect_mask;
+    }
+}
+
+bool stage_objects_pop_visual_event(stage_objects_t *objects,
+                                    stage_visual_event_t *event)
+{
+    if (!objects || !event || objects->visual_event_head ==
+        objects->visual_event_tail) {
+        return false;
+    }
+    *event = objects->visual_events[objects->visual_event_head];
+    objects->visual_event_head = (uint8_t)((objects->visual_event_head + 1u) %
+                                           STAGE_VISUAL_EVENT_CAPACITY);
+    return true;
+}
+
+/* Indices 1..16 are the first three PS1 saber weapon animation groups used by
+ * the current runtime.  The weapon frame event is the active combat gate. */
+static const combat_box_t zero_saber_boxes[17] = {
+    { 0, 0, 0, 0 },
+    { -23, -43, 0x1F, 0x1F }, { -57, -43, 0x33, 0x36 },
+    { -60, -39, 0x28, 0x3A }, { -59, -16, 0x26, 0x24 },
+    { -57, 5, 0x25, 0x10 }, { -48, -9, 0x1E, 0x11 },
+    { -66, -8, 0x49, 0x11 }, { -67, -6, 0x69, 0x13 },
+    { 18, -6, 0x20, 0x14 }, { 20, -6, 0x1E, 0x0F },
+    { -13, -41, 0x2C, 0x1D }, { -81, -44, 0x5B, 0x3E },
+    { -83, -44, 0x4B, 0x4E }, { -83, -34, 0x4C, 0x44 },
+    { -83, -8, 0x4C, 0x29 }, { -50, 6, 0x28, 0x1B },
+};
+
+combat_box_t stage_zero_saber_hitbox(int animation_index, int weapon_step,
+                                     bool *active)
+{
+    /* 0x70: events 1..5; 0x71: events 6..10; 0x72: events 11..16. */
+    int event = 0;
+    if (animation_index == 0 && weapon_step >= 0 && weapon_step < 5) {
+        event = weapon_step + 1;
+    } else if (animation_index == 1 && weapon_step >= 0 && weapon_step < 5) {
+        event = weapon_step + 6;
+    } else if (animation_index == 2 && weapon_step >= 0 && weapon_step < 6) {
+        event = weapon_step + 11;
+    }
+    if (active) {
+        *active = event != 0;
+    }
+    return event != 0 ? zero_saber_boxes[event] : zero_saber_boxes[0];
+}

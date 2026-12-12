@@ -50,6 +50,12 @@ typedef struct {
     const uint8_t *descriptors;
     const uint8_t *palette;
     const uint8_t *texture_ci4;
+
+    /* Mutable world-tile entries are an environmental overlay.  Combat
+     * objects request effects through the stage API; player collision and the
+     * renderer observe the same resulting tile map. */
+    uint16_t *tile_overrides;
+    uint8_t *tile_override_valid;
 } stage_asset_t;
 
 /** Initialize a stage asset handle before its first load. */
@@ -77,6 +83,18 @@ uint8_t stage_asset_ordering_value(const stage_asset_t *asset,
 uint16_t stage_asset_block_tile(const stage_asset_t *asset,
                                 uint32_t block, uint32_t tile_x,
                                 uint32_t tile_y);
+
+uint16_t stage_asset_world_tile_entry(const stage_asset_t *asset,
+                                      uint32_t layer, uint32_t tile_x,
+                                      uint32_t tile_y);
+
+/* True when a world tile is supplied by the mutable environmental overlay. */
+bool stage_asset_world_tile_is_overridden(const stage_asset_t *asset,
+                                          uint32_t layer, uint32_t tile_x,
+                                          uint32_t tile_y);
+
+/* Apply the authoritative ST00_00 effect IDs 0..3. */
+bool stage_asset_apply_tile_effect(stage_asset_t *asset, uint8_t effect_id);
 
 /** Return one original little-endian Entry 7 u32 descriptor. */
 uint32_t stage_asset_descriptor(const stage_asset_t *asset,

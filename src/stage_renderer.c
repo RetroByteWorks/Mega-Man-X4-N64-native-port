@@ -1,4 +1,5 @@
 #include "stage_renderer.h"
+#include "ps1_clut.h"
 
 #include <libdragon.h>
 #include <stddef.h>
@@ -32,23 +33,6 @@ static bool is_st00_animated_palette_bank(uint8_t palette_bank)
     }
 }
 #endif
-
-struct stage_tile_metadata_s {
-    int16_t world_x;
-    int16_t world_y;
-    uint16_t descriptor_index;
-    uint8_t priority;
-    uint8_t ordering_lane;
-    uint8_t layer;
-    uint8_t back_layer;
-    stage_render_phase_t render_phase;
-    uint8_t semitransparent;
-    uint8_t page;
-    uint8_t palette_bank;
-    uint8_t u;
-    uint8_t v;
-    uint32_t sequence;
-};
 
 #if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
 
@@ -126,10 +110,11 @@ static int descriptor_palette_bank(uint32_t descriptor)
     uint16_t clut_id = (uint16_t)(0x7900u |
         ((descriptor & 0xF000u) >> 6) |
         ((descriptor & 0x0F00u) >> 8));
-    uint32_t clut_x = (uint32_t)(clut_id & 0x3Fu) << 4;
-    uint32_t clut_y = clut_id >> 6;
-    int palette_row = (int)clut_y - 480;
-    int palette_column = (int)(clut_x / 16u);
+    ps1_clut_address_t address = ps1_decode_clut_address(clut_id);
+    int palette_row = (int)address.y - 480;
+    /* address.x_words is already the physical coordinate; the encoded
+     * horizontal CLUT field is measured in 16-word units. */
+    int palette_column = (int)(address.x_words / 16u);
     int bank = palette_row * 16 + palette_column;
 
     return bank >= 0 && bank < (int)STG0_PALETTE_BANK_COUNT ? bank : -1;
@@ -326,8 +311,9 @@ static bool collect_stage_tile_metadata(stage_renderer_t *renderer,
                         uint16_t tile_entry;
 
                         sequence++;
-                        tile_entry = stage_asset_block_tile(
-                            asset, block, tile_x, tile_y);
+                        tile_entry = stage_asset_world_tile_entry(
+                            asset, layer, block_x * 16u + tile_x,
+                            block_y * 16u + tile_y);
                         if (tile_entry == 0) {
                             continue;
                         }
@@ -1519,7 +1505,9 @@ static uint32_t draw_stage_tiles(stage_renderer_t *renderer,
                                  stage_draw_stats_t *stats,
                                  uint32_t *metadata_cursor,
                                  uint32_t tile_budget,
-                                 uint32_t *metadata_inspected)
+                                 uint32_t *metadata_inspected,
+                                 const stage_tile_metadata_t *metadata_list,
+                                 uint32_t metadata_count)
 {
     const stage_asset_t *asset = renderer->asset;
     int last_palette_bank = -1;
@@ -1529,10 +1517,13 @@ static uint32_t draw_stage_tiles(stage_renderer_t *renderer,
     uint32_t resident_v = 0;
     bool resident_source_valid = false;
     bool additive_blender_enabled = false;
-    const bool indexed_visibility = viewport_clip && !chunk_only_record
+    const bool dynamic_metadata = metadata_list != NULL;
+    const bool indexed_visibility = !dynamic_metadata &&
+        viewport_clip && !chunk_only_record
         ? prepare_visible_candidates(renderer) : false;
-    const uint32_t iteration_count = indexed_visibility
-        ? renderer->visible_candidate_count : renderer->cached_tile_count;
+    const uint32_t iteration_count = dynamic_metadata ? metadata_count :
+        indexed_visibility ? renderer->visible_candidate_count :
+        renderer->cached_tile_count;
     uint32_t tiles_drawn = 0;
 #if STAGE_RUNTIME_DIAGNOSTICS
     uint32_t inspected = 0;
@@ -1548,7 +1539,8 @@ static uint32_t draw_stage_tiles(stage_renderer_t *renderer,
 #endif
         uint32_t index = indexed_visibility
             ? renderer->visible_candidates[iteration] : iteration;
-        const stage_tile_metadata_t *tile = &renderer->cached_tiles[index];
+        const stage_tile_metadata_t *tile = dynamic_metadata
+            ? &metadata_list[iteration] : &renderer->cached_tiles[index];
         int screen_x;
         int screen_y;
 
@@ -1560,6 +1552,14 @@ static uint32_t draw_stage_tiles(stage_renderer_t *renderer,
         }
 
         if (tile->render_phase != phase) {
+            continue;
+        }
+        /* The overlay is the authoritative replacement for both existing
+         * static tiles and newly populated empty cells.  Static metadata is
+         * retained for spatial indexing, but its old draw is suppressed. */
+        if (!dynamic_metadata && stage_asset_world_tile_is_overridden(
+                asset, tile->layer, (uint32_t)tile->world_x / 16u,
+                (uint32_t)tile->world_y / 16u)) {
             continue;
         }
 
@@ -1817,9 +1817,9 @@ static bool stage_chunk_compose_step(stage_renderer_t *renderer,
         &record->compose_metadata_index,
         STAGE_CHUNK_COMPOSE_TILE_BUDGET,
 #if STAGE_RUNTIME_DIAGNOSTICS
-        &metadata_inspected);
+        &metadata_inspected, NULL, 0);
 #else
-        NULL);
+        NULL, NULL, 0);
 #endif
     record->compose_tiles_in_step = (uint16_t)tiles_drawn;
     record->compose_step_count++;
@@ -2396,6 +2396,192 @@ bool stage_renderer_set_camera(stage_renderer_t *renderer,
     return true;
 }
 
+bool stage_renderer_refresh(stage_renderer_t *renderer)
+{
+    if (!renderer || !renderer->initialized) {
+        return false;
+    }
+    rspq_wait();
+#if STAGE_CHUNK_CACHE_EXPERIMENTAL && STAGE_SUBSTAGE == 0
+    stage_chunk_cache_shutdown(renderer);
+#endif
+#if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
+    stage_glass_span_cache_shutdown(renderer);
+#endif
+    release_spatial_visibility_index(renderer);
+    free(renderer->cached_tiles);
+    renderer->cached_tiles = NULL;
+    renderer->cached_tile_count = 0;
+    renderer->visible_candidates_valid = false;
+    if (!build_tile_cache(renderer) || !build_spatial_visibility_index(renderer)) {
+        return false;
+    }
+#if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
+    if (!stage_glass_span_cache_build(renderer)) {
+        return false;
+    }
+#endif
+    update_view_stats(renderer);
+    return true;
+}
+
+typedef struct {
+    uint16_t base_x;
+    uint16_t base_y;
+    uint8_t width;
+    uint8_t height;
+} stage_tile_effect_region_t;
+
+static const stage_tile_effect_region_t stage_tile_effect_regions[
+    STAGE_TILE_EFFECT_COUNT] = {
+    { 0xC90 / 16, 0x120 / 16, 5, 10 },
+    { 0x680 / 16, 0x130 / 16, 6, 9 },
+    { 0x880 / 16, 0x130 / 16, 6, 9 },
+    { 0xA80 / 16, 0x130 / 16, 6, 9 },
+};
+
+static bool stage_renderer_validate_effect_tiles(
+    const stage_renderer_t *renderer, uint8_t effect_mask, uint32_t *count)
+{
+    const stage_asset_t *asset;
+    uint32_t total = 0;
+
+    if (!renderer || !renderer->asset || !count ||
+        (effect_mask & (uint8_t)~0x0Fu) != 0) {
+        return false;
+    }
+    asset = renderer->asset;
+    for (uint32_t effect = 0; effect < STAGE_TILE_EFFECT_COUNT; effect++) {
+        const stage_tile_effect_region_t *region;
+        if ((effect_mask & (uint8_t)(1u << effect)) == 0) {
+            continue;
+        }
+        region = &stage_tile_effect_regions[effect];
+        for (uint32_t row = 0; row < region->height; row++) {
+            for (uint32_t column = 0; column < region->width; column++) {
+                uint32_t tile_x = region->base_x + column;
+                uint32_t tile_y = region->base_y + row;
+                uint16_t tile_entry;
+                uint16_t descriptor_index;
+                uint32_t descriptor;
+                uint32_t page;
+                int palette_bank;
+
+                if (!stage_asset_world_tile_is_overridden(asset, 0,
+                                                          tile_x, tile_y)) {
+                    continue;
+                }
+                tile_entry = stage_asset_world_tile_entry(asset, 0, tile_x,
+                                                          tile_y);
+                if (tile_entry == 0) {
+                    continue;
+                }
+                descriptor_index = tile_entry & STAGE_TILE_ENTRY_DESCRIPTOR_MASK;
+                descriptor = stage_asset_descriptor(asset, descriptor_index);
+                page = (descriptor >> 24) & 0xFFu;
+                palette_bank = descriptor_palette_bank(descriptor);
+                if (descriptor_index >= asset->descriptor_count ||
+                    page >= asset->texture_page_count || palette_bank < 0 ||
+                    palette_bank >= (int)asset->palette_bank_count) {
+                    return false;
+                }
+                total++;
+            }
+        }
+    }
+    *count = total;
+    return total <= STAGE_DYNAMIC_EFFECT_TILE_CAPACITY;
+}
+
+bool stage_renderer_sync_tile_effects(stage_renderer_t *renderer,
+                                      uint8_t effect_mask)
+{
+    const stage_asset_t *asset;
+    uint8_t desired_mask;
+    uint32_t tile_count;
+    uint32_t sequence = 0;
+
+    if (!renderer || !renderer->initialized ||
+        (effect_mask & (uint8_t)~0x0Fu) != 0) {
+        return false;
+    }
+    desired_mask = renderer->applied_tile_effects | effect_mask;
+    if (desired_mask == renderer->applied_tile_effects) {
+        return true;
+    }
+    if (!stage_renderer_validate_effect_tiles(renderer, desired_mask,
+                                              &tile_count)) {
+        return false;
+    }
+
+    /* Validation completed before the fixed pool is changed.  The fill pass
+     * therefore cannot leave a partially rebuilt cache on malformed data. */
+    asset = renderer->asset;
+    for (uint32_t effect = 0; effect < STAGE_TILE_EFFECT_COUNT; effect++) {
+        const stage_tile_effect_region_t *region;
+        if ((desired_mask & (uint8_t)(1u << effect)) == 0) {
+            continue;
+        }
+        region = &stage_tile_effect_regions[effect];
+        for (uint32_t row = 0; row < region->height; row++) {
+            for (uint32_t column = 0; column < region->width; column++) {
+                uint32_t tile_x = region->base_x + column;
+                uint32_t tile_y = region->base_y + row;
+                uint16_t tile_entry;
+                bool back_layer;
+                uint32_t ordering_index;
+                uint8_t ordering_lane;
+                uint16_t descriptor_index;
+                uint32_t descriptor;
+                int palette_bank;
+
+                if (!stage_asset_world_tile_is_overridden(asset, 0,
+                                                          tile_x, tile_y)) {
+                    continue;
+                }
+                tile_entry = stage_asset_world_tile_entry(asset, 0, tile_x,
+                                                          tile_y);
+                if (tile_entry == 0) {
+                    continue;
+                }
+                back_layer = (tile_entry & STAGE_TILE_ENTRY_BACK_LAYER) != 0;
+                ordering_index = back_layer ? back_ordering_indices[0]
+                                            : front_ordering_indices[0];
+                ordering_lane = stage_asset_ordering_value(asset,
+                                                            ordering_index);
+                descriptor_index = tile_entry & STAGE_TILE_ENTRY_DESCRIPTOR_MASK;
+                descriptor = stage_asset_descriptor(asset, descriptor_index);
+                palette_bank = descriptor_palette_bank(descriptor);
+                renderer->dynamic_effect_tiles[sequence++] = (stage_tile_metadata_t){
+                    .world_x = (int16_t)(tile_x * 16u),
+                    .world_y = (int16_t)(tile_y * 16u),
+                    .descriptor_index = descriptor_index,
+                    .priority = ordering_lane,
+                    .ordering_lane = ordering_lane,
+                    .layer = 0,
+                    .back_layer = back_layer,
+                    .render_phase = stage_phase_for_lane(asset, ordering_lane),
+                    .semitransparent =
+                        (tile_entry & STAGE_TILE_ENTRY_SEMITRANSPARENT) != 0,
+                    .page = (uint8_t)((descriptor >> 24) & 0xFFu),
+                    .palette_bank = (uint8_t)palette_bank,
+                    .u = (uint8_t)((descriptor >> 12) & 0xF0u),
+                    .v = (uint8_t)((descriptor >> 16) & 0xF0u),
+                    .sequence = sequence,
+                };
+            }
+        }
+    }
+    if (sequence != tile_count) {
+        return false;
+    }
+    sort_draw_ops(renderer->dynamic_effect_tiles, tile_count);
+    renderer->dynamic_effect_tile_count = (uint16_t)tile_count;
+    renderer->applied_tile_effects = desired_mask;
+    renderer->dynamic_effects_active = desired_mask != 0;
+    return true;
+}
+
 bool stage_renderer_set_active_palette_bank_ps1(stage_renderer_t *renderer,
                                                 uint8_t palette_bank,
                                                 const uint16_t *ps1_words)
@@ -2484,6 +2670,11 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
         if (tile->render_phase != phase) {
             continue;
         }
+        if (stage_asset_world_tile_is_overridden(
+                asset, tile->layer, (uint32_t)tile->world_x / 16u,
+                (uint32_t)tile->world_y / 16u)) {
+            continue;
+        }
         if (indexed_visibility) {
             screen_x = (int)tile->world_x - renderer->config.world_x;
             screen_y = (int)tile->world_y - renderer->config.world_y;
@@ -2564,6 +2755,21 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
         stage_set_indexed_blend_state(false);
     }
 
+    if (renderer->dynamic_effect_tile_count != 0) {
+        stage_draw_stats_t dynamic_stats = { 0 };
+        rdpq_set_mode_standard();
+        rdpq_mode_tlut(TLUT_RGBA16);
+        rdpq_mode_alphacompare(1);
+        draw_stage_tiles(renderer, phase, renderer->config.world_x,
+                         renderer->config.world_y, true, NULL, false,
+                         palette_cache_ptr, &dynamic_stats, NULL, 0, NULL,
+                         renderer->dynamic_effect_tiles,
+                         renderer->dynamic_effect_tile_count);
+        visible_count += dynamic_stats.visible_tiles;
+        semitransparent_count += dynamic_stats.semitransparent_tiles;
+        palette_count += dynamic_stats.palette_uploads;
+    }
+
     renderer->visible_tile_count = (uint16_t)visible_count;
     renderer->semitransparent_tile_count = (uint16_t)semitransparent_count;
     if (palette_cache_ptr) {
@@ -2576,7 +2782,8 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
     stage_draw_stats_t cached_stats = { 0 };
     stage_draw_stats_t reference_stats = { 0 };
     uint32_t draw_start = TICKS_READ();
-    if (phase == STAGE_RENDER_PHASE_PRE_PLAYER) {
+    if (phase == STAGE_RENDER_PHASE_PRE_PLAYER &&
+        !renderer->dynamic_effects_active) {
         stage_chunk_update_working_set(renderer);
     }
     stage_tlut_cache_t palette_cache;
@@ -2592,7 +2799,8 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
 #if STAGE_CHUNK_CACHE_EXPERIMENTAL && STAGE_SUBSTAGE == 0
     const uint16_t visible_ready_chunks =
         stage_chunk_visible_ready_count(renderer);
-    const bool has_visible_ready = visible_ready_chunks != 0;
+    const bool has_visible_ready = visible_ready_chunks != 0 &&
+        !renderer->dynamic_effects_active;
 #if STAGE_RUNTIME_DIAGNOSTICS
     renderer->frame_diag.visible_ready_chunks = visible_ready_chunks;
 #endif
@@ -2624,7 +2832,8 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
         uint32_t fallback_start = TICKS_READ();
         draw_stage_tiles(renderer, phase, renderer->config.world_x,
                          renderer->config.world_y, true, NULL, true,
-                         palette_cache_ptr, &reference_stats, NULL, 0, NULL);
+                         palette_cache_ptr, &reference_stats, NULL, 0, NULL,
+                         NULL, 0);
         uint32_t fallback_end = TICKS_READ();
 #if STAGE_RUNTIME_DIAGNOSTICS
         renderer->frame_diag.fallback_us = TICKS_TO_US(
@@ -2635,7 +2844,8 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
         uint32_t fallback_start = TICKS_READ();
         draw_stage_tiles(renderer, phase, renderer->config.world_x,
                          renderer->config.world_y, true, NULL, false,
-                         palette_cache_ptr, &reference_stats, NULL, 0, NULL);
+                         palette_cache_ptr, &reference_stats, NULL, 0, NULL,
+                         NULL, 0);
         uint32_t fallback_end = TICKS_READ();
 #if STAGE_RUNTIME_DIAGNOSTICS
         renderer->frame_diag.fallback_us = TICKS_TO_US(
@@ -2647,13 +2857,23 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
     uint32_t fallback_start = TICKS_READ();
     draw_stage_tiles(renderer, phase, renderer->config.world_x,
                      renderer->config.world_y, true, NULL, false,
-                     palette_cache_ptr, &reference_stats, NULL, 0, NULL);
+                     palette_cache_ptr, &reference_stats, NULL, 0, NULL,
+                     NULL, 0);
     uint32_t fallback_end = TICKS_READ();
 #if STAGE_RUNTIME_DIAGNOSTICS
     renderer->frame_diag.fallback_us = TICKS_TO_US(
         TICKS_DISTANCE(fallback_start, fallback_end));
 #endif
 #endif
+
+    if (renderer->dynamic_effect_tile_count != 0) {
+        rdpq_mode_tlut(TLUT_RGBA16);
+        draw_stage_tiles(renderer, phase, renderer->config.world_x,
+                         renderer->config.world_y, true, NULL, false,
+                         palette_cache_ptr, &reference_stats, NULL, 0, NULL,
+                         renderer->dynamic_effect_tiles,
+                         renderer->dynamic_effect_tile_count);
+    }
 
     renderer->visible_tile_count = (uint16_t)(
         cached_stats.visible_tiles + reference_stats.visible_tiles);
@@ -3062,10 +3282,111 @@ void stage_renderer_draw_phase(stage_renderer_t *renderer,
                                stage_render_phase_t phase)
 {
 #if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
-    stage_renderer_draw_phase_span_cpu_diagnostic(renderer, phase);
+    if (renderer && renderer->dynamic_effect_tile_count != 0) {
+        /* The span diagnostic owns a static metadata walk.  Once a mutable
+         * effect exists, use the normal indexed path so overridden static
+         * tiles and their fixed replacement entries are both honored. */
+        stage_renderer_draw_internal(renderer, phase, 0);
+    } else {
+        stage_renderer_draw_phase_span_cpu_diagnostic(renderer, phase);
+    }
 #else
     stage_renderer_draw_internal(renderer, phase, 0);
 #endif
+}
+
+void stage_renderer_draw_silhouette_target(
+    stage_renderer_t *renderer, const stage_flash_target_t *target)
+{
+    const stage_asset_t *asset;
+    uint16_t flash_palette[16] __attribute__((aligned(8)));
+    surface_t page_surface;
+    int target_right;
+    int target_bottom;
+    const uint16_t flash_white = 0xFFFFu;
+
+    if (!renderer || !renderer->initialized || !target ||
+        target->width == 0 || target->height == 0 ||
+        target->layer >= STG0_LAYER_COUNT) {
+        return;
+    }
+
+    asset = renderer->asset;
+    if (!asset) {
+        return;
+    }
+    target_right = target->world_x + target->width;
+    target_bottom = target->world_y + target->height;
+
+    rdpq_mode_push();
+    rdpq_set_mode_standard();
+    /* Do not inherit any shade/primitive modulation or framebuffer blend from
+     * the stage draw.  Every visible CI4 pixel must replace the destination
+     * with its exact TLUT color at full opacity. */
+    rdpq_mode_combiner(RDPQ_COMBINER_TEX);
+    rdpq_mode_blender(0);
+    rdpq_mode_tlut(TLUT_RGBA16);
+    rdpq_mode_alphacompare(1);
+
+    page_surface = surface_make(NULL, FMT_CI4, STG0_TEXTURE_PAGE_WIDTH,
+                                STG0_TEXTURE_PAGE_HEIGHT,
+                                STG0_TEXTURE_PAGE_WIDTH / 2);
+    for (uint32_t index = 0; index < renderer->cached_tile_count; index++) {
+        const stage_tile_metadata_t *tile = &renderer->cached_tiles[index];
+        const uint8_t *page_data;
+        int crop_left;
+        int crop_top;
+        int crop_right;
+        int crop_bottom;
+        int screen_x;
+        int screen_y;
+
+        if (tile->layer != target->layer ||
+            tile->world_x >= target_right || tile->world_y >= target_bottom ||
+            tile->world_x + 16 <= target->world_x ||
+            tile->world_y + 16 <= target->world_y ||
+            stage_asset_world_tile_is_overridden(
+                asset, tile->layer, (uint32_t)tile->world_x / 16u,
+                (uint32_t)tile->world_y / 16u)) {
+            continue;
+        }
+
+        page_data = stage_asset_texture_page(asset, tile->page);
+        if (!page_data) {
+            continue;
+        }
+        crop_left = target->world_x > tile->world_x
+            ? target->world_x - tile->world_x : 0;
+        crop_top = target->world_y > tile->world_y
+            ? target->world_y - tile->world_y : 0;
+        crop_right = target_right < tile->world_x + 16
+            ? target_right - tile->world_x : 16;
+        crop_bottom = target_bottom < tile->world_y + 16
+            ? target_bottom - tile->world_y : 16;
+        if (crop_left >= crop_right || crop_top >= crop_bottom) {
+            continue;
+        }
+
+        page_surface.buffer = (void *)page_data;
+        /* Replace every visible indexed pixel in this object region with
+         * opaque white. Palette index zero is the validated transparent entry
+         * and remains transparent, preserving the original sprite silhouette. */
+        flash_palette[0] = 0x0000u;
+        for (int palette_index = 1; palette_index < 16; palette_index++) {
+            flash_palette[palette_index] = flash_white;
+        }
+        rdpq_tex_upload_tlut(flash_palette, 0, 16);
+        rdpq_tex_upload_sub(TILE0, &page_surface, &(rdpq_texparms_t){
+            .palette = 0,
+        }, tile->u, tile->v, tile->u + 16, tile->v + 16);
+        screen_x = (int)tile->world_x - renderer->config.world_x;
+        screen_y = (int)tile->world_y - renderer->config.world_y;
+        rdpq_texture_rectangle(
+            TILE0, screen_x + crop_left, screen_y + crop_top,
+            screen_x + crop_right, screen_y + crop_bottom,
+            tile->u + crop_left, tile->v + crop_top);
+    }
+    rdpq_mode_pop();
 }
 
 void stage_renderer_draw(stage_renderer_t *renderer)
@@ -3080,8 +3401,12 @@ void stage_renderer_draw_phase_diagnostic(stage_renderer_t *renderer,
                                           uint32_t frame_duration_us)
 {
 #if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
-    (void)frame_duration_us;
-    stage_renderer_draw_phase_span_cpu_diagnostic(renderer, phase);
+    if (renderer && renderer->dynamic_effect_tile_count != 0) {
+        stage_renderer_draw_internal(renderer, phase, frame_duration_us);
+    } else {
+        (void)frame_duration_us;
+        stage_renderer_draw_phase_span_cpu_diagnostic(renderer, phase);
+    }
 #else
     stage_renderer_draw_internal(renderer, phase, frame_duration_us);
 #endif
