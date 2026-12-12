@@ -1,0 +1,57 @@
+#ifndef MMX4_COMBAT_H
+#define MMX4_COMBAT_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/* Combat coordinates are integer world pixels.  Camera coordinates never
+ * enter this layer.  The box is the original PS1 origin-plus-extent form. */
+typedef struct {
+    int16_t x;
+    int16_t y;
+    uint16_t width;
+    uint16_t height;
+} combat_box_t;
+
+typedef struct {
+    int x;
+    int y;
+    combat_box_t local_box;
+    bool facing_left;
+    uint32_t token;
+    uint8_t weapon_id;
+    uint8_t damage;
+    bool consumes_on_hit;
+} combat_attack_t;
+
+typedef struct {
+    int x;
+    int y;
+    combat_box_t local_box;
+    int hp;
+    int max_hp;
+    uint32_t last_hit_token;
+    bool has_last_hit_token;
+} combat_hurtbox_t;
+
+typedef enum {
+    COMBAT_HIT_NONE = 0,
+    COMBAT_HIT_REJECTED = 1,
+    COMBAT_HIT_ACCEPTED = 2,
+    COMBAT_HIT_DESTROYED = 3,
+} combat_hit_result_t;
+
+combat_box_t combat_world_box(int origin_x, int origin_y,
+                              combat_box_t local_box, bool facing_left);
+bool combat_boxes_overlap(combat_box_t left, combat_box_t right);
+bool combat_attack_intersects(const combat_attack_t *attack,
+                              const combat_hurtbox_t *target);
+
+/* A token is the PS1 weapon-instance/event token.  Reusing the same token
+ * cannot damage one target twice, but a later saber event may use a new token.
+ * The target's damage profile is deliberately supplied by the caller. */
+combat_hit_result_t combat_apply_hit(combat_hurtbox_t *target,
+                                     const combat_attack_t *attack,
+                                     int damage);
+
+#endif

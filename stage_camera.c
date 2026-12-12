@@ -1,0 +1,178 @@
+#include "stage_camera.h"
+
+typedef struct {
+    int16_t trigger_x;
+    int16_t min_x;
+    int16_t max_x;
+} stage_camera_checkpoint_t;
+
+/* These are the original checkpoint-trigger X positions and the checkpoint
+ * camera profiles from D_800F3314. */
+static const stage_camera_checkpoint_t st00_checkpoints[] = {
+    { 1360, 1200, 2976 },
+    { 3440, 3280, 4544 },
+};
+
+static const stage_camera_checkpoint_t st01_checkpoints[] = {
+    { 1616, 1456, 4528 },
+    { 3936, 3856, 4528 },
+};
+
+/* ST00_00 effect-00 scripts 4, 0, 1, 2, 3, and 5.  The Y ranges are part of
+ * the original activation test even though this N64 pass intentionally keeps
+ * the camera's visible Y origin fixed at 256. */
+static const stage_camera_trigger_t st00_triggers[] = {
+    { 3008, 3024, 256, 432, -1,   2976 },
+    { 3824, 3839, 256, 448, -1,   -1   },
+    { 3840, 3856, 256, 463, -1,   -1   },
+    { 4336, 4351, 384, 608, -1,   -1   },
+    { 4352, 4368, 384, 608, -1,   -1   },
+    { 4528, 4544, 384, 608, 4368, -1   },
+};
+
+static int clamp_camera_x(const stage_camera_t *camera, int world_x)
+{
+    if (world_x < camera->min_x) {
+        return camera->min_x;
+    }
+    if (world_x > camera->max_x) {
+        return camera->max_x;
+    }
+    return world_x;
+}
+
+void stage_camera_init(stage_camera_t *camera, int substage)
+{
+    if (!camera) {
+        return;
+    }
+
+    int max_x = substage == 0 ? 2976 : 4528;
+    *camera = (stage_camera_t){
+        .world_x = substage == 0 ? 40 : 0,
+        .world_y = STAGE_CAMERA_WORLD_Y,
+        .min_x = 0,
+        .max_x = max_x,
+        .target_min_x = 0,
+        .target_max_x = max_x,
+        .viewport_width = STAGE_CAMERA_VIEWPORT_WIDTH,
+        .viewport_height = STAGE_CAMERA_VIEWPORT_HEIGHT,
+        .substage = (uint8_t)substage,
+        .checkpoint = 0,
+        .trigger_mask = 0,
+    };
+}
+
+static int approach_bound(int current, int target)
+{
+    if (current < target) {
+        current += STAGE_CAMERA_BOUND_STEP;
+        return current > target ? target : current;
+    }
+    if (current > target) {
+        current -= STAGE_CAMERA_BOUND_STEP;
+        return current < target ? target : current;
+    }
+    return current;
+}
+
+static void apply_checkpoint_profile(stage_camera_t *camera,
+                                     const stage_camera_checkpoint_t *profile)
+{
+    camera->target_min_x = profile->min_x;
+    camera->target_max_x = profile->max_x;
+}
+
+static void update_checkpoint_profile(stage_camera_t *camera,
+                                      int substage,
+                                      int player_center_world_x)
+{
+    const stage_camera_checkpoint_t *checkpoints = substage == 0
+        ? st00_checkpoints : st01_checkpoints;
+    const int checkpoint_count = substage == 0
+        ? (int)(sizeof(st00_checkpoints) / sizeof(st00_checkpoints[0]))
+        : (int)(sizeof(st01_checkpoints) / sizeof(st01_checkpoints[0]));
+
+    while (camera->checkpoint < checkpoint_count &&
+           player_center_world_x >=
+               checkpoints[camera->checkpoint].trigger_x) {
+        apply_checkpoint_profile(camera, &checkpoints[camera->checkpoint]);
+        camera->checkpoint++;
+    }
+}
+
+static void update_camera_triggers(stage_camera_t *camera,
+                                   int player_center_world_x,
+                                   int player_world_y)
+{
+    for (uint8_t index = 0;
+         index < (uint8_t)(sizeof(st00_triggers) / sizeof(st00_triggers[0]));
+         index++) {
+        const stage_camera_trigger_t *trigger = &st00_triggers[index];
+        if (camera->trigger_mask & (uint8_t)(1u << index)) {
+            continue;
+        }
+        if (player_center_world_x >= trigger->x_min &&
+            player_center_world_x <= trigger->x_max &&
+            player_world_y >= trigger->y_min &&
+            player_world_y <= trigger->y_max) {
+            if (trigger->target_min_x >= 0) {
+                camera->target_min_x = trigger->target_min_x;
+            }
+            if (trigger->target_max_x >= 0) {
+                camera->target_max_x = trigger->target_max_x;
+            }
+            camera->trigger_mask |= (uint8_t)(1u << index);
+        }
+    }
+}
+
+static void ease_camera_bounds(stage_camera_t *camera)
+{
+    camera->min_x = (int16_t)approach_bound(camera->min_x,
+                                            camera->target_min_x);
+    camera->max_x = (int16_t)approach_bound(camera->max_x,
+                                            camera->target_max_x);
+}
+
+void stage_camera_update(stage_camera_t *camera,
+                         int player_center_world_x,
+                         int player_world_y)
+{
+    int target_x;
+
+    if (!camera) {
+        return;
+    }
+
+    /* The N64 build has no stage-object allocator yet, so the two original
+     * checkpoint effect records are represented by their exact X tests. */
+    update_checkpoint_profile(camera, camera->substage,
+                              player_center_world_x);
+
+    /* Camera effect 00 exists in ST00_00 only.  The ST00_01 build retains its
+     * independent checkpoint profiles and does not consume these triggers. */
+    if (camera->substage == 0) {
+        update_camera_triggers(camera, player_center_world_x, player_world_y);
+    }
+
+    /* The original ST00 camera keeps the player around the horizontal center.
+     * With the checkpoint-0 origin, X's initial center is exactly at this
+     * threshold, so the camera remains still until movement crosses it. */
+    target_x = player_center_world_x - STAGE_CAMERA_FOLLOW_SCREEN_X;
+    if (target_x != camera->world_x) {
+        camera->world_x = (int16_t)clamp_camera_x(camera, target_x);
+    }
+    ease_camera_bounds(camera);
+    camera->world_y = STAGE_CAMERA_WORLD_Y;
+}
+
+int stage_camera_world_to_screen_x(const stage_camera_t *camera, int world_x)
+{
+    return camera ? world_x - camera->world_x : world_x;
+}
+
+int stage_camera_world_to_screen_y(const stage_camera_t *camera, int world_y)
+{
+    return camera ? world_y - camera->world_y : world_y;
+}
