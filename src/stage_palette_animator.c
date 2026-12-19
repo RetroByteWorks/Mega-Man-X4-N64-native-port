@@ -103,17 +103,21 @@ bool stage_palette_animator_init(stage_palette_animator_t *animator,
             stage_palette_animator_shutdown(animator);
             return false;
         }
+#if STAGE_PALETTE_ANIMATION_DIAGNOSTICS
         debugf("stage palette anim: init subtype=%u bank=%02X frame=%u..%u timer=%u\n",
                (unsigned)index, (unsigned)definition->target_bank,
                (unsigned)definition->first_frame,
                (unsigned)definition->last_frame,
                (unsigned)definition->timer_value);
+#endif
     }
 
     animator->initialized = true;
+#if STAGE_PALETTE_ANIMATION_DIAGNOSTICS
     debugf("stage palette anim: ST00_00 loaded %u bytes, animators=%u\n",
            (unsigned)animator->resource_size,
            (unsigned)STAGE_PALETTE_ANIMATOR_COUNT);
+#endif
     return true;
 }
 
@@ -136,9 +140,11 @@ void stage_palette_animator_update(stage_palette_animator_t *animator)
             }
             animator->states[index].timer = definition->timer_value;
             if (animator_copy_frame(animator, index)) {
+#if STAGE_PALETTE_ANIMATION_DIAGNOSTICS
                 debugf("stage palette anim: step subtype=%u bank=%02X frame=%u\n",
                        (unsigned)index, (unsigned)definition->target_bank,
                        (unsigned)animator->states[index].frame);
+#endif
             }
         }
     }

@@ -24,7 +24,26 @@
 #define STG0_TEXTURE_PAGE_WIDTH 256u
 #define STG0_TEXTURE_PAGE_HEIGHT 256u
 #define STG0_TEXTURE_PAGE_BYTES 32768u
-#define STG0_SECTION_COUNT 6u
+#define STG0_SOURCE_SECTION_COUNT 6u
+#define STG0_SECTION_COUNT 7u
+#define STG0_RENDERER_CACHE_MAGIC 0x52434348u /* "RCCH" */
+#define STG0_RENDERER_CACHE_VERSION 2u
+#define STG0_RENDERER_CACHE_HEADER_SIZE 80u
+#define STG0_RENDERER_CACHE_METADATA_BYTES 20u
+#define STG0_SPATIAL_BUCKET_COUNT (STG0_LAYOUT_WIDTH * STG0_LAYOUT_HEIGHT)
+#define STG0_SPATIAL_BUCKET_OFFSET_COUNT (STG0_SPATIAL_BUCKET_COUNT + 1u)
+
+typedef struct {
+    const uint8_t *data;
+    uint32_t size;
+    uint32_t source_payload_crc32;
+    uint32_t tile_count;
+    uint32_t spatial_index_count;
+    const uint8_t *metadata;
+    const uint8_t *bucket_offsets;
+    const uint8_t *spatial_indices;
+    const uint8_t *tlut;
+} stage_renderer_cache_view_t;
 
 typedef struct {
     uint8_t *buffer;
@@ -50,6 +69,7 @@ typedef struct {
     const uint8_t *descriptors;
     const uint8_t *palette;
     const uint8_t *texture_ci4;
+    stage_renderer_cache_view_t renderer_cache;
 
     /* Mutable world-tile entries are an environmental overlay.  Combat
      * objects request effects through the stage API; player collision and the
@@ -107,5 +127,9 @@ uint16_t stage_asset_palette_word(const stage_asset_t *asset,
 /** Return the packed 4bpp CI4 page, or NULL for an invalid page. */
 const uint8_t *stage_asset_texture_page(const stage_asset_t *asset,
                                         uint32_t page);
+
+/** Return the validated optional offline renderer cache, or NULL. */
+const stage_renderer_cache_view_t *stage_asset_renderer_cache(
+    const stage_asset_t *asset);
 
 #endif

@@ -16,9 +16,11 @@
 #include "stage_palette_animator.h"
 #include "stage_searchlight.h"
 #include "stage_glass_diagnostic.h"
+#include "title_screen.h"
 #include "player_wall_logic.h"
 #include "player_simulation.h"
 #include "player_simulation_scheduler.h"
+#include "directional_input.h"
 #include "wall_animation_runtime.h"
 
 /* Keep stage loading compiled but inactive until runtime rendering is ready. */
@@ -118,6 +120,39 @@ static void stage_draw_st00_sky(void)
  * load/spawn/draw path.  It does not alter the default render path. */
 #ifndef STAGE_EFFECT_RUNTIME_DIAGNOSTICS
 #define STAGE_EFFECT_RUNTIME_DIAGNOSTICS 0
+#endif
+
+/* Set to 1 for event-based ISViewer tracing of Normal X's existing D-pad
+ * double-tap dash path.  This observes the path without changing it. */
+#ifndef NORMAL_X_DASH_INPUT_DIAGNOSTICS
+#define NORMAL_X_DASH_INPUT_DIAGNOSTICS 0
+#endif
+
+/* Startup character selection is a build-time development configuration. */
+#ifndef MMX4_STARTUP_CHARACTER
+#define MMX4_STARTUP_CHARACTER 0
+#endif
+
+#ifndef MMX4_CHARACTER_SCOPED_INIT
+#define MMX4_CHARACTER_SCOPED_INIT 1
+#endif
+
+#ifndef MMX4_STARTUP_PROFILE
+#define MMX4_STARTUP_PROFILE 0
+#endif
+
+#ifndef MMX4_SKIP_CI4_SUPPORT
+#define MMX4_SKIP_CI4_SUPPORT 1
+#endif
+
+/* Character switching remains in the source for later re-enablement, but is
+ * intentionally disabled while initialization is character-scoped. */
+#ifndef MMX4_LIVE_CHARACTER_SWITCHING
+#define MMX4_LIVE_CHARACTER_SWITCHING 0
+#endif
+
+#if MMX4_STARTUP_CHARACTER != 0 && MMX4_STARTUP_CHARACTER != 2
+#error "MMX4_STARTUP_CHARACTER must select Normal X (0) or Zero (2)"
 #endif
 
 // ============================================================================
@@ -325,6 +360,105 @@ typedef struct {
 // so walking animation time follows display refreshes instead of loop speed.
 static volatile uint32_t display_vblank_count;
 static volatile uint32_t display_last_vblank_ticks;
+
+uint32_t mmx4_display_vblank_count(void)
+{
+    return display_vblank_count;
+}
+
+typedef struct {
+    const char *name;
+    uint32_t start_ticks;
+    uint32_t elapsed_ticks;
+    uint32_t requested_count;
+    uint32_t loaded_count;
+    uint32_t failed_count;
+    uint32_t decoded_surface_bytes;
+    uint32_t decoded_palette_bytes;
+} startup_profile_phase_t;
+
+static startup_profile_phase_t *startup_profile_active_phase;
+
+static void startup_profile_begin(startup_profile_phase_t *phase,
+                                  const char *name)
+{
+    if (!phase) {
+        return;
+    }
+    memset(phase, 0, sizeof(*phase));
+    phase->name = name;
+    phase->start_ticks = TICKS_READ();
+    startup_profile_active_phase = phase;
+}
+
+static void startup_profile_end(startup_profile_phase_t *phase)
+{
+    if (!phase) {
+        return;
+    }
+    phase->elapsed_ticks = TICKS_DISTANCE(phase->start_ticks, TICKS_READ());
+    if (startup_profile_active_phase == phase) {
+        startup_profile_active_phase = NULL;
+    }
+#if MMX4_STARTUP_PROFILE
+    debugf("startup-profile: phase=%s elapsed_us=%u requested=%u loaded=%u "
+           "failed=%u decoded_surface_bytes=%u decoded_palette_bytes=%u\n",
+           phase->name ? phase->name : "unknown",
+           (unsigned)TICKS_TO_US(phase->elapsed_ticks),
+           (unsigned)phase->requested_count,
+           (unsigned)phase->loaded_count,
+           (unsigned)phase->failed_count,
+           (unsigned)phase->decoded_surface_bytes,
+           (unsigned)phase->decoded_palette_bytes);
+#else
+    (void)phase;
+#endif
+}
+
+static void startup_profile_report_skipped(const char *name)
+{
+#if MMX4_STARTUP_PROFILE
+    debugf("startup-profile: phase=%s skipped=1 requested=0 loaded=0 "
+           "failed=0 decoded_surface_bytes=0 decoded_palette_bytes=0\n",
+           name ? name : "unknown");
+#else
+    (void)name;
+#endif
+}
+
+/* sprite_load returns the final uncompressed sprite allocation.  The
+ * profiler records its decoded texture/palette surfaces without changing the
+ * loader or adding a second DFS read.  Allocator metadata and extended sprite
+ * sections are intentionally not guessed here. */
+static sprite_t *startup_profile_sprite_load(const char *path)
+{
+    uint32_t load_start = TICKS_READ();
+    sprite_t *sprite = sprite_load(path);
+    startup_profile_phase_t *phase = startup_profile_active_phase;
+
+    if (!phase) {
+        return sprite;
+    }
+    phase->requested_count++;
+    if (!sprite) {
+        phase->failed_count++;
+    } else {
+        surface_t pixels = sprite_get_pixels(sprite);
+        int palette_colors = sprite_get_palette_used_colors(sprite);
+        phase->loaded_count++;
+        phase->decoded_surface_bytes +=
+            (uint32_t)pixels.stride * (uint32_t)pixels.height;
+        if (palette_colors > 0) {
+            phase->decoded_palette_bytes += (uint32_t)palette_colors * 2u;
+        }
+    }
+    phase->elapsed_ticks += TICKS_DISTANCE(load_start, TICKS_READ());
+    return sprite;
+}
+
+/* Keep the production call sites unchanged while allowing the startup
+ * profiler to observe every sprite load from this translation unit. */
+#define sprite_load(path) startup_profile_sprite_load(path)
 
 static void count_display_vblank(void) {
     display_vblank_count++;
@@ -1769,6 +1903,29 @@ int main(void) {
     rdpq_init();
     joypad_init();
     dfs_init(DFS_DEFAULT_LOCATION);
+
+    /* Keep the first visible frame independent of stage, character, combat,
+     * and gameplay asset loading. The title state owns and releases its two
+     * temporary sprites before this block begins. */
+    uint32_t title_start_ticks = 0;
+    bool title_screen_completed = title_screen_run(&title_start_ticks);
+    if (title_screen_completed) {
+        debugf("title: Start -> Sky Lagoon intro initialization\n");
+    } else {
+        debugf("title: ERROR title initialization failed; proceeding to gameplay initialization\n");
+    }
+
+    uint32_t gameplay_init_start_ticks = TICKS_READ();
+    Character selected_character = (Character)MMX4_STARTUP_CHARACTER;
+    startup_profile_phase_t stage_load_phase;
+    startup_profile_phase_t stage_renderer_phase;
+    startup_profile_phase_t normal_x_phase;
+    startup_profile_phase_t fourth_armor_phase;
+    startup_profile_phase_t zero_phase;
+    startup_profile_phase_t combat_effect_phase;
+#if !MMX4_SKIP_CI4_SUPPORT
+    startup_profile_phase_t ci4_phase;
+#endif
     render_queue_init(&player_render_queue, RENDER_QUEUE_FIXED_ORDER, NULL);
     combat_effect_system_t combat_effects;
     combat_effects_init(&combat_effects);
@@ -1788,18 +1945,27 @@ int main(void) {
     bool st00_collision_ready = false;
     stage_objects_init(&st00_objects, 0);
     stage_asset_init(&st00_stage);
-    if (!stage_asset_load(&st00_stage)) {
+    startup_profile_begin(&stage_load_phase, "stage_load_parse");
+    bool stage_asset_ready = stage_asset_load(&st00_stage);
+    stage_load_phase.requested_count = 1;
+    if (!stage_asset_ready) {
+        stage_load_phase.failed_count = 1;
+        startup_profile_report_skipped("stage_renderer_cache");
         debugf("stage: ST00_%02d_X.stg unavailable; continuing without stage data\n",
                STAGE_SUBSTAGE);
     } else {
+        stage_load_phase.loaded_count = 1;
         st00_collision_ready = true;
         stage_renderer_config_t stage_config;
         stage_renderer_config_default(&stage_config);
         stage_config.world_x = st00_camera.world_x;
         stage_config.world_y = st00_camera.world_y;
+        startup_profile_begin(&stage_renderer_phase,
+                              "stage_renderer_cache");
         st00_renderer_ready = stage_renderer_init(&st00_renderer,
                                                   &st00_stage,
                                                   &stage_config);
+        startup_profile_end(&stage_renderer_phase);
         if (!st00_renderer_ready) {
             debugf("stage renderer: initialization failed; continuing without background\n");
         } else {
@@ -1817,90 +1983,145 @@ int main(void) {
 #endif
         }
     }
+    startup_profile_end(&stage_load_phase);
+#else
+    startup_profile_report_skipped("stage_load_parse");
+    startup_profile_report_skipped("stage_renderer_cache");
 #endif
-    /* Frame 0 is an isolated idle-only path; failure keeps RGBA32 fallback. */
-    normal_x_ci4_frame0_init();
+    /* The CI4 frame-0 draw path is intentionally disabled in the active
+     * renderer. Keep its source/assets intact, but do not pay its startup
+     * load cost in optimized builds. The profiling baseline can restore the
+     * old initialization with STARTUP_SKIP_CI4_SUPPORT=0. */
+#if MMX4_SKIP_CI4_SUPPORT
+    startup_profile_report_skipped("ci4_support");
+#else
+    startup_profile_begin(&ci4_phase, "ci4_support");
+    bool ci4_ready = normal_x_ci4_frame0_init();
+    ci4_phase.requested_count = 20;
+    ci4_phase.loaded_count = ci4_ready ? 20 : 0;
+    ci4_phase.failed_count = ci4_ready ? 0 : 1;
+    startup_profile_end(&ci4_phase);
+#endif
 
-    // Retain the legacy walk sheet for dash rendering. Normal walking uses
-    // the packed Normal X sheet below.
-    sprite_t *walk_frames[WALK_FRAME_COUNT];
-    sprite_t *walk_master = sprite_load("rom:/X/walk/walk-sheet.sprite");
-    int walk_loaded_count = WALK_FRAME_COUNT;
-    if (!walk_master) {
-        walk_loaded_count = load_frames(walk_frames, WALK_FRAME_COUNT, "walk");
-    }
-
-    sprite_t *normal_x_walk_sheet = sprite_load(
-        "rom:/X/Normal X/walk animation/walk_sheet.sprite");
-    int normal_x_walk_sheet_available = normal_x_walk_sheet &&
-        normal_x_walk_sheet->width == NORMAL_X_WALK_SHEET_WIDTH &&
-        normal_x_walk_sheet->height == NORMAL_X_WALK_SHEET_HEIGHT;
-
-    // Walking-while-shooting uses the extracted transparent frame copies as
-    // explicit sprites.  Do not load the labeled contact sheet from assets/.
+    sprite_t *walk_frames[WALK_FRAME_COUNT] = { 0 };
+    sprite_t *walk_master = NULL;
+    int walk_loaded_count = 0;
+    sprite_t *normal_x_walk_sheet = NULL;
+    int normal_x_walk_sheet_available = 0;
     sprite_t *normal_x_walk_shoot_frames[
         NORMAL_X_WALK_SHOOT_FRAME_COUNT
     ] = { 0 };
     int normal_x_walk_shoot_loaded_count = 0;
-    for (int i = 0; i < NORMAL_X_WALK_SHOOT_FRAME_COUNT; i++) {
-        char path[64];
-        snprintf(path, sizeof(path),
-                 "rom:/X/Normal X/walk shoot/frame_%03d.sprite",
-                 normal_x_walk_shoot_source_frame_ids[i]);
-        normal_x_walk_shoot_frames[i] = sprite_load(path);
-        if (normal_x_walk_shoot_frames[i]) {
-            normal_x_walk_shoot_loaded_count++;
-        }
-    }
-    int normal_x_walk_shoot_available =
-        normal_x_walk_shoot_loaded_count == NORMAL_X_WALK_SHOOT_FRAME_COUNT;
-
-    sprite_t *idle_master = sprite_load("rom:/X/idle/idle-sheet.sprite");
-    int idle_loaded_count = idle_master ? IDLE_FRAME_COUNT : 0;
-
-    sprite_t *jump_fall_master = sprite_load("rom:/X/jump-fall-sheet.sprite");
-
-    sprite_t *shoot_master = sprite_load(
-        "rom:/X/Normal X/idle shoot/idle_shoot_crisp.sprite");
+    int normal_x_walk_shoot_available = 0;
+    sprite_t *idle_master = NULL;
+    int idle_loaded_count = 0;
+    sprite_t *jump_fall_master = NULL;
+    sprite_t *shoot_master = NULL;
     sprite_t *normal_x_buster_frames[NORMAL_X_BUSTER_FRAME_COUNT] = { 0 };
-    static const char *normal_x_buster_frame_paths[NORMAL_X_BUSTER_FRAME_COUNT] = {
+    sprite_t *normal_x_mid_projectile_frames[
+        NORMAL_X_MID_BUSTER_FRAME_COUNT] = { 0 };
+    sprite_t *normal_x_mid_muzzle_frames[NORMAL_X_MID_MUZZLE_TICKS] = { 0 };
+    sprite_t *normal_x_full_projectile_frames[
+        NORMAL_X_FULL_BUSTER_FRAME_COUNT] = { 0 };
+    sprite_t *normal_x_full_ring_frames[NORMAL_X_FULL_RING_FRAME_COUNT] = { 0 };
+    sprite_t *stage_core_blast_frames[COMBAT_BLAST_FRAME_COUNT] = { 0 };
+    sprite_t *stage_core_smoke_frames[15] = { 0 };
+    sprite_t *charge_idle_master = NULL;
+    sprite_t *partial_charge_master = NULL;
+    sprite_t *full_charge_master = NULL;
+    sprite_t *dash_master = NULL;
+    sprite_t *fourth_armor_master = NULL;
+    sprite_t *fourth_armor_pl00_component_atlas = NULL;
+    sprite_t *zero_idle_frames[ZERO_IDLE_FRAME_COUNT] = { 0 };
+    sprite_t *zero_movement_frames[ZERO_MOVEMENT_FRAME_COUNT] = { 0 };
+    sprite_t *zero_movement_lower_frames[4] = { 0 };
+    sprite_t *zero_dash_frames[ZERO_DASH_FRAME_COUNT] = { 0 };
+    sprite_t *zero_saber_player_sprites[ZERO_SABER_ANIMATION_COUNT]
+        [ZERO_SABER_MAX_PLAYER_STEPS] = { 0 };
+    sprite_t *zero_saber_weapon_sprites[ZERO_SABER_ANIMATION_COUNT]
+        [ZERO_SABER_MAX_WEAPON_STEPS] = { 0 };
+
+    const bool normal_x_selected =
+        !MMX4_CHARACTER_SCOPED_INIT || selected_character == CHARACTER_NORMAL_X;
+    const bool zero_selected =
+        !MMX4_CHARACTER_SCOPED_INIT || selected_character == CHARACTER_ZERO;
+
+    if (normal_x_selected) {
+        startup_profile_begin(&normal_x_phase, "normal_x_resources");
+    } else {
+        startup_profile_report_skipped("normal_x_resources");
+    }
+
+    // Retain the legacy walk sheet for dash rendering. Normal walking uses
+    // the packed Normal X sheet below.
+    if (normal_x_selected) {
+        walk_master = sprite_load("rom:/X/walk/walk-sheet.sprite");
+        walk_loaded_count = walk_master ? WALK_FRAME_COUNT : 0;
+        if (!walk_master) {
+            walk_loaded_count = load_frames(walk_frames, WALK_FRAME_COUNT, "walk");
+        }
+
+        normal_x_walk_sheet = sprite_load(
+            "rom:/X/Normal X/walk animation/walk_sheet.sprite");
+        normal_x_walk_sheet_available = normal_x_walk_sheet &&
+            normal_x_walk_sheet->width == NORMAL_X_WALK_SHEET_WIDTH &&
+            normal_x_walk_sheet->height == NORMAL_X_WALK_SHEET_HEIGHT;
+
+        // Walking-while-shooting uses the extracted transparent frame copies
+        // as explicit sprites. Do not load the labeled contact sheet.
+        for (int i = 0; i < NORMAL_X_WALK_SHOOT_FRAME_COUNT; i++) {
+            char path[64];
+            snprintf(path, sizeof(path),
+                     "rom:/X/Normal X/walk shoot/frame_%03d.sprite",
+                     normal_x_walk_shoot_source_frame_ids[i]);
+            normal_x_walk_shoot_frames[i] = sprite_load(path);
+            if (normal_x_walk_shoot_frames[i]) {
+                normal_x_walk_shoot_loaded_count++;
+            }
+        }
+        normal_x_walk_shoot_available =
+            normal_x_walk_shoot_loaded_count ==
+                NORMAL_X_WALK_SHOOT_FRAME_COUNT;
+
+        idle_master = sprite_load("rom:/X/idle/idle-sheet.sprite");
+        idle_loaded_count = idle_master ? IDLE_FRAME_COUNT : 0;
+
+        jump_fall_master = sprite_load("rom:/X/jump-fall-sheet.sprite");
+
+        shoot_master = sprite_load(
+            "rom:/X/Normal X/idle shoot/idle_shoot_crisp.sprite");
+        static const char *normal_x_buster_frame_paths[NORMAL_X_BUSTER_FRAME_COUNT] = {
         "rom:/X/Normal X/buster/cleaned/frame_077.sprite",
         "rom:/X/Normal X/buster/cleaned/frame_078.sprite",
         "rom:/X/Normal X/buster/cleaned/frame_079.sprite",
         "rom:/X/Normal X/buster/cleaned/frame_07A.sprite",
     };
-    for (int i = 0; i < NORMAL_X_BUSTER_FRAME_COUNT; i++) {
-        normal_x_buster_frames[i] = sprite_load(normal_x_buster_frame_paths[i]);
-        if (!normal_x_buster_frames[i] ||
-            normal_x_buster_frames[i]->width != NORMAL_X_BUSTER_FRAME_WIDTH ||
-            normal_x_buster_frames[i]->height != NORMAL_X_BUSTER_FRAME_HEIGHT) {
-            normal_x_buster_frames[i] = NULL;
+        for (int i = 0; i < NORMAL_X_BUSTER_FRAME_COUNT; i++) {
+            normal_x_buster_frames[i] = sprite_load(normal_x_buster_frame_paths[i]);
+            if (!normal_x_buster_frames[i] ||
+                normal_x_buster_frames[i]->width != NORMAL_X_BUSTER_FRAME_WIDTH ||
+                normal_x_buster_frames[i]->height != NORMAL_X_BUSTER_FRAME_HEIGHT) {
+                normal_x_buster_frames[i] = NULL;
+            }
         }
-    }
-    sprite_t *normal_x_mid_projectile_frames[NORMAL_X_MID_BUSTER_FRAME_COUNT] = { 0 };
-    sprite_t *normal_x_mid_muzzle_frames[NORMAL_X_MID_MUZZLE_TICKS] = { 0 };
-    sprite_t *normal_x_full_projectile_frames[NORMAL_X_FULL_BUSTER_FRAME_COUNT] = { 0 };
-    sprite_t *normal_x_full_ring_frames[NORMAL_X_FULL_RING_FRAME_COUNT] = { 0 };
-    sprite_t *stage_core_blast_frames[COMBAT_BLAST_FRAME_COUNT] = { 0 };
-    sprite_t *stage_core_smoke_frames[15] = { 0 };
-    static const char *normal_x_mid_projectile_paths[NORMAL_X_MID_BUSTER_FRAME_COUNT] = {
+        static const char *normal_x_mid_projectile_paths[NORMAL_X_MID_BUSTER_FRAME_COUNT] = {
         "rom:/X/Normal X/buster_charge_effects/mid_projectile/P1.sprite",
         "rom:/X/Normal X/buster_charge_effects/mid_projectile/P2.sprite",
         "rom:/X/Normal X/buster_charge_effects/mid_projectile/P3.sprite",
         "rom:/X/Normal X/buster_charge_effects/mid_projectile/P4.sprite",
     };
-    static const char *normal_x_mid_muzzle_paths[NORMAL_X_MID_MUZZLE_TICKS] = {
+        static const char *normal_x_mid_muzzle_paths[NORMAL_X_MID_MUZZLE_TICKS] = {
         "rom:/X/Normal X/buster_charge_effects/mid_muzzle/M1.sprite",
         "rom:/X/Normal X/buster_charge_effects/mid_muzzle/M2.sprite",
         "rom:/X/Normal X/buster_charge_effects/mid_muzzle/M3.sprite",
         "rom:/X/Normal X/buster_charge_effects/mid_muzzle/M4.sprite",
     };
-    static const char *normal_x_full_projectile_paths[NORMAL_X_FULL_BUSTER_FRAME_COUNT] = {
+        static const char *normal_x_full_projectile_paths[NORMAL_X_FULL_BUSTER_FRAME_COUNT] = {
         "rom:/X/Normal X/buster_charge_effects/full_projectile/A.sprite",
         "rom:/X/Normal X/buster_charge_effects/full_projectile/B.sprite",
         "rom:/X/Normal X/buster_charge_effects/full_projectile/C.sprite",
     };
-    static const char *normal_x_full_ring_paths[NORMAL_X_FULL_RING_FRAME_COUNT] = {
+        static const char *normal_x_full_ring_paths[NORMAL_X_FULL_RING_FRAME_COUNT] = {
         "rom:/X/Normal X/buster_charge_effects/full_ring/R1.sprite",
         "rom:/X/Normal X/buster_charge_effects/full_ring/R2.sprite",
         "rom:/X/Normal X/buster_charge_effects/full_ring/R3.sprite",
@@ -1908,7 +2129,7 @@ int main(void) {
         "rom:/X/Normal X/buster_charge_effects/full_ring/R5.sprite",
         "rom:/X/Normal X/buster_charge_effects/full_ring/R6.sprite",
     };
-    for (int i = 0; i < NORMAL_X_MID_BUSTER_FRAME_COUNT; i++) {
+        for (int i = 0; i < NORMAL_X_MID_BUSTER_FRAME_COUNT; i++) {
         normal_x_mid_projectile_frames[i] = sprite_load(normal_x_mid_projectile_paths[i]);
         if (!normal_x_mid_projectile_frames[i] ||
             normal_x_mid_projectile_frames[i]->width != 32 ||
@@ -1922,7 +2143,7 @@ int main(void) {
             normal_x_mid_muzzle_frames[i] = NULL;
         }
     }
-    for (int i = 0; i < NORMAL_X_FULL_BUSTER_FRAME_COUNT; i++) {
+        for (int i = 0; i < NORMAL_X_FULL_BUSTER_FRAME_COUNT; i++) {
         normal_x_full_projectile_frames[i] = sprite_load(normal_x_full_projectile_paths[i]);
         if (!normal_x_full_projectile_frames[i] ||
             normal_x_full_projectile_frames[i]->width != 64 ||
@@ -1930,14 +2151,43 @@ int main(void) {
             normal_x_full_projectile_frames[i] = NULL;
         }
     }
-    for (int i = 0; i < NORMAL_X_FULL_RING_FRAME_COUNT; i++) {
+        for (int i = 0; i < NORMAL_X_FULL_RING_FRAME_COUNT; i++) {
         normal_x_full_ring_frames[i] = sprite_load(normal_x_full_ring_paths[i]);
         if (!normal_x_full_ring_frames[i] ||
             normal_x_full_ring_frames[i]->width != 64 ||
             normal_x_full_ring_frames[i]->height != 80) {
             normal_x_full_ring_frames[i] = NULL;
         }
+        }
+        charge_idle_master = sprite_load(
+            "rom:/X/Normal X/charge shot idle/normal_x_aligned_crisp.sprite");
+        if (!charge_idle_master || charge_idle_master->width != 256 ||
+            charge_idle_master->height != 192) {
+            charge_idle_master = NULL;
+        }
+        partial_charge_master = sprite_load(
+            "rom:/X/Normal X/idle shoot/idle_shoot_partial_charge.sprite");
+        if (!partial_charge_master || partial_charge_master->width != 256 ||
+            partial_charge_master->height != 128) {
+            partial_charge_master = NULL;
+        }
+        full_charge_master = sprite_load(
+            "rom:/X/Normal X/full charge shooting/normal_x_full_charge_atlas.sprite");
+        if (!full_charge_master || full_charge_master->width != 192 ||
+            full_charge_master->height != 192) {
+            full_charge_master = NULL;
+        }
+        dash_master = sprite_load("rom:/X/Normal X/dash/normal_dash.sprite");
+        if (!dash_master || dash_master->width != 192 ||
+            dash_master->height != 192) {
+            dash_master = NULL;
+        }
     }
+    if (normal_x_selected) {
+        startup_profile_end(&normal_x_phase);
+    }
+
+    startup_profile_begin(&combat_effect_phase, "combat_effect_resources");
     for (int frame = 0; frame < COMBAT_BLAST_FRAME_COUNT; frame++) {
         char path[96];
         snprintf(path, sizeof(path),
@@ -1994,30 +2244,19 @@ int main(void) {
             }
         }
     }
-    sprite_t *charge_idle_master = sprite_load(
-        "rom:/X/Normal X/charge shot idle/normal_x_aligned_crisp.sprite");
-    if (!charge_idle_master || charge_idle_master->width != 256 ||
-        charge_idle_master->height != 192) {
-        charge_idle_master = NULL;
-    }
-    sprite_t *partial_charge_master = sprite_load(
-        "rom:/X/Normal X/idle shoot/idle_shoot_partial_charge.sprite");
-    if (!partial_charge_master || partial_charge_master->width != 256 ||
-        partial_charge_master->height != 128) {
-        partial_charge_master = NULL;
-    }
-    sprite_t *full_charge_master = sprite_load(
-        "rom:/X/Normal X/full charge shooting/normal_x_full_charge_atlas.sprite");
-    if (!full_charge_master || full_charge_master->width != 192 ||
-        full_charge_master->height != 192) {
-        full_charge_master = NULL;
-    }
-    sprite_t *dash_master = sprite_load("rom:/X/Normal X/dash/normal_dash.sprite");
-    if (!dash_master || dash_master->width != 192 || dash_master->height != 192) {
-        dash_master = NULL;
+
+    startup_profile_end(&combat_effect_phase);
+
+    const bool fourth_selected =
+        !MMX4_CHARACTER_SCOPED_INIT || selected_character == CHARACTER_FOURTH_ARMOR;
+    if (fourth_selected) {
+        startup_profile_begin(&fourth_armor_phase, "fourth_armor_resources");
+    } else {
+        startup_profile_report_skipped("fourth_armor_resources");
     }
 
-    sprite_t *fourth_armor_master = sprite_load("rom:/X/x_sprite_atlas_fourth_armor.sprite");
+    if (fourth_selected) {
+    fourth_armor_master = sprite_load("rom:/X/x_sprite_atlas_fourth_armor.sprite");
     if (!fourth_armor_master || fourth_armor_master->width != 504 ||
         fourth_armor_master->height != 648) {
         fourth_armor_master = NULL;
@@ -2026,7 +2265,7 @@ int main(void) {
     // The PL00 component atlas is an independent modular path. Keep the
     // complete-pose atlas above available as the fallback for every other
     // Fourth Armor pose and animation.
-    sprite_t *fourth_armor_pl00_component_atlas = sprite_load(
+    fourth_armor_pl00_component_atlas = sprite_load(
         fourth_armor_pl00_sprite_set.atlas_asset_path);
     if (!fourth_armor_pl00_component_atlas ||
         fourth_armor_pl00_component_atlas->width !=
@@ -2117,6 +2356,10 @@ int main(void) {
         }
 #endif
     }
+    }
+    if (fourth_selected) {
+        startup_profile_end(&fourth_armor_phase);
+    }
 
     static const char *zero_idle_frame_paths[ZERO_IDLE_FRAME_COUNT] = {
         "rom:/Zero/idle/frame_000.sprite",
@@ -2126,7 +2369,8 @@ int main(void) {
         "rom:/Zero/idle/frame_001.sprite",
         "rom:/Zero/idle/frame_002.sprite",
     };
-    sprite_t *zero_idle_frames[ZERO_IDLE_FRAME_COUNT] = { 0 };
+    if (zero_selected) {
+    startup_profile_begin(&zero_phase, "zero_resources");
     for (int i = 0; i < ZERO_IDLE_FRAME_COUNT; i++) {
         zero_idle_frames[i] = sprite_load(zero_idle_frame_paths[i]);
         if (!zero_idle_frames[i] || zero_idle_frames[i]->width != 64 ||
@@ -2134,8 +2378,6 @@ int main(void) {
             zero_idle_frames[i] = NULL;
         }
     }
-    sprite_t *zero_movement_frames[ZERO_MOVEMENT_FRAME_COUNT] = { 0 };
-    sprite_t *zero_movement_lower_frames[4] = { 0 };
     for (int frame = 3; frame <= 34; frame++) {
         char path[64];
         if (frame >= 29 && frame <= 32) {
@@ -2148,7 +2390,6 @@ int main(void) {
         }
         zero_movement_frames[frame - 3] = sprite_load(path);
     }
-    sprite_t *zero_dash_frames[ZERO_DASH_FRAME_COUNT] = { 0 };
     for (int i = 0; i < ZERO_DASH_FRAME_COUNT; i++) {
         char path[80];
         snprintf(path, sizeof(path), "rom:/Zero/dash/frame_%03d.sprite",
@@ -2156,8 +2397,6 @@ int main(void) {
         zero_dash_frames[i] = sprite_load(path);
     }
 
-    sprite_t *zero_saber_player_sprites[ZERO_SABER_ANIMATION_COUNT][ZERO_SABER_MAX_PLAYER_STEPS] = { 0 };
-    sprite_t *zero_saber_weapon_sprites[ZERO_SABER_ANIMATION_COUNT][ZERO_SABER_MAX_WEAPON_STEPS] = { 0 };
     for (int animation = 0; animation < ZERO_SABER_ANIMATION_COUNT; animation++) {
         for (int step = 0; step < zero_saber_player_step_counts[animation]; step++) {
             char path[96];
@@ -2182,6 +2421,15 @@ int main(void) {
             zero_saber_weapon_sprites[animation][step] = sprite;
         }
     }
+    startup_profile_end(&zero_phase);
+    } else {
+        startup_profile_report_skipped("zero_resources");
+    }
+
+    debugf("startup: deferred gameplay initialization complete in %uus; "
+           "Sky Lagoon intro resources ready\n",
+           (unsigned)TICKS_TO_US(TICKS_DISTANCE(gameplay_init_start_ticks,
+                                                TICKS_READ())));
 
     /* Wall assets are lazy-loaded by the active character path.  Normal X's
      * wall poses use the dedicated authentic-raster atlas.  The previously
@@ -2189,8 +2437,10 @@ int main(void) {
      * selected by normal operation.  Fourth Armor and Zero keep their
      * existing paths unchanged. */
     sprite_t *normal_x_wall_atlas = NULL;
+#if MMX4_LIVE_CHARACTER_SWITCHING
     sprite_t *normal_x_wall_layers[NORMAL_X_WALL_LAYER_FRAME_COUNT]
         [NORMAL_X_WALL_LAYER_COUNT] = { 0 };
+#endif
     sprite_t *fourth_armor_wall_atlas = NULL;
     sprite_t *zero_wall_frame_sprites[66] = { 0 };
     static const int zero_wall_frame_ids[] = {
@@ -2215,6 +2465,10 @@ int main(void) {
         if (width > player_width) player_width = width;
         if (height > player_height) player_height = height;
     }
+    if (selected_character == CHARACTER_ZERO && zero_idle_frames[0]) {
+        player_width = zero_idle_frames[0]->width;
+        player_height = zero_idle_frames[0]->height;
+    }
 
     int idle_frame_index = 0;
     int walk_frame_index = 0;
@@ -2234,14 +2488,13 @@ int main(void) {
     int normal_x_walk_shoot_ticks = 0;
     int normal_x_walk_shoot_grace_vblanks = 0;
     uint32_t last_normal_x_walk_shoot_vblank_count = display_vblank_count;
-    Character selected_character = CHARACTER_NORMAL_X;
     FourthArmorAnimation fourth_animation = FOURTH_ANIMATION_IDLE;
     int fourth_animation_step = 0;
     int fourth_animation_ticks = 0;
     int fourth_dash_looping = 0;
     int fourth_animation_just_started = 1;
     uint32_t last_fourth_animation_vblank_count = display_vblank_count;
-    int fourth_frame_index = fourth_idle_frames[0];
+    int fourth_frame_index = 0;
     int zero_idle_step = 0;
     int zero_idle_ticks = 0;
     int zero_idle_just_started = 0;
@@ -2335,6 +2588,7 @@ int main(void) {
     int dash_animation_ticks = 0;
     int dash_animation_just_started = 0;
     uint32_t last_dash_vblank_count = display_vblank_count;
+    uint32_t ground_dash_dpad_activation_vblank_count = UINT32_MAX;
     int ground_dash_velocity_fp = 0;
     int ground_dash_ticks = 0;
     int normal_x_dash_tap_direction = 0;
@@ -2434,6 +2688,8 @@ int main(void) {
         .dash_animation_ticks = &dash_animation_ticks,
         .dash_animation_just_started = &dash_animation_just_started,
         .last_dash_vblank_count = &last_dash_vblank_count,
+        .ground_dash_dpad_activation_vblank_count =
+            &ground_dash_dpad_activation_vblank_count,
         .ground_dash_velocity_fp = &ground_dash_velocity_fp,
         .ground_dash_ticks = &ground_dash_ticks,
         .jump_wall_check_grace_ticks = &jump_wall_check_grace_ticks,
@@ -2457,6 +2713,17 @@ int main(void) {
     int pending_dpad_dash_direction = 0;
     int pending_zero_dpad_dash_requested = 0;
     int pending_zero_dpad_dash_direction = 0;
+    directional_input_state_t normal_x_directional_input_state = { 0 };
+    int normal_x_directional_input_initialized = 0;
+#if NORMAL_X_DASH_INPUT_DIAGNOSTICS
+    int normal_x_dash_diag_last_held_direction = 0;
+    int normal_x_dash_diag_last_grounded = grounded;
+    int normal_x_dash_diag_last_wall_state = wall_state;
+    int normal_x_dash_diag_last_dash_active = ground_dash_active;
+#endif
+    const uint32_t startup_start_ticks = title_start_ticks
+        ? title_start_ticks : gameplay_init_start_ticks;
+    bool startup_first_playable_frame_reported = false;
 
     while (1) {
         // ====================================================================
@@ -2488,8 +2755,10 @@ int main(void) {
             fourth_shoot_cooldown_ticks -=
                 (int)fourth_shoot_input_elapsed_vblanks;
         }
-        int stick_left = inputs.stick_x < -20;
-        int stick_right = inputs.stick_x > 20;
+        int stick_left = inputs.stick_x <
+                         DIRECTIONAL_INPUT_STICK_LEFT_THRESHOLD;
+        int stick_right = inputs.stick_x >
+                          DIRECTIONAL_INPUT_STICK_RIGHT_THRESHOLD;
         int dpad_left_held = buttons.d_left;
         int dpad_right_held = buttons.d_right;
         int zero_dpad_left_held = buttons.d_left;
@@ -2497,12 +2766,61 @@ int main(void) {
         int move_left = stick_left || dpad_left_held;
         int move_right = stick_right || dpad_right_held;
         int moving = move_left || move_right;
+        directional_input_t normal_x_directional_input = { 0 };
+        if (selected_character == CHARACTER_NORMAL_X) {
+            if (!normal_x_directional_input_initialized) {
+                directional_input_reset(&normal_x_directional_input_state,
+                                        buttons, inputs.stick_x);
+                normal_x_directional_input_initialized = 1;
+            }
+            normal_x_directional_input = directional_input_update(
+                &normal_x_directional_input_state, buttons, pressed, released,
+                inputs.stick_x);
+        } else {
+            directional_input_reset(&normal_x_directional_input_state,
+                                    buttons, inputs.stick_x);
+            normal_x_directional_input_initialized = 0;
+        }
+
+#if NORMAL_X_DASH_INPUT_DIAGNOSTICS
+        if (selected_character == CHARACTER_NORMAL_X) {
+            int dpad_held_direction = dpad_left_held && !dpad_right_held
+                ? -1 : dpad_right_held && !dpad_left_held ? 1 : 0;
+            int dpad_pressed_direction = pressed.d_left && !pressed.d_right
+                ? -1 : pressed.d_right && !pressed.d_left ? 1 : 0;
+            int dpad_released_direction = released.d_left && !released.d_right
+                ? -1 : released.d_right && !released.d_left ? 1 : 0;
+            if (dpad_held_direction != normal_x_dash_diag_last_held_direction ||
+                dpad_pressed_direction != 0 || dpad_released_direction != 0) {
+                debugf("dash-diag: input vblank=%u held=(%d,%d) pressed=(%d,%d) "
+                       "released=(%d,%d) direction=(held=%d pressed=%d "
+                       "released=%d)\n",
+                       (unsigned)display_vblank_count,
+                       dpad_left_held, dpad_right_held,
+                       pressed.d_left, pressed.d_right,
+                       released.d_left, released.d_right,
+                       dpad_held_direction, dpad_pressed_direction,
+                       dpad_released_direction);
+            }
+            normal_x_dash_diag_last_held_direction = dpad_held_direction;
+        }
+#endif
 
         if (normal_x_dash_tap_ticks > 0) {
             uint32_t dash_tap_elapsed =
                 display_vblank_count - normal_x_dash_tap_vblank_count;
             if (dash_tap_elapsed >=
                 (uint32_t)NORMAL_X_DASH_DOUBLE_TAP_WINDOW_TICKS) {
+#if NORMAL_X_DASH_INPUT_DIAGNOSTICS
+                if (selected_character == CHARACTER_NORMAL_X) {
+                    debugf("dash-diag: tap-expired vblank=%u direction=%d "
+                           "remaining=%d waiting=%d\n",
+                           (unsigned)display_vblank_count,
+                           normal_x_dash_tap_direction,
+                           normal_x_dash_tap_ticks,
+                           normal_x_dash_tap_waiting_for_release);
+                }
+#endif
                 normal_x_dash_tap_direction = 0;
                 normal_x_dash_tap_ticks = 0;
                 normal_x_dash_tap_waiting_for_release = 0;
@@ -2516,11 +2834,26 @@ int main(void) {
         int dpad_dash_requested = 0;
         int dpad_dash_direction = 0;
         if (selected_character == CHARACTER_NORMAL_X) {
-            int dpad_press_direction = 0;
-            if (pressed.d_left && !pressed.d_right) {
-                dpad_press_direction = -1;
-            } else if (pressed.d_right && !pressed.d_left) {
-                dpad_press_direction = 1;
+            /* Consume one normalized directional press. The normalizer has
+             * already merged D-pad and analog sources and rejected conflicts. */
+            int dpad_press_direction = directional_input_pressed_direction(
+                &normal_x_directional_input);
+
+            if (normal_x_dash_tap_waiting_for_release) {
+                int tracked_direction_released =
+                    normal_x_dash_tap_direction < 0
+                        ? normal_x_directional_input.left_released
+                        : normal_x_directional_input.right_released;
+                if (tracked_direction_released) {
+#if NORMAL_X_DASH_INPUT_DIAGNOSTICS
+                    debugf("dash-diag: release-edge-clears-wait vblank=%u "
+                           "direction=%d remaining=%d waiting=1->0\n",
+                           (unsigned)display_vblank_count,
+                           normal_x_dash_tap_direction,
+                           normal_x_dash_tap_ticks);
+#endif
+                    normal_x_dash_tap_waiting_for_release = 0;
+                }
             }
 
             if (dpad_press_direction != 0) {
@@ -2529,25 +2862,44 @@ int main(void) {
                     !normal_x_dash_tap_waiting_for_release) {
                     dpad_dash_requested = 1;
                     dpad_dash_direction = dpad_press_direction;
+#if NORMAL_X_DASH_INPUT_DIAGNOSTICS
+                    debugf("dash-diag: second-tap vblank=%u direction=%d "
+                           "remaining=%d waiting=%d request=1\n",
+                           (unsigned)display_vblank_count,
+                           dpad_press_direction,
+                           normal_x_dash_tap_ticks,
+                           normal_x_dash_tap_waiting_for_release);
+#endif
                     normal_x_dash_tap_direction = 0;
                     normal_x_dash_tap_ticks = 0;
                 } else {
+#if NORMAL_X_DASH_INPUT_DIAGNOSTICS
+                    if (normal_x_dash_tap_direction == dpad_press_direction &&
+                        normal_x_dash_tap_ticks > 0) {
+                        debugf("dash-diag: second-tap-rejected vblank=%u "
+                               "direction=%d remaining=%d waiting=%d\n",
+                               (unsigned)display_vblank_count,
+                               dpad_press_direction,
+                               normal_x_dash_tap_ticks,
+                               normal_x_dash_tap_waiting_for_release);
+                    }
+#endif
                     normal_x_dash_tap_direction = dpad_press_direction;
                     normal_x_dash_tap_ticks =
                         NORMAL_X_DASH_DOUBLE_TAP_WINDOW_TICKS;
                     normal_x_dash_tap_vblank_count = display_vblank_count;
                     normal_x_dash_tap_waiting_for_release = 1;
+#if NORMAL_X_DASH_INPUT_DIAGNOSTICS
+                    debugf("dash-diag: first-tap vblank=%u direction=%d "
+                           "remaining=%d waiting=%d\n",
+                           (unsigned)display_vblank_count,
+                           normal_x_dash_tap_direction,
+                           normal_x_dash_tap_ticks,
+                           normal_x_dash_tap_waiting_for_release);
+#endif
                 }
             }
 
-            if (normal_x_dash_tap_waiting_for_release) {
-                int tracked_direction_held =
-                    normal_x_dash_tap_direction < 0
-                        ? dpad_left_held : dpad_right_held;
-                if (!tracked_direction_held) {
-                    normal_x_dash_tap_waiting_for_release = 0;
-                }
-            }
         } else {
             normal_x_dash_tap_direction = 0;
             normal_x_dash_tap_ticks = 0;
@@ -2613,6 +2965,10 @@ int main(void) {
         if (dpad_dash_requested) {
             pending_dpad_dash_requested = 1;
             pending_dpad_dash_direction = dpad_dash_direction;
+#if NORMAL_X_DASH_INPUT_DIAGNOSTICS
+            debugf("dash-diag: pending-set vblank=%u direction=%d\n",
+                   (unsigned)display_vblank_count, pending_dpad_dash_direction);
+#endif
         }
         if (zero_dpad_dash_requested) {
             pending_zero_dpad_dash_requested = 1;
@@ -2622,6 +2978,7 @@ int main(void) {
         // Preserve the original C-Left Normal X <-> Zero toggle. C-Right is
         // an additive path for exercising Fourth Armor without changing that
         // existing selection behavior: Normal X -> Fourth -> Zero.
+#if MMX4_LIVE_CHARACTER_SWITCHING
         int character_selection_changed = 0;
         if (pressed.c_left) {
             if (selected_character == CHARACTER_NORMAL_X) {
@@ -2723,6 +3080,7 @@ int main(void) {
                 armor_flags = (FourthArmorFlags){ 0, 0, 0, 0 };
             }
         }
+#endif
 
         if (selected_character == CHARACTER_NORMAL_X && !normal_x_wall_atlas) {
             normal_x_wall_atlas = sprite_load(
@@ -2989,9 +3347,58 @@ int main(void) {
                 .collision_ready = 0,
 #endif
             };
+#if NORMAL_X_DASH_INPUT_DIAGNOSTICS
+            int diagnostic_dash_active_before = ground_dash_active;
+            if (selected_character == CHARACTER_NORMAL_X &&
+                simulation_input.dpad_dash_requested) {
+                int diagnostic_dash_eligible =
+                    wall_state == WALL_STATE_NONE && grounded &&
+                    !ground_dash_active;
+                debugf("dash-diag: sim-request vblank=%u tick=%u/%u "
+                       "direction=%d eligible=%d grounded=%d wall=%d "
+                       "dash_active=%d zero_lock=0\n",
+                       (unsigned)simulation_vblank_count,
+                       (unsigned)simulation_tick,
+                       (unsigned)simulation_ticks,
+                       simulation_input.dpad_dash_direction,
+                       diagnostic_dash_eligible, grounded, wall_state,
+                       ground_dash_active);
+            }
+#endif
             player_simulation_tick_result_t tick_result =
                 player_simulation_tick(&simulation_state, &simulation_config,
                                        &simulation_input);
+#if NORMAL_X_DASH_INPUT_DIAGNOSTICS
+            if (selected_character == CHARACTER_NORMAL_X &&
+                simulation_input.dpad_dash_requested) {
+                if (!diagnostic_dash_active_before && ground_dash_active) {
+                    debugf("dash-diag: dash-activated vblank=%u direction=%d "
+                           "grounded=%d wall=%d\n",
+                           (unsigned)simulation_vblank_count,
+                           ground_dash_direction, grounded, wall_state);
+                } else {
+                    debugf("dash-diag: dash-rejected vblank=%u direction=%d "
+                           "grounded=%d wall=%d dash_active_before=%d "
+                           "dash_active_after=%d\n",
+                           (unsigned)simulation_vblank_count,
+                           simulation_input.dpad_dash_direction,
+                           grounded, wall_state, diagnostic_dash_active_before,
+                           ground_dash_active);
+                }
+            }
+            if (selected_character == CHARACTER_NORMAL_X &&
+                (grounded != normal_x_dash_diag_last_grounded ||
+                 wall_state != normal_x_dash_diag_last_wall_state ||
+                 ground_dash_active != normal_x_dash_diag_last_dash_active)) {
+                debugf("dash-diag: state vblank=%u grounded=%d wall=%d "
+                       "dash_active=%d\n",
+                       (unsigned)simulation_vblank_count, grounded, wall_state,
+                       ground_dash_active);
+                normal_x_dash_diag_last_grounded = grounded;
+                normal_x_dash_diag_last_wall_state = wall_state;
+                normal_x_dash_diag_last_dash_active = ground_dash_active;
+            }
+#endif
             batch_horizontal_position_changed |=
                 tick_result.horizontal_position_changed;
             batch_dash_stepped |= tick_result.dash_stepped;
@@ -3049,6 +3456,16 @@ int main(void) {
             }
         }
         if (simulation_ticks != 0) {
+#if NORMAL_X_DASH_INPUT_DIAGNOSTICS
+            if (selected_character == CHARACTER_NORMAL_X &&
+                pending_dpad_dash_requested) {
+                debugf("dash-diag: pending-consume vblank=%u ticks=%u "
+                       "direction=%d\n",
+                       (unsigned)simulation_vblank_count,
+                       (unsigned)simulation_ticks,
+                       pending_dpad_dash_direction);
+            }
+#endif
             last_simulation_vblank_ticks = simulation_vblank_ticks;
             player_simulation_scheduler_consume(&simulation_scheduler,
                                                 simulation_ticks);
@@ -3844,7 +4261,8 @@ int main(void) {
         }
 #endif
         surface_t *disp = display_get();
-#if STAGE_RUNTIME_DIAGNOSTICS && STAGE_LOADING_ENABLED
+#if (STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING) && \
+    STAGE_LOADING_ENABLED
         /* libdragon measures time since the last complete display frame.
          * This is sampled once per frame, immediately after display_get(). */
         uint32_t frame_duration_us = (uint32_t)(
@@ -4022,7 +4440,8 @@ int main(void) {
 #if STAGE_SUBSTAGE == 0
             stage_draw_st00_sky();
 #endif
-#if STAGE_RUNTIME_DIAGNOSTICS
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING || \
+    STAGE_RENDERER_DIAGNOSTIC_PATH
             stage_renderer_draw_phase_diagnostic(
                 &st00_renderer, STAGE_RENDER_PHASE_PRE_PLAYER,
                 0);
@@ -4734,10 +5153,15 @@ int main(void) {
 
 #if STAGE_LOADING_ENABLED
         if (st00_renderer_ready) {
-#if STAGE_RUNTIME_DIAGNOSTICS
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING || \
+    STAGE_RENDERER_DIAGNOSTIC_PATH
             stage_renderer_draw_phase_diagnostic(
                 &st00_renderer, STAGE_RENDER_PHASE_POST_PLAYER,
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING
                 frame_duration_us);
+#else
+                0);
+#endif
 #else
             stage_renderer_draw_phase(
                 &st00_renderer, STAGE_RENDER_PHASE_POST_PLAYER);
@@ -4772,5 +5196,15 @@ int main(void) {
 #endif
 
         rdpq_detach_show();
+        if (!startup_first_playable_frame_reported) {
+            startup_first_playable_frame_reported = true;
+#if MMX4_STARTUP_PROFILE
+            debugf("startup-profile: total_start_to_first_playable_frame_us=%u "
+                   "selected_character=%s\n",
+                   (unsigned)TICKS_TO_US(TICKS_DISTANCE(
+                       startup_start_ticks, TICKS_READ())),
+                   selected_character == CHARACTER_ZERO ? "zero" : "normal_x");
+#endif
+        }
     }
 }

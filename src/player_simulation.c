@@ -84,6 +84,7 @@ static void player_start_wall_jump(player_simulation_state_t *state,
     *state->dash_animation_just_started = 0;
     *state->ground_dash_direction =
         player_wall_jump_horizontal_direction(wall_side);
+    *state->ground_dash_dpad_activation_vblank_count = UINT32_MAX;
     *state->ground_dash_started_with_direction = 0;
     *state->ground_dash_velocity_fp =
         player_wall_jump_horizontal_direction(wall_side) *
@@ -105,6 +106,7 @@ static void player_enter_wall_cling_state(player_simulation_state_t *state,
     *state->ground_dash_active = 0;
     *state->ground_dash_direction = 0;
     *state->ground_dash_started_with_direction = 0;
+    *state->ground_dash_dpad_activation_vblank_count = UINT32_MAX;
     *state->ground_dash_velocity_fp = 0;
     *state->ground_dash_ticks = 0;
     *state->dash_animation_state = DASH_ANIMATION_NONE;
@@ -138,6 +140,16 @@ player_simulation_tick_result_t player_simulation_tick(
     int jump_wall_check_grace_active = 0;
     int pending_wall_jump_side = 0;
     int pending_wall_cling_side = 0;
+
+    /* A queued D-pad request is still consumed only by its original tick.
+     * This marker merely prevents that tick's stale held snapshot from
+     * ending the newly active dash during same-VBlank catch-up ticks. */
+    if (!*state->ground_dash_active ||
+        (*state->ground_dash_dpad_activation_vblank_count != UINT32_MAX &&
+         *state->ground_dash_dpad_activation_vblank_count !=
+             input->vblank_count)) {
+        *state->ground_dash_dpad_activation_vblank_count = UINT32_MAX;
+    }
 
     /* Match the PS1 ordering: a grounded A edge starts a normal jump before
      * any wall-state processing.  This also prevents a stale wall state from
@@ -173,6 +185,9 @@ player_simulation_tick_result_t player_simulation_tick(
             *state->dash_animation_ticks = 0;
             *state->dash_animation_just_started = 1;
             *state->last_dash_vblank_count = input->vblank_count;
+            *state->ground_dash_dpad_activation_vblank_count =
+                input->dpad_dash_requested
+                    ? input->vblank_count : UINT32_MAX;
         }
     } else {
         int wall_side = *state->wall_side;
@@ -320,7 +335,9 @@ player_simulation_tick_result_t player_simulation_tick(
         int direction_released =
             *state->ground_dash_started_with_direction && !dash_direction_held;
         int all_dash_inputs_released =
-            !input->move_left && !input->move_right && !input->held.z;
+            !input->move_left && !input->move_right && !input->held.z &&
+            /* The activation VBlank may have a stale held snapshot. */
+            *state->ground_dash_dpad_activation_vblank_count == UINT32_MAX;
         if (hit_screen_edge || *state->ground_dash_ticks <= 0 ||
             direction_released || opposite_direction_held ||
             all_dash_inputs_released) {
@@ -331,6 +348,7 @@ player_simulation_tick_result_t player_simulation_tick(
             *state->dash_animation_ticks = 0;
             *state->dash_animation_just_started = 1;
             *state->last_dash_vblank_count = input->vblank_count;
+            *state->ground_dash_dpad_activation_vblank_count = UINT32_MAX;
         }
     } else if (*state->wall_state == WALL_STATE_NONE &&
                !zero_saber_movement_locked) {

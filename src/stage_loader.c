@@ -6,7 +6,8 @@
 #include <string.h>
 
 #define STG0_MAGIC "STG0"
-#define STG0_VERSION 1u
+#define STG0_LEGACY_VERSION 1u
+#define STG0_VERSION 2u
 #define STG0_HEADER_SIZE 128u
 #define STG0_ENDIAN_TAG 0x01020304u
 #define STG0_ALIGNMENT 8u
@@ -22,6 +23,7 @@ enum {
     STG0_SECTION_DESCRIPTORS = 3,
     STG0_SECTION_PALETTE = 4,
     STG0_SECTION_TEXTURE_CI4 = 5,
+    STG0_SECTION_RENDERER_CACHE = 6,
 };
 
 static uint16_t read_be16(const uint8_t *value)
@@ -63,6 +65,115 @@ static uint32_t crc32_bytes(const uint8_t *data, uint32_t size)
     return crc ^ 0xFFFFFFFFu;
 }
 
+static bool validate_renderer_cache(stage_asset_t *asset,
+                                    uint32_t cache_offset,
+                                    uint32_t cache_size,
+                                    const uint32_t *source_section_sizes)
+{
+    const uint8_t *cache = asset->buffer + cache_offset;
+    uint32_t tile_count;
+    uint32_t spatial_index_count;
+    uint32_t bucket_count;
+    uint32_t bucket_offset_count;
+    uint32_t metadata_bytes;
+    uint32_t metadata_offset;
+    uint32_t bucket_offset;
+    uint32_t spatial_offset;
+    uint32_t tlut_offset;
+    uint64_t metadata_end;
+    uint64_t bucket_end;
+    uint64_t spatial_end;
+
+    if (cache_size < STG0_RENDERER_CACHE_HEADER_SIZE ||
+        read_be32(cache + 0x00) != STG0_RENDERER_CACHE_MAGIC ||
+        read_be16(cache + 0x04) != STG0_RENDERER_CACHE_VERSION ||
+        read_be16(cache + 0x06) != STG0_RENDERER_CACHE_HEADER_SIZE ||
+        read_be16(cache + 0x0C) != STG0_SOURCE_SECTION_COUNT ||
+        read_be32(cache + 0x18) != STG0_SPATIAL_BUCKET_COUNT ||
+        read_be32(cache + 0x1C) != STG0_SPATIAL_BUCKET_OFFSET_COUNT ||
+        read_be32(cache + 0x20) != STG0_RENDERER_CACHE_METADATA_BYTES) {
+        return false;
+    }
+
+    for (uint32_t index = 0; index < STG0_SOURCE_SECTION_COUNT; index++) {
+        if (read_be32(cache + 0x38u + index * 4u) !=
+            source_section_sizes[index]) {
+            return false;
+        }
+    }
+    if (read_be32(cache + 0x08) !=
+        crc32_bytes(asset->buffer + STG0_HEADER_SIZE,
+                    cache_offset - STG0_HEADER_SIZE) ||
+        read_be32(cache + 0x30) !=
+        crc32_bytes(cache + STG0_RENDERER_CACHE_HEADER_SIZE,
+                    cache_size - STG0_RENDERER_CACHE_HEADER_SIZE)) {
+        return false;
+    }
+
+    tile_count = read_be32(cache + 0x10);
+    spatial_index_count = read_be32(cache + 0x14);
+    bucket_count = read_be32(cache + 0x18);
+    bucket_offset_count = read_be32(cache + 0x1C);
+    metadata_bytes = read_be32(cache + 0x20);
+    metadata_offset = read_be32(cache + 0x24);
+    bucket_offset = read_be32(cache + 0x28);
+    spatial_offset = read_be32(cache + 0x2C);
+    tlut_offset = read_be32(cache + 0x34);
+    if (bucket_count != STG0_SPATIAL_BUCKET_COUNT ||
+        bucket_offset_count != STG0_SPATIAL_BUCKET_OFFSET_COUNT ||
+        metadata_bytes != STG0_RENDERER_CACHE_METADATA_BYTES ||
+        tile_count > UINT16_MAX) {
+        return false;
+    }
+    metadata_end = (uint64_t)metadata_offset +
+                   (uint64_t)tile_count * metadata_bytes;
+    bucket_end = (uint64_t)bucket_offset +
+                 (uint64_t)bucket_offset_count * sizeof(uint32_t);
+    spatial_end = (uint64_t)spatial_offset +
+                  (uint64_t)spatial_index_count * sizeof(uint16_t);
+    if (metadata_offset < STG0_RENDERER_CACHE_HEADER_SIZE ||
+        metadata_end != bucket_offset || bucket_end != spatial_offset ||
+        spatial_end != tlut_offset ||
+        (uint64_t)tlut_offset + STG0_PALETTE_BANK_COUNT * 16u *
+            sizeof(uint16_t) > cache_size || spatial_end > UINT32_MAX) {
+        return false;
+    }
+    for (uint32_t index = tlut_offset + STG0_PALETTE_BANK_COUNT * 16u *
+             sizeof(uint16_t); index < cache_size; index++) {
+        if (cache[index] != 0) {
+            return false;
+        }
+    }
+
+    uint32_t previous = 0;
+    for (uint32_t index = 0; index < bucket_offset_count; index++) {
+        uint32_t value = read_be32(cache + bucket_offset + index * 4u);
+        if (value < previous || value > spatial_index_count) {
+            return false;
+        }
+        previous = value;
+    }
+    if (previous != spatial_index_count) {
+        return false;
+    }
+    for (uint32_t index = 0; index < spatial_index_count; index++) {
+        if (read_be16(cache + spatial_offset + index * 2u) >= tile_count) {
+            return false;
+        }
+    }
+
+    asset->renderer_cache.data = cache;
+    asset->renderer_cache.size = cache_size;
+    asset->renderer_cache.source_payload_crc32 = read_be32(cache + 0x08);
+    asset->renderer_cache.tile_count = tile_count;
+    asset->renderer_cache.spatial_index_count = spatial_index_count;
+    asset->renderer_cache.metadata = cache + metadata_offset;
+    asset->renderer_cache.bucket_offsets = cache + bucket_offset;
+    asset->renderer_cache.spatial_indices = cache + spatial_offset;
+    asset->renderer_cache.tlut = cache + tlut_offset;
+    return true;
+}
+
 static bool stage_asset_failure(stage_asset_t *asset, const char *reason)
 {
     debugf("stage: STG0 validation failed: %s\n", reason);
@@ -76,6 +187,8 @@ static bool stage_asset_failure(stage_asset_t *asset, const char *reason)
 static bool validate_header_and_sections(stage_asset_t *asset)
 {
     const uint8_t *data = asset->buffer;
+    uint16_t format_version;
+    uint16_t section_count;
     uint32_t flags;
     uint32_t section_offsets[STG0_SECTION_COUNT];
     uint32_t section_sizes[STG0_SECTION_COUNT];
@@ -99,7 +212,8 @@ static bool validate_header_and_sections(stage_asset_t *asset)
     if (memcmp(data, STG0_MAGIC, 4) != 0) {
         return stage_asset_failure(asset, "magic");
     }
-    if (read_be16(data + 0x04) != STG0_VERSION) {
+    format_version = read_be16(data + 0x04);
+    if (format_version != STG0_LEGACY_VERSION && format_version != STG0_VERSION) {
         return stage_asset_failure(asset, "version");
     }
     if (read_be16(data + 0x06) != STG0_HEADER_SIZE) {
@@ -143,7 +257,9 @@ static bool validate_header_and_sections(stage_asset_t *asset)
         block_count == 0 || descriptor_count == 0) {
         return stage_asset_failure(asset, "stage dimensions");
     }
-    if (read_be16(data + 0x26) != STG0_SECTION_COUNT) {
+    section_count = read_be16(data + 0x26);
+    if (section_count != (format_version == STG0_VERSION
+                         ? STG0_SECTION_COUNT : STG0_SOURCE_SECTION_COUNT)) {
         return stage_asset_failure(asset, "stage table counts");
     }
 
@@ -152,7 +268,7 @@ static bool validate_header_and_sections(stage_asset_t *asset)
         return stage_asset_failure(asset, "unsupported STG0 geometry");
     }
 
-    for (uint32_t index = 0; index < STG0_SECTION_COUNT; index++) {
+    for (uint32_t index = 0; index < section_count; index++) {
         uint32_t directory_offset = 0x40u + index * 8u;
         section_offsets[index] = read_be32(data + directory_offset);
         section_sizes[index] = read_be32(data + directory_offset + 4u);
@@ -208,6 +324,14 @@ static bool validate_header_and_sections(stage_asset_t *asset)
     asset->descriptors = data + section_offsets[STG0_SECTION_DESCRIPTORS];
     asset->palette = data + section_offsets[STG0_SECTION_PALETTE];
     asset->texture_ci4 = data + section_offsets[STG0_SECTION_TEXTURE_CI4];
+    memset(&asset->renderer_cache, 0, sizeof(asset->renderer_cache));
+    if (format_version == STG0_VERSION &&
+        !validate_renderer_cache(asset,
+                                 section_offsets[STG0_SECTION_RENDERER_CACHE],
+                                 section_sizes[STG0_SECTION_RENDERER_CACHE],
+                                 section_sizes)) {
+        debugf("stage: offline renderer cache invalid; using runtime builder\n");
+    }
     return true;
 }
 
@@ -529,4 +653,13 @@ const uint8_t *stage_asset_texture_page(const stage_asset_t *asset,
         return NULL;
     }
     return asset->texture_ci4 + page * STG0_TEXTURE_PAGE_BYTES;
+}
+
+const stage_renderer_cache_view_t *stage_asset_renderer_cache(
+    const stage_asset_t *asset)
+{
+    if (!asset || !asset->renderer_cache.data) {
+        return NULL;
+    }
+    return &asset->renderer_cache;
 }

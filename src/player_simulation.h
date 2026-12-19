@@ -48,6 +48,9 @@ typedef struct {
     int *dash_animation_ticks;
     int *dash_animation_just_started;
     uint32_t *last_dash_vblank_count;
+    /* Normal X D-pad activation grace for catch-up ticks sharing one input
+     * sample; this is not a replayable dash request. */
+    uint32_t *ground_dash_dpad_activation_vblank_count;
     int *ground_dash_velocity_fp;
     int *ground_dash_ticks;
     int *jump_wall_check_grace_ticks;

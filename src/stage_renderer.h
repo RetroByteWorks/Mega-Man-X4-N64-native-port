@@ -30,6 +30,34 @@
 #define STAGE_GLASS_SPAN_CPU_DIAGNOSTIC 0
 #endif
 
+#ifndef STAGE_RENDERER_OFFLINE_CACHE
+#define STAGE_RENDERER_OFFLINE_CACHE 1
+#endif
+
+#ifndef STAGE_RENDERER_CACHE_COMPARE
+#define STAGE_RENDERER_CACHE_COMPARE 0
+#endif
+
+#ifndef STAGE_RENDERER_OFFLINE_RUNTIME_ALLOC_ORDER
+#define STAGE_RENDERER_OFFLINE_RUNTIME_ALLOC_ORDER 1
+#endif
+
+#ifndef STAGE_RENDERER_MEMORY_DIAGNOSTICS
+#define STAGE_RENDERER_MEMORY_DIAGNOSTICS 0
+#endif
+
+#ifndef STAGE_RENDERER_FRAME_PROFILING
+#define STAGE_RENDERER_FRAME_PROFILING 1
+#endif
+
+#ifndef STAGE_RENDERER_FRAME_PROFILING_LOG
+#define STAGE_RENDERER_FRAME_PROFILING_LOG 1
+#endif
+
+#ifndef STAGE_RENDERER_DIAGNOSTIC_PATH
+#define STAGE_RENDERER_DIAGNOSTIC_PATH 0
+#endif
+
 #define STAGE_CHUNK_CACHE_SIZE 256u
 #define STAGE_CHUNK_COMPOSE_TILE_BUDGET 32u
 
@@ -208,6 +236,25 @@ typedef struct {
     uint16_t semitransparent_tile_count;
     uint16_t used_palette_count;
     uint16_t invalid_reference_count;
+#if STAGE_RENDERER_FRAME_PROFILING
+    /* Collect both stage phases into one display-frame summary. */
+    uint32_t profile_pending_prepare_us;
+    uint64_t profile_pending_tile_submissions;
+    uint64_t profile_pending_texture_uploads;
+    uint64_t profile_pending_tlut_uploads;
+    uint64_t profile_pending_rdp_commands;
+    uint64_t profile_pending_sync_wait_us;
+    uint32_t profile_pending_sync_wait_count;
+    uint32_t profile_frame_count;
+    uint64_t profile_frame_us;
+    uint64_t profile_prepare_us;
+    uint64_t profile_tile_submissions;
+    uint64_t profile_texture_uploads;
+    uint64_t profile_tlut_uploads;
+    uint64_t profile_rdp_commands;
+    uint64_t profile_sync_wait_us;
+    uint32_t profile_sync_wait_count;
+#endif
 #if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
     /* Diagnostic-only CI4 masks and nontransparent scanline spans. */
     stage_glass_span_cache_entry_t *glass_span_cache;
@@ -323,7 +370,8 @@ void stage_renderer_draw_silhouette_target(
  * point; gameplay uses stage_renderer_draw_phase() around player rendering. */
 void stage_renderer_draw(stage_renderer_t *renderer);
 
-#if STAGE_RUNTIME_DIAGNOSTICS
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING || \
+    STAGE_RENDERER_DIAGNOSTIC_PATH
 /* Diagnostic-only draw entry point carrying the display lifecycle duration. */
 void stage_renderer_draw_diagnostic(stage_renderer_t *renderer,
                                     uint32_t frame_duration_us);
