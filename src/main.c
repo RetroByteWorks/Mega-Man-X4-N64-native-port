@@ -128,6 +128,25 @@ static void stage_draw_st00_sky(void)
 #define NORMAL_X_DASH_INPUT_DIAGNOSTICS 0
 #endif
 
+/* Set to 1 for event-based ISViewer tracing of simultaneous camera movement,
+ * deadband transitions, and final rendered camera coordinates. */
+#ifndef STAGE_CAMERA_RUNTIME_DIAGNOSTICS
+#define STAGE_CAMERA_RUNTIME_DIAGNOSTICS 0
+#endif
+
+#if STAGE_CAMERA_RUNTIME_DIAGNOSTICS
+static const char *stage_camera_diagnostic_deadband_label(int status)
+{
+    if (status < 0) {
+        return "above";
+    }
+    if (status > 0) {
+        return "below";
+    }
+    return "inside";
+}
+#endif
+
 /* Startup character selection is a build-time development configuration. */
 #ifndef MMX4_STARTUP_CHARACTER
 #define MMX4_STARTUP_CHARACTER 0
@@ -2708,6 +2727,10 @@ int main(void) {
     int16_t current_simulation_camera_y = st00_camera.world_y;
     uint8_t simulation_camera_substage = st00_camera.substage;
     bool camera_interpolation_valid = false;
+#if STAGE_CAMERA_RUNTIME_DIAGNOSTICS
+    int camera_diagnostic_last_deadband = 99;
+    int camera_diagnostic_frame_event = 0;
+#endif
 #endif
     int pending_dpad_dash_requested = 0;
     int pending_dpad_dash_direction = 0;
@@ -3307,6 +3330,9 @@ int main(void) {
         int batch_horizontal_position_changed = 0;
         int batch_dash_stepped = 0;
         stage_collision_bounds_t collision_bounds;
+#if STAGE_LOADING_ENABLED && STAGE_CAMERA_RUNTIME_DIAGNOSTICS
+        camera_diagnostic_frame_event = 0;
+#endif
         stage_collision_bounds_for_character(selected_character,
                                               &collision_bounds);
         for (uint32_t simulation_tick = 0;
@@ -3315,6 +3341,26 @@ int main(void) {
             int16_t camera_before_tick_x = st00_camera.world_x;
             int16_t camera_before_tick_y = st00_camera.world_y;
             uint8_t camera_before_tick_substage = st00_camera.substage;
+#if STAGE_CAMERA_RUNTIME_DIAGNOSTICS
+            int16_t camera_before_tick_min_x = st00_camera.min_x;
+            int16_t camera_before_tick_max_x = st00_camera.max_x;
+            int16_t camera_before_tick_min_y = st00_camera.min_y;
+            int16_t camera_before_tick_max_y = st00_camera.max_y;
+            int camera_diagnostic_player_before_x =
+                player_x_fp / PHYSICS_ONE;
+            int camera_diagnostic_player_before_y =
+                player_y_fp / PHYSICS_ONE;
+            int camera_diagnostic_deadband_delta =
+                camera_diagnostic_player_before_y - camera_before_tick_y;
+            int camera_diagnostic_deadband =
+                camera_diagnostic_deadband_delta <
+                    STAGE_CAMERA_VERTICAL_DEADBAND_TOP ? -1 :
+                camera_diagnostic_deadband_delta >
+                    STAGE_CAMERA_VERTICAL_DEADBAND_BOTTOM ? 1 : 0;
+            int camera_diagnostic_deadband_crossed =
+                camera_diagnostic_last_deadband != 99 &&
+                camera_diagnostic_last_deadband != camera_diagnostic_deadband;
+#endif
 #endif
             player_simulation_input_t simulation_input = {
                 .selected_character = selected_character,
@@ -3368,6 +3414,54 @@ int main(void) {
             player_simulation_tick_result_t tick_result =
                 player_simulation_tick(&simulation_state, &simulation_config,
                                        &simulation_input);
+#if STAGE_LOADING_ENABLED && STAGE_CAMERA_RUNTIME_DIAGNOSTICS
+            int camera_diagnostic_player_after_x =
+                player_x_fp / PHYSICS_ONE;
+            int camera_diagnostic_player_after_y =
+                player_y_fp / PHYSICS_ONE;
+            int camera_diagnostic_delta_x =
+                (int)st00_camera.world_x - (int)camera_before_tick_x;
+            int camera_diagnostic_delta_y =
+                (int)st00_camera.world_y - (int)camera_before_tick_y;
+            if (camera_diagnostic_delta_x != 0 ||
+                camera_diagnostic_delta_y != 0 ||
+                camera_diagnostic_deadband_crossed) {
+                debugf("camera-diag: sim vblank=%u tick=%u/%u "
+                       "player_before=(%d,%d) player_after=(%d,%d) "
+                       "deadband=%s delta=%d crossing=%d "
+                       "camera_before=(%d,%d) camera_after=(%d,%d) "
+                       "camera_delta=(%d,%d) "
+                       "bounds_before=(%d,%d,%d,%d) "
+                       "bounds_after=(%d,%d,%d,%d)\n",
+                       (unsigned)simulation_vblank_count,
+                       (unsigned)simulation_tick,
+                       (unsigned)simulation_ticks,
+                       camera_diagnostic_player_before_x,
+                       camera_diagnostic_player_before_y,
+                       camera_diagnostic_player_after_x,
+                       camera_diagnostic_player_after_y,
+                       stage_camera_diagnostic_deadband_label(
+                           camera_diagnostic_deadband),
+                       camera_diagnostic_deadband_delta,
+                       camera_diagnostic_deadband_crossed,
+                       (int)camera_before_tick_x,
+                       (int)camera_before_tick_y,
+                       (int)st00_camera.world_x,
+                       (int)st00_camera.world_y,
+                       camera_diagnostic_delta_x,
+                       camera_diagnostic_delta_y,
+                       (int)camera_before_tick_min_x,
+                       (int)camera_before_tick_max_x,
+                       (int)camera_before_tick_min_y,
+                       (int)camera_before_tick_max_y,
+                       (int)st00_camera.min_x,
+                       (int)st00_camera.max_x,
+                       (int)st00_camera.min_y,
+                       (int)st00_camera.max_y);
+                camera_diagnostic_frame_event = 1;
+            }
+            camera_diagnostic_last_deadband = camera_diagnostic_deadband;
+#endif
 #if NORMAL_X_DASH_INPUT_DIAGNOSTICS
             if (selected_character == CHARACTER_NORMAL_X &&
                 simulation_input.dpad_dash_requested) {
@@ -3495,9 +3589,17 @@ int main(void) {
 
         int render_camera_world_x = st00_camera.world_x;
         int render_camera_world_y = st00_camera.world_y;
+#if STAGE_CAMERA_RUNTIME_DIAGNOSTICS
+        uint32_t camera_diagnostic_interpolation_fraction = 0;
+        int camera_diagnostic_interpolation_used = 0;
+#endif
         if (camera_interpolation_valid) {
             uint32_t camera_fraction = render_camera_interpolation_fraction(
                 last_simulation_vblank_ticks);
+#if STAGE_CAMERA_RUNTIME_DIAGNOSTICS
+            camera_diagnostic_interpolation_fraction = camera_fraction;
+            camera_diagnostic_interpolation_used = 1;
+#endif
             render_camera_world_x = render_camera_interpolate_coordinate(
                 previous_simulation_camera_x,
                 current_simulation_camera_x,
@@ -3514,6 +3616,24 @@ int main(void) {
             debugf("stage camera: renderer update failed at origin=(%d,%d)\n",
                    render_camera_world_x, render_camera_world_y);
         }
+#if STAGE_CAMERA_RUNTIME_DIAGNOSTICS
+        if (camera_diagnostic_frame_event) {
+            debugf("camera-diag: render vblank=%u interp_used=%d "
+                   "fraction=%u/%u previous=(%d,%d) current=(%d,%d) "
+                   "final=(%d,%d) snap=%d\n",
+                   (unsigned)simulation_vblank_count,
+                   camera_diagnostic_interpolation_used,
+                   (unsigned)camera_diagnostic_interpolation_fraction,
+                   (unsigned)RENDER_CAMERA_FRACTION_ONE,
+                   (int)previous_simulation_camera_x,
+                   (int)previous_simulation_camera_y,
+                   (int)current_simulation_camera_x,
+                   (int)current_simulation_camera_y,
+                   render_camera_world_x,
+                   render_camera_world_y,
+                   !camera_diagnostic_interpolation_used);
+        }
+#endif
 #if STAGE_SUBSTAGE == 0
         stage_searchlight_set_camera(&st00_searchlight,
                                      (int16_t)render_camera_world_x,

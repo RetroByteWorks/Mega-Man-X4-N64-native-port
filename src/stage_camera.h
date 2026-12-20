@@ -9,6 +9,8 @@
 #define STAGE_CAMERA_FOLLOW_SCREEN_X 160
 #define STAGE_CAMERA_WORLD_WIDTH 8192
 #define STAGE_CAMERA_BOUND_STEP 2
+#define STAGE_CAMERA_VERTICAL_DEADBAND_TOP 96
+#define STAGE_CAMERA_VERTICAL_DEADBAND_BOTTOM 192
 
 typedef struct {
     int16_t x_min;
@@ -24,6 +26,8 @@ typedef struct {
     int16_t world_y;
     int16_t min_x;
     int16_t max_x;
+    int16_t min_y;
+    int16_t max_y;
     int16_t target_min_x;
     int16_t target_max_x;
     uint16_t viewport_width;
@@ -36,7 +40,8 @@ typedef struct {
 /* Initialize the original checkpoint-0 camera for the selected ST00 section. */
 void stage_camera_init(stage_camera_t *camera, int substage);
 
-/* Follow the player, process checkpoint/trigger regions, and ease bounds. */
+/* Follow the player, process checkpoint/trigger regions, ease horizontal
+ * bounds, and keep vertical movement inside the fixed stage envelope. */
 void stage_camera_update(stage_camera_t *camera,
                          int player_center_world_x,
                          int player_world_y);

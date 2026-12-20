@@ -1,5 +1,12 @@
 #include "stage_camera.h"
 
+#include "stage_loader.h"
+
+/* STG0 accepts an 8-block-high layout with 16 tiles per block and 16 pixels
+ * per tile.  stage_loader.c validates those dimensions when loading the
+ * asset; the camera uses the same validated geometric envelope here. */
+#define STAGE_CAMERA_WORLD_HEIGHT ((int)STG0_LAYOUT_HEIGHT * 16 * 16)
+
 typedef struct {
     int16_t trigger_x;
     int16_t min_x;
@@ -18,9 +25,8 @@ static const stage_camera_checkpoint_t st01_checkpoints[] = {
     { 3936, 3856, 4528 },
 };
 
-/* ST00_00 effect-00 scripts 4, 0, 1, 2, 3, and 5.  The Y ranges are part of
- * the original activation test even though this N64 pass intentionally keeps
- * the camera's visible Y origin fixed at 256. */
+/* ST00_00 effect-00 scripts 4, 0, 1, 2, 3, and 5.  The Y ranges remain part
+ * of the original horizontal-camera activation test. */
 static const stage_camera_trigger_t st00_triggers[] = {
     { 3008, 3024, 256, 432, -1,   2976 },
     { 3824, 3839, 256, 448, -1,   -1   },
@@ -41,6 +47,17 @@ static int clamp_camera_x(const stage_camera_t *camera, int world_x)
     return world_x;
 }
 
+static int clamp_camera_y(const stage_camera_t *camera, int world_y)
+{
+    if (world_y < camera->min_y) {
+        return camera->min_y;
+    }
+    if (world_y > camera->max_y) {
+        return camera->max_y;
+    }
+    return world_y;
+}
+
 void stage_camera_init(stage_camera_t *camera, int substage)
 {
     if (!camera) {
@@ -53,6 +70,8 @@ void stage_camera_init(stage_camera_t *camera, int substage)
         .world_y = STAGE_CAMERA_WORLD_Y,
         .min_x = 0,
         .max_x = max_x,
+        .min_y = 0,
+        .max_y = STAGE_CAMERA_WORLD_HEIGHT - STAGE_CAMERA_VIEWPORT_HEIGHT,
         .target_min_x = 0,
         .target_max_x = max_x,
         .viewport_width = STAGE_CAMERA_VIEWPORT_WIDTH,
@@ -164,7 +183,20 @@ void stage_camera_update(stage_camera_t *camera,
         camera->world_x = (int16_t)clamp_camera_x(camera, target_x);
     }
     ease_camera_bounds(camera);
-    camera->world_y = STAGE_CAMERA_WORLD_Y;
+
+    /* player_world_y is the simulation's top-left player coordinate.  Keep
+     * it inside the positional deadband before clamping the camera to the
+     * validated STG0 viewport envelope. */
+    {
+        int player_delta = player_world_y - camera->world_y;
+        int target_y = camera->world_y;
+        if (player_delta < STAGE_CAMERA_VERTICAL_DEADBAND_TOP) {
+            target_y = player_world_y - STAGE_CAMERA_VERTICAL_DEADBAND_TOP;
+        } else if (player_delta > STAGE_CAMERA_VERTICAL_DEADBAND_BOTTOM) {
+            target_y = player_world_y - STAGE_CAMERA_VERTICAL_DEADBAND_BOTTOM;
+        }
+        camera->world_y = (int16_t)clamp_camera_y(camera, target_y);
+    }
 }
 
 int stage_camera_world_to_screen_x(const stage_camera_t *camera, int world_x)

@@ -122,6 +122,12 @@ bool stage_collision_is_slope(uint8_t attribute)
            (attribute >= 17 && attribute <= 28);
 }
 
+static bool stage_collision_is_walkable_support(uint8_t attribute)
+{
+    return stage_collision_is_slope(attribute) ||
+           attribute == 0x21 || attribute == 0x22 || attribute == 0x38;
+}
+
 bool stage_collision_is_wall(uint8_t attribute)
 {
     switch (attribute) {
@@ -316,6 +322,19 @@ bool stage_collision_find_ground(const stage_asset_t *asset,
                 stage_collision_is_slope(current_attribute)) {
                 continue;
             }
+            /* A grounded center slope is the authoritative support probe.
+             * Allow it to move the player in either direction, but keep the
+             * correction within one tile so an unrelated lower surface cannot
+             * capture a player who has walked off a ledge. */
+            if (!airborne && sample == 0 &&
+                stage_collision_is_slope(current_attribute)) {
+                int support_delta = candidate_surface - current_foot;
+                if (support_delta >= -16 && support_delta <= 16) {
+                    *surface_y = candidate_surface;
+                    *attribute = current_attribute;
+                    return true;
+                }
+            }
             if (candidate_surface > current_foot ||
                 candidate_surface < previous_foot) {
                 continue;
@@ -332,6 +351,52 @@ bool stage_collision_find_ground(const stage_asset_t *asset,
                     stage_collision_is_slope(current_attribute)) {
                     *surface_y = best_surface;
                     *attribute = best_attribute;
+                    return true;
+                }
+            }
+        }
+    }
+
+    /* A diagonal staircase can move the next valid center slope into the
+     * immediately lower terrain row while the player's grounded foot is still
+     * in the previous row. Check that one row before the side fallback, but
+     * require a neighboring current-row support probe so an isolated lower
+     * slope cannot capture a player walking off a ledge. */
+    if (!airborne && !found) {
+        const int adjacent_tile_y = (last_row + 1) * 16;
+        const int current_row_tile_y = last_row * 16;
+        bool neighboring_support = false;
+
+        for (int sample = 1; sample < 3; sample++) {
+            int x = collision_probe_x(bounds, player_left, player_width,
+                                      sample);
+            int support_surface;
+            uint8_t support_attribute;
+            if (!collision_surface_for_attribute(
+                    asset, x, current_row_tile_y, current_foot, false,
+                    &support_surface, &support_attribute)) {
+                continue;
+            }
+            int support_delta = support_surface - current_foot;
+            if (support_delta >= -16 && support_delta <= 16) {
+                neighboring_support = true;
+                break;
+            }
+        }
+
+        if (neighboring_support) {
+            int center_x = collision_probe_x(bounds, player_left,
+                                             player_width, 0);
+            int adjacent_surface;
+            uint8_t adjacent_attribute;
+            if (collision_surface_for_attribute(
+                    asset, center_x, adjacent_tile_y, current_foot, false,
+                    &adjacent_surface, &adjacent_attribute) &&
+                stage_collision_is_walkable_support(adjacent_attribute)) {
+                int support_delta = adjacent_surface - current_foot;
+                if (support_delta >= -16 && support_delta <= 16) {
+                    *surface_y = adjacent_surface;
+                    *attribute = adjacent_attribute;
                     return true;
                 }
             }
@@ -416,6 +481,39 @@ uint8_t stage_collision_resolve_horizontal(const stage_asset_t *asset,
                                                                    wall_x, y);
             if (!stage_collision_is_wall(current_attribute)) {
                 continue;
+            }
+
+            /* A 0x38 tile can be the walkable flat destination at the end of
+             * an uphill slope. Treat only the lower wall sample as terrain
+             * overlap when the current and previous center probes establish a
+             * slope-to-ground transition with valid support. The upper wall
+             * samples have already been tested and found clear by this point;
+             * ordinary flat-to-wall movement still takes the wall path. */
+            if (sample == 2 && current_attribute == 0x38) {
+                int support_surface;
+                int previous_support_surface;
+                uint8_t support_attribute;
+                uint8_t previous_support_attribute;
+                int current_foot = collision_probe_foot_y(
+                    player_top, player_height);
+                int previous_left = candidate_left - direction;
+                bool current_support = stage_collision_find_ground(
+                    asset, candidate_left, player_top, player_top,
+                    player_width, player_height, bounds, false,
+                    &support_surface, &support_attribute);
+                bool previous_support = stage_collision_find_ground(
+                    asset, previous_left, player_top, player_top,
+                    player_width, player_height, bounds, false,
+                    &previous_support_surface,
+                    &previous_support_attribute);
+                if (current_support && previous_support &&
+                    stage_collision_is_walkable_support(support_attribute) &&
+                    stage_collision_is_slope(previous_support_attribute)) {
+                    int support_delta = support_surface - current_foot;
+                    if (support_delta >= -16 && support_delta <= 16) {
+                        continue;
+                    }
+                }
             }
 
             if (horizontal_delta > 0) {
