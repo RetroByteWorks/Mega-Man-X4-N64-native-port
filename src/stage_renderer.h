@@ -7,6 +7,7 @@
 #include <libdragon.h>
 
 #include "stage_loader.h"
+#include "stage_layer_transform.h"
 
 /* The renderer keeps the stage origin in world coordinates. */
 #define STAGE_RENDERER_VIEWPORT_WIDTH 320u
@@ -87,6 +88,9 @@ typedef struct {
     int16_t world_y;
     uint16_t width;
     uint16_t height;
+    /* Renderer-only visual transforms.  Stage metadata and gameplay remain
+     * in canonical world coordinates. */
+    stage_layer_transform_t layer_transforms[STAGE_LAYER_TRANSFORM_LAYER_COUNT];
 } stage_renderer_config_t;
 
 typedef enum {
@@ -226,7 +230,20 @@ typedef struct {
     uint32_t visible_bucket_query_count;
     int16_t visible_candidates_camera_x;
     int16_t visible_candidates_camera_y;
+    uint32_t visible_candidates_transform_revision;
     bool visible_candidates_valid;
+
+    /* Visual-only transforms.  Canonical metadata and world-space gameplay
+     * coordinates remain in stage_tile_metadata_t and stage_asset_t. */
+    stage_layer_transform_t layer_transforms[STAGE_LAYER_TRANSFORM_LAYER_COUNT];
+    uint32_t layer_transform_revision;
+    bool layer_transforms_nonidentity;
+    stage_layer_transform_camera_t
+        effective_layer_cameras[STAGE_LAYER_TRANSFORM_LAYER_COUNT];
+    int16_t effective_layer_camera_source_x;
+    int16_t effective_layer_camera_source_y;
+    uint32_t effective_layer_camera_transform_revision;
+    bool effective_layer_cameras_valid;
 
     /* Mutable active copy of the static STG0 palette.  The original STG0
      * palette remains untouched in stage_asset_t::palette. */
@@ -255,6 +272,21 @@ typedef struct {
     uint64_t profile_sync_wait_us;
     uint32_t profile_sync_wait_count;
 #endif
+#if STAGE_RUNTIME_DIAGNOSTICS
+    /* Aggregate transform-path counters; no per-tile timestamps. */
+    uint32_t transform_profile_rebuilds;
+    uint64_t transform_profile_rebuild_us;
+    uint64_t transform_profile_bucket_queries[STAGE_LAYER_TRANSFORM_LAYER_COUNT];
+    uint64_t transform_profile_filtered_records[STAGE_LAYER_TRANSFORM_LAYER_COUNT];
+    uint64_t transform_profile_merge_iterations;
+    uint64_t transform_profile_candidate_screen_tests;
+    uint64_t transform_profile_candidate_visible;
+    uint64_t transform_profile_camera_x_calls;
+    uint64_t transform_profile_camera_y_calls;
+    uint64_t transform_profile_fixed_point_calculations;
+    uint64_t transform_profile_draw_screen_calls;
+    uint64_t transform_profile_draw_fixed_point_calculations;
+#endif
 #if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
     /* Diagnostic-only CI4 masks and nontransparent scanline spans. */
     stage_glass_span_cache_entry_t *glass_span_cache;
@@ -263,6 +295,7 @@ typedef struct {
 #if STAGE_CHUNK_CACHE_EXPERIMENTAL && STAGE_SUBSTAGE == 0
     /* Fixed two-slot record pool for the current experiment. */
     stage_chunk_cache_t chunk_cache;
+    bool chunk_cache_bypassed;
     stage_chunk_summary_t chunk_summaries[STAGE_SPATIAL_BUCKET_COUNT];
     bool chunk_summaries_ready;
     uint32_t stats_frame_count;
@@ -340,6 +373,11 @@ bool stage_renderer_init(stage_renderer_t *renderer,
 /* Move the world-space camera origin used by the cached background metadata. */
 bool stage_renderer_set_camera(stage_renderer_t *renderer,
                                int16_t world_x, int16_t world_y);
+
+/* Set a renderer-only visual transform. Layer 0 is permanently identity. */
+bool stage_renderer_set_layer_transform(
+    stage_renderer_t *renderer, uint32_t layer,
+    const stage_layer_transform_t *transform);
 
 bool stage_renderer_refresh(stage_renderer_t *renderer);
 

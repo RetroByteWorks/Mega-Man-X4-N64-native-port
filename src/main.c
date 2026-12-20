@@ -45,6 +45,21 @@ static void stage_draw_st00_sky(void)
 }
 #endif
 
+#if STAGE_LOADING_ENABLED && STAGE_SUBSTAGE == 0
+static void stage_configure_st00_visual_layers(stage_renderer_config_t *config)
+{
+    if (!config) {
+        return;
+    }
+
+    stage_layer_transform_identity(&config->layer_transforms[0]);
+    stage_layer_transform_identity(&config->layer_transforms[1]);
+    stage_layer_transform_identity(&config->layer_transforms[2]);
+    config->layer_transforms[2].x_scale_fp =
+        STAGE_LAYER_TRANSFORM_FIXED_ONE / 2;
+}
+#endif
+
 /*
  * ST00 stage startup placement.  The stage renderer remains a fixed viewport;
  * the constants provide the initial visual anchor while the runtime collision
@@ -1979,6 +1994,9 @@ int main(void) {
         stage_renderer_config_default(&stage_config);
         stage_config.world_x = st00_camera.world_x;
         stage_config.world_y = st00_camera.world_y;
+#if STAGE_SUBSTAGE == 0
+        stage_configure_st00_visual_layers(&stage_config);
+#endif
         startup_profile_begin(&stage_renderer_phase,
                               "stage_renderer_cache");
         st00_renderer_ready = stage_renderer_init(&st00_renderer,

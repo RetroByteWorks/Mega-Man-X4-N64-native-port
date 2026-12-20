@@ -790,105 +790,147 @@ static bool renderer_cache_equal(const stage_renderer_t *left,
 }
 #endif
 
-static bool tile_screen_position(const stage_renderer_t *renderer,
+static bool update_effective_layer_cameras(stage_renderer_t *renderer)
+{
+    if (!renderer) {
+        return false;
+    }
+    if (renderer->effective_layer_cameras_valid &&
+        renderer->effective_layer_camera_source_x == renderer->config.world_x &&
+        renderer->effective_layer_camera_source_y == renderer->config.world_y &&
+        renderer->effective_layer_camera_transform_revision ==
+            renderer->layer_transform_revision) {
+        return true;
+    }
+
+    for (uint32_t layer = 0; layer < STAGE_LAYER_TRANSFORM_LAYER_COUNT;
+         layer++) {
+        stage_layer_transform_effective_camera(
+            &renderer->layer_transforms[layer], renderer->config.world_x,
+            renderer->config.world_y, &renderer->effective_layer_cameras[layer]);
+    }
+    renderer->effective_layer_camera_source_x = renderer->config.world_x;
+    renderer->effective_layer_camera_source_y = renderer->config.world_y;
+    renderer->effective_layer_camera_transform_revision =
+        renderer->layer_transform_revision;
+    renderer->effective_layer_cameras_valid = true;
+#if STAGE_RUNTIME_DIAGNOSTICS
+    if (renderer->initialized) {
+        renderer->transform_profile_camera_x_calls +=
+            STAGE_LAYER_TRANSFORM_LAYER_COUNT;
+        renderer->transform_profile_camera_y_calls +=
+            STAGE_LAYER_TRANSFORM_LAYER_COUNT;
+        for (uint32_t layer = 0;
+             layer < STAGE_LAYER_TRANSFORM_LAYER_COUNT; layer++) {
+            const stage_layer_transform_t *transform =
+                &renderer->layer_transforms[layer];
+            if (transform->x_scale_fp != STAGE_LAYER_TRANSFORM_FIXED_ONE ||
+                transform->offset_x != 0) {
+                renderer->transform_profile_fixed_point_calculations++;
+            }
+            if (transform->y_scale_fp != STAGE_LAYER_TRANSFORM_FIXED_ONE ||
+                transform->offset_y != 0) {
+                renderer->transform_profile_fixed_point_calculations++;
+            }
+        }
+    }
+#endif
+    return true;
+}
+
+static bool tile_screen_position(stage_renderer_t *renderer,
                                  const stage_tile_metadata_t *tile,
                                  int *screen_x, int *screen_y)
 {
-    *screen_x = (int)tile->world_x - renderer->config.world_x;
-    *screen_y = (int)tile->world_y - renderer->config.world_y;
-    return *screen_x + 16 > 0 && *screen_y + 16 > 0 &&
-           *screen_x < renderer->config.width &&
-           *screen_y < renderer->config.height;
+    if (!renderer || !tile || tile->layer >= STAGE_LAYER_TRANSFORM_LAYER_COUNT) {
+        return false;
+    }
+    if (!update_effective_layer_cameras(renderer)) {
+        return false;
+    }
+#if STAGE_RUNTIME_DIAGNOSTICS
+    if (renderer->initialized) {
+        renderer->transform_profile_draw_screen_calls++;
+    }
+#endif
+    return stage_layer_transform_tile_screen_position_from_camera(
+        &renderer->effective_layer_cameras[tile->layer], renderer->config.width,
+        renderer->config.height, tile->world_x, tile->world_y, screen_x,
+        screen_y);
 }
 
 static bool rebuild_visible_candidates(stage_renderer_t *renderer)
 {
-    uint32_t bucket_x0;
-    uint32_t bucket_x1;
-    uint32_t bucket_y0;
-    uint32_t bucket_y1;
-    uint32_t cursors[4];
-    uint32_t ends[4];
-    uint32_t bucket_count = 0;
-    uint32_t candidate_count = 0;
+    stage_layer_transform_spatial_view_t view;
+    uint32_t candidate_count;
+    uint32_t bucket_count;
+#if STAGE_RUNTIME_DIAGNOSTICS
+    stage_layer_transform_metrics_t metrics = { 0 };
+    uint32_t rebuild_start = TICKS_READ();
+#endif
 
     if (!renderer || !renderer->spatial_index_ready ||
         (renderer->cached_tile_count != 0 &&
          !renderer->visible_candidates)) {
         return false;
     }
-
-    if (!stage_spatial_bucket_range(renderer->config.world_x,
-                                    renderer->config.width,
-                                    STAGE_SPATIAL_BUCKET_COUNT_X,
-                                    &bucket_x0, &bucket_x1) ||
-        !stage_spatial_bucket_range(renderer->config.world_y,
-                                    renderer->config.height,
-                                    STAGE_SPATIAL_BUCKET_COUNT_Y,
-                                    &bucket_y0, &bucket_y1)) {
-        renderer->visible_candidate_count = 0;
-        renderer->visible_bucket_query_count = 0;
-        renderer->visible_candidates_camera_x = renderer->config.world_x;
-        renderer->visible_candidates_camera_y = renderer->config.world_y;
-        renderer->visible_candidates_valid = true;
-        return true;
+    if (!update_effective_layer_cameras(renderer)) {
+        return false;
     }
 
-    for (uint32_t bucket_y = bucket_y0; bucket_y <= bucket_y1;
-         bucket_y++) {
-        for (uint32_t bucket_x = bucket_x0; bucket_x <= bucket_x1;
-             bucket_x++) {
-            uint32_t bucket = bucket_y * STAGE_SPATIAL_BUCKET_COUNT_X +
-                              bucket_x;
-            cursors[bucket_count] = renderer->spatial_bucket_offsets[bucket];
-            ends[bucket_count] = renderer->spatial_bucket_offsets[bucket + 1u];
-            bucket_count++;
-        }
+    view = (stage_layer_transform_spatial_view_t){
+        .tile_bytes = (const uint8_t *)renderer->cached_tiles,
+        .tile_count = renderer->cached_tile_count,
+        .tile_stride = sizeof(*renderer->cached_tiles),
+        .world_x_offset = offsetof(stage_tile_metadata_t, world_x),
+        .world_y_offset = offsetof(stage_tile_metadata_t, world_y),
+        .layer_offset = offsetof(stage_tile_metadata_t, layer),
+        .spatial_indices = renderer->spatial_indices,
+        .spatial_index_count = renderer->spatial_index_count,
+        .bucket_offsets = renderer->spatial_bucket_offsets,
+        .bucket_count_x = STAGE_SPATIAL_BUCKET_COUNT_X,
+        .bucket_count_y = STAGE_SPATIAL_BUCKET_COUNT_Y,
+        .bucket_size = STAGE_SPATIAL_BUCKET_SIZE,
+    };
+#if STAGE_RUNTIME_DIAGNOSTICS
+    if (!stage_layer_transform_collect_visible_from_cameras_with_metrics(
+            &view, renderer->layer_transforms, renderer->effective_layer_cameras,
+            renderer->config.width, renderer->config.height,
+            renderer->visible_candidates, renderer->visible_candidate_capacity,
+            &candidate_count, &bucket_count, &metrics)) {
+#else
+    if (!stage_layer_transform_collect_visible_from_cameras(
+            &view, renderer->layer_transforms, renderer->effective_layer_cameras,
+            renderer->config.width, renderer->config.height,
+            renderer->visible_candidates, renderer->visible_candidate_capacity,
+            &candidate_count, &bucket_count)) {
+#endif
+        return false;
     }
 
-    while (true) {
-        uint32_t best_index = UINT32_MAX;
-
-        for (uint32_t query = 0; query < bucket_count; query++) {
-            if (cursors[query] < ends[query]) {
-                uint32_t candidate =
-                    renderer->spatial_indices[cursors[query]];
-                if (candidate < best_index) {
-                    best_index = candidate;
-                }
-            }
-        }
-        if (best_index == UINT32_MAX) {
-            break;
-        }
-
-        /* The same metadata index can be present in multiple overlapping
-         * buckets.  Advance every list that presents the minimum index and
-         * emit that index exactly once. */
-        for (uint32_t query = 0; query < bucket_count; query++) {
-            while (cursors[query] < ends[query] &&
-                   renderer->spatial_indices[cursors[query]] == best_index) {
-                cursors[query]++;
-            }
-        }
-
-        int screen_x;
-        int screen_y;
-        if (tile_screen_position(renderer,
-                                 &renderer->cached_tiles[best_index],
-                                 &screen_x, &screen_y)) {
-            if (candidate_count >= renderer->visible_candidate_capacity) {
-                return false;
-            }
-            renderer->visible_candidates[candidate_count++] =
-                (uint16_t)best_index;
-        }
+#if STAGE_RUNTIME_DIAGNOSTICS
+    renderer->transform_profile_rebuilds++;
+    renderer->transform_profile_rebuild_us += TICKS_TO_US(
+        TICKS_DISTANCE(rebuild_start, TICKS_READ()));
+    for (uint32_t layer = 0; layer < STAGE_LAYER_TRANSFORM_LAYER_COUNT;
+         layer++) {
+        renderer->transform_profile_bucket_queries[layer] +=
+            metrics.bucket_queries[layer];
+        renderer->transform_profile_filtered_records[layer] +=
+            metrics.filtered_records[layer];
     }
+    renderer->transform_profile_merge_iterations += metrics.merge_iterations;
+    renderer->transform_profile_candidate_screen_tests +=
+        metrics.candidate_screen_tests;
+    renderer->transform_profile_candidate_visible += metrics.candidate_visible;
+#endif
 
     renderer->visible_candidate_count = candidate_count;
     renderer->visible_bucket_query_count = bucket_count;
     renderer->visible_candidates_camera_x = renderer->config.world_x;
     renderer->visible_candidates_camera_y = renderer->config.world_y;
+    renderer->visible_candidates_transform_revision =
+        renderer->layer_transform_revision;
     renderer->visible_candidates_valid = true;
     return true;
 }
@@ -906,7 +948,9 @@ static bool prepare_visible_candidates(stage_renderer_t *renderer)
 
     if (renderer->visible_candidates_valid &&
         renderer->visible_candidates_camera_x == renderer->config.world_x &&
-        renderer->visible_candidates_camera_y == renderer->config.world_y) {
+        renderer->visible_candidates_camera_y == renderer->config.world_y &&
+        renderer->visible_candidates_transform_revision ==
+            renderer->layer_transform_revision) {
         return true;
     }
 
@@ -957,6 +1001,51 @@ static void stage_renderer_profile_report(stage_renderer_t *renderer)
            (unsigned)(renderer->profile_rdp_commands / frames),
            (unsigned)(renderer->profile_sync_wait_us / frames),
            (unsigned)renderer->profile_sync_wait_count);
+#endif
+#if STAGE_RUNTIME_DIAGNOSTICS
+    debugf("stage transform profile: frames=%u rebuilds=%u "
+           "avg_rebuild_us=%u bucket_q=(%u,%u,%u) filtered=(%u,%u,%u) "
+           "avg_merges=%u avg_tests=%u avg_visible=%u "
+           "avg_camera=(%u,%u) avg_fixed=%u avg_draw_screen=%u "
+           "avg_draw_fixed=%u\n",
+           (unsigned)frames,
+           (unsigned)renderer->transform_profile_rebuilds,
+           renderer->transform_profile_rebuilds == 0
+               ? 0u
+               : (unsigned)(renderer->transform_profile_rebuild_us /
+                            renderer->transform_profile_rebuilds),
+           (unsigned)(renderer->transform_profile_bucket_queries[0] / frames),
+           (unsigned)(renderer->transform_profile_bucket_queries[1] / frames),
+           (unsigned)(renderer->transform_profile_bucket_queries[2] / frames),
+           (unsigned)(renderer->transform_profile_filtered_records[0] / frames),
+           (unsigned)(renderer->transform_profile_filtered_records[1] / frames),
+           (unsigned)(renderer->transform_profile_filtered_records[2] / frames),
+           (unsigned)(renderer->transform_profile_merge_iterations / frames),
+           (unsigned)(renderer->transform_profile_candidate_screen_tests /
+                      frames),
+           (unsigned)(renderer->transform_profile_candidate_visible / frames),
+           (unsigned)(renderer->transform_profile_camera_x_calls / frames),
+           (unsigned)(renderer->transform_profile_camera_y_calls / frames),
+           (unsigned)(renderer->transform_profile_fixed_point_calculations /
+                      frames),
+           (unsigned)(renderer->transform_profile_draw_screen_calls / frames),
+           (unsigned)(renderer->transform_profile_draw_fixed_point_calculations /
+                      frames));
+    renderer->transform_profile_rebuilds = 0;
+    renderer->transform_profile_rebuild_us = 0;
+    for (uint32_t layer = 0; layer < STAGE_LAYER_TRANSFORM_LAYER_COUNT;
+         layer++) {
+        renderer->transform_profile_bucket_queries[layer] = 0;
+        renderer->transform_profile_filtered_records[layer] = 0;
+    }
+    renderer->transform_profile_merge_iterations = 0;
+    renderer->transform_profile_candidate_screen_tests = 0;
+    renderer->transform_profile_candidate_visible = 0;
+    renderer->transform_profile_camera_x_calls = 0;
+    renderer->transform_profile_camera_y_calls = 0;
+    renderer->transform_profile_fixed_point_calculations = 0;
+    renderer->transform_profile_draw_screen_calls = 0;
+    renderer->transform_profile_draw_fixed_point_calculations = 0;
 #endif
     renderer->profile_frame_count = 0;
     renderer->profile_frame_us = 0;
@@ -1897,9 +1986,15 @@ static uint32_t draw_stage_tiles(stage_renderer_t *renderer,
         (void)skip_ready_chunks;
 #endif
 
-        screen_x = (int)tile->world_x - origin_x;
-        screen_y = (int)tile->world_y - origin_y;
-        if (viewport_clip && !indexed_visibility &&
+        if (!tile_screen_position(renderer, tile, &screen_x, &screen_y)) {
+            if (!viewport_clip) {
+                screen_x = (int)tile->world_x - origin_x;
+                screen_y = (int)tile->world_y - origin_y;
+            } else {
+                continue;
+            }
+        }
+        if (viewport_clip && indexed_visibility == false &&
             (screen_x + 16 <= 0 || screen_y + 16 <= 0 ||
              screen_x >= renderer->config.width ||
              screen_y >= renderer->config.height)) {
@@ -2613,6 +2708,10 @@ void stage_renderer_config_default(stage_renderer_config_t *config)
         .width = STAGE_RENDERER_VIEWPORT_WIDTH,
         .height = STAGE_RENDERER_VIEWPORT_HEIGHT,
     };
+    for (uint32_t layer = 0; layer < STAGE_LAYER_TRANSFORM_LAYER_COUNT;
+         layer++) {
+        stage_layer_transform_identity(&config->layer_transforms[layer]);
+    }
 }
 
 bool stage_renderer_init(stage_renderer_t *renderer,
@@ -2627,6 +2726,11 @@ bool stage_renderer_init(stage_renderer_t *renderer,
     }
     memset(renderer, 0, sizeof(*renderer));
     renderer->asset = asset;
+    for (uint32_t layer = 0; layer < STAGE_LAYER_TRANSFORM_LAYER_COUNT;
+         layer++) {
+        stage_layer_transform_identity(&renderer->layer_transforms[layer]);
+    }
+    renderer->layer_transform_revision = 1;
     stage_renderer_config_default(&renderer->config);
     if (config) {
         renderer->config = *config;
@@ -2638,6 +2742,15 @@ bool stage_renderer_init(stage_renderer_t *renderer,
                (unsigned)renderer->config.height);
         return false;
     }
+    if (!stage_layer_transform_is_identity(
+            &renderer->config.layer_transforms[0])) {
+        debugf("stage renderer: layer 0 transform must remain identity\n");
+        return false;
+    }
+    memcpy(renderer->layer_transforms, renderer->config.layer_transforms,
+           sizeof(renderer->layer_transforms));
+    renderer->layer_transforms_nonidentity =
+        stage_layer_transform_any_nonidentity(renderer->layer_transforms);
 
     bool offline_cache_ready = false;
 #if STAGE_RENDERER_OFFLINE_CACHE
@@ -2696,8 +2809,11 @@ bool stage_renderer_init(stage_renderer_t *renderer,
 #endif
 
 #if STAGE_CHUNK_CACHE_EXPERIMENTAL && STAGE_SUBSTAGE == 0
-    if (!build_stage_chunk_summaries(renderer)) {
+    if (!renderer->layer_transforms_nonidentity &&
+        !build_stage_chunk_summaries(renderer)) {
         debugf("stage chunk cache: chunk summaries unavailable; using reference renderer\n");
+    } else if (renderer->layer_transforms_nonidentity) {
+        debugf("stage chunk cache: disabled for transformed visual layers\n");
     }
 #endif
 
@@ -2708,7 +2824,8 @@ bool stage_renderer_init(stage_renderer_t *renderer,
     stage_renderer_report_memory_layout(renderer);
 #endif
 #if STAGE_CHUNK_CACHE_EXPERIMENTAL && STAGE_SUBSTAGE == 0
-    if (!stage_chunk_cache_init(renderer)) {
+    if (!renderer->layer_transforms_nonidentity &&
+        !stage_chunk_cache_init(renderer)) {
         debugf("stage chunk cache: two-slot record pool allocation failed; using reference renderer\n");
     }
 #endif
@@ -2746,6 +2863,44 @@ bool stage_renderer_set_camera(stage_renderer_t *renderer,
     renderer->config.world_x = world_x;
     renderer->config.world_y = world_y;
     renderer->visible_candidates_valid = false;
+    renderer->effective_layer_cameras_valid = false;
+    return true;
+}
+
+bool stage_renderer_set_layer_transform(
+    stage_renderer_t *renderer, uint32_t layer,
+    const stage_layer_transform_t *transform)
+{
+    if (!renderer || !renderer->initialized || !transform ||
+        layer >= STAGE_LAYER_TRANSFORM_LAYER_COUNT) {
+        return false;
+    }
+    if (layer == 0 && !stage_layer_transform_is_identity(transform)) {
+        return false;
+    }
+    if (memcmp(&renderer->layer_transforms[layer], transform,
+               sizeof(*transform)) == 0) {
+        return true;
+    }
+
+    renderer->layer_transforms[layer] = *transform;
+    renderer->layer_transform_revision++;
+    if (renderer->layer_transform_revision == 0) {
+        renderer->layer_transform_revision = 1;
+    }
+    renderer->layer_transforms_nonidentity =
+        stage_layer_transform_any_nonidentity(renderer->layer_transforms);
+    renderer->visible_candidates_valid = false;
+    renderer->effective_layer_cameras_valid = false;
+#if STAGE_CHUNK_CACHE_EXPERIMENTAL && STAGE_SUBSTAGE == 0
+    if (renderer->layer_transforms_nonidentity) {
+        /* The experimental chunk surfaces are canonical-camera snapshots;
+         * discard them and use the indexed tile path for transformed layers. */
+        renderer->chunk_cache_bypassed = true;
+        stage_renderer_sync_wait(renderer, false);
+        stage_chunk_cache_shutdown(renderer);
+    }
+#endif
     return true;
 }
 
@@ -3031,11 +3186,7 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
                 (uint32_t)tile->world_y / 16u)) {
             continue;
         }
-        if (indexed_visibility) {
-            screen_x = (int)tile->world_x - renderer->config.world_x;
-            screen_y = (int)tile->world_y - renderer->config.world_y;
-        } else if (!tile_screen_position(renderer, tile, &screen_x,
-                                         &screen_y)) {
+        if (!tile_screen_position(renderer, tile, &screen_x, &screen_y)) {
             continue;
         }
         visible_count++;
@@ -3167,7 +3318,9 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
     stage_draw_stats_t reference_stats = { 0 };
     uint32_t draw_start = TICKS_READ();
     if (phase == STAGE_RENDER_PHASE_PRE_PLAYER &&
-        !renderer->dynamic_effects_active) {
+        !renderer->dynamic_effects_active &&
+        !renderer->layer_transforms_nonidentity &&
+        !renderer->chunk_cache_bypassed) {
         stage_chunk_update_working_set(renderer);
     }
     stage_tlut_cache_t palette_cache;
@@ -3184,7 +3337,9 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
     const uint16_t visible_ready_chunks =
         stage_chunk_visible_ready_count(renderer);
     const bool has_visible_ready = visible_ready_chunks != 0 &&
-        !renderer->dynamic_effects_active;
+        !renderer->dynamic_effects_active &&
+        !renderer->layer_transforms_nonidentity &&
+        !renderer->chunk_cache_bypassed;
 #if STAGE_RUNTIME_DIAGNOSTICS
     renderer->frame_diag.visible_ready_chunks = visible_ready_chunks;
 #endif
@@ -3561,7 +3716,7 @@ static const stage_tile_metadata_t *stage_glass_span_candidate(
     return &renderer->cached_tiles[index];
 }
 
-static bool stage_glass_span_tile_visible(const stage_renderer_t *renderer,
+static bool stage_glass_span_tile_visible(stage_renderer_t *renderer,
                                           const stage_tile_metadata_t *tile)
 {
     int screen_x;
@@ -3769,8 +3924,12 @@ void stage_renderer_draw_silhouette_target(
         rdpq_tex_upload_sub(TILE0, &page_surface, &(rdpq_texparms_t){
             .palette = 0,
         }, tile->u, tile->v, tile->u + 16, tile->v + 16);
-        screen_x = (int)tile->world_x - renderer->config.world_x;
-        screen_y = (int)tile->world_y - renderer->config.world_y;
+        if (!tile_screen_position(renderer, tile, &screen_x, &screen_y)) {
+            /* The target is world-space, but its visual layer may use a
+             * different camera transform.  The crop remains in tile-local
+             * source pixels and only the destination origin is transformed. */
+            continue;
+        }
         rdpq_texture_rectangle(
             TILE0, screen_x + crop_left, screen_y + crop_top,
             screen_x + crop_right, screen_y + crop_bottom,
