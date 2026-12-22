@@ -1656,26 +1656,6 @@ static void queue_player_sprite_crop(
         queue, &order, sheet, rect, src_y_offset, draw_x, draw_y, flip_x);
 }
 
-static void queue_normal_x_sprite_crop(
-    render_queue_t *queue, sprite_t *sheet, const SpriteRect *rect,
-    int src_y_offset, int draw_x, int draw_y, int flip_x)
-{
-    if (!sheet || !rect) {
-        return;
-    }
-
-    render_queue_order_t order = {
-        .group = 0,
-        .priority = 2,
-        .fixed_ot_slot = -1,
-        .object_id = 0,
-        .piece_serial = 0,
-        .category = RENDER_QUEUE_CATEGORY_CHARACTER,
-    };
-    submit_player_sprite_crop_with_order(
-        queue, &order, sheet, rect, src_y_offset, draw_x, draw_y, flip_x);
-}
-
 static bool submit_player_sprite_full_with_order(
     render_queue_t *queue, const render_queue_order_t *order,
     sprite_t *sprite, int draw_x, int draw_y, int flip_x)
@@ -5087,7 +5067,7 @@ int main(void) {
                 });
             } else {
                 if (selected_character == CHARACTER_NORMAL_X) {
-                    queue_normal_x_sprite_crop(
+                    queue_player_sprite_crop(
                         &player_render_queue, base_sheet, active_rect,
                         src_y_offset, draw_x, draw_y, flip_x);
                 } else {
@@ -5159,7 +5139,7 @@ int main(void) {
                     draw_x, draw_y, flip_x);
             } else if (walk_shoot_visible) {
                 if (selected_character == CHARACTER_NORMAL_X) {
-                    queue_normal_x_sprite_crop(
+                    queue_player_sprite_crop(
                         &player_render_queue, fallback_single_frame,
                         walk_shoot_rect, 0, draw_x, draw_y, flip_x);
                 } else {
