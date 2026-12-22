@@ -890,6 +890,7 @@ static void title_draw_command_frame(title_resources_t *resources,
     }
 }
 
+#if TITLE_ANIMATION_DEBUGGER
 static uint16_t title_debug_frame_item_count(const title_command_table_t *table,
                                              uint32_t frame)
 {
@@ -905,7 +906,6 @@ static uint16_t title_debug_frame_item_count(const title_command_table_t *table,
     return count > 0xFFFFu ? 0xFFFFu : (uint16_t)count;
 }
 
-#if TITLE_ANIMATION_DEBUGGER
 static uint16_t title_debug_normalize_buttons(joypad_buttons_t buttons)
 {
     uint16_t normalized = 0;
