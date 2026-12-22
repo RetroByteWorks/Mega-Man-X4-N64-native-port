@@ -1,6 +1,7 @@
 #include <libdragon.h>
 #include <stdio.h>
 #include <stdint.h>
+#include "sprite_ownership.h"
 #include "../output/fourth_armor_new_atlas/fourth_armor_atlas_frames.h"
 #include "../output/fourth_armor_pl00_component_atlas_native_20261203/fourth_armor_pl00_component_atlas.h"
 #include "fourth_armor_full_frame_assets.h"
@@ -2138,7 +2139,7 @@ int main(void) {
             if (!normal_x_buster_frames[i] ||
                 normal_x_buster_frames[i]->width != NORMAL_X_BUSTER_FRAME_WIDTH ||
                 normal_x_buster_frames[i]->height != NORMAL_X_BUSTER_FRAME_HEIGHT) {
-                normal_x_buster_frames[i] = NULL;
+                sprite_free_and_clear(&normal_x_buster_frames[i]);
             }
         }
         static const char *normal_x_mid_projectile_paths[NORMAL_X_MID_BUSTER_FRAME_COUNT] = {
@@ -2171,13 +2172,13 @@ int main(void) {
         if (!normal_x_mid_projectile_frames[i] ||
             normal_x_mid_projectile_frames[i]->width != 32 ||
             normal_x_mid_projectile_frames[i]->height != 32) {
-            normal_x_mid_projectile_frames[i] = NULL;
+            sprite_free_and_clear(&normal_x_mid_projectile_frames[i]);
         }
         normal_x_mid_muzzle_frames[i] = sprite_load(normal_x_mid_muzzle_paths[i]);
         if (!normal_x_mid_muzzle_frames[i] ||
             normal_x_mid_muzzle_frames[i]->width != 32 ||
             normal_x_mid_muzzle_frames[i]->height != 32) {
-            normal_x_mid_muzzle_frames[i] = NULL;
+            sprite_free_and_clear(&normal_x_mid_muzzle_frames[i]);
         }
     }
         for (int i = 0; i < NORMAL_X_FULL_BUSTER_FRAME_COUNT; i++) {
@@ -2185,7 +2186,7 @@ int main(void) {
         if (!normal_x_full_projectile_frames[i] ||
             normal_x_full_projectile_frames[i]->width != 64 ||
             normal_x_full_projectile_frames[i]->height != 32) {
-            normal_x_full_projectile_frames[i] = NULL;
+            sprite_free_and_clear(&normal_x_full_projectile_frames[i]);
         }
     }
         for (int i = 0; i < NORMAL_X_FULL_RING_FRAME_COUNT; i++) {
@@ -2193,31 +2194,31 @@ int main(void) {
         if (!normal_x_full_ring_frames[i] ||
             normal_x_full_ring_frames[i]->width != 64 ||
             normal_x_full_ring_frames[i]->height != 80) {
-            normal_x_full_ring_frames[i] = NULL;
+            sprite_free_and_clear(&normal_x_full_ring_frames[i]);
         }
         }
         charge_idle_master = sprite_load(
             "rom:/X/Normal X/charge shot idle/normal_x_aligned_crisp.sprite");
         if (!charge_idle_master || charge_idle_master->width != 256 ||
             charge_idle_master->height != 192) {
-            charge_idle_master = NULL;
+            sprite_free_and_clear(&charge_idle_master);
         }
         partial_charge_master = sprite_load(
             "rom:/X/Normal X/idle shoot/idle_shoot_partial_charge.sprite");
         if (!partial_charge_master || partial_charge_master->width != 256 ||
             partial_charge_master->height != 128) {
-            partial_charge_master = NULL;
+            sprite_free_and_clear(&partial_charge_master);
         }
         full_charge_master = sprite_load(
             "rom:/X/Normal X/full charge shooting/normal_x_full_charge_atlas.sprite");
         if (!full_charge_master || full_charge_master->width != 192 ||
             full_charge_master->height != 192) {
-            full_charge_master = NULL;
+            sprite_free_and_clear(&full_charge_master);
         }
         dash_master = sprite_load("rom:/X/Normal X/dash/normal_dash.sprite");
         if (!dash_master || dash_master->width != 192 ||
             dash_master->height != 192) {
-            dash_master = NULL;
+            sprite_free_and_clear(&dash_master);
         }
     }
     if (normal_x_selected) {
@@ -2237,7 +2238,7 @@ int main(void) {
 #if STAGE_EFFECT_RUNTIME_DIAGNOSTICS
             debugf("core blast load: frame=%d path=%s FAILED\n", frame, path);
 #endif
-            stage_core_blast_frames[frame] = NULL;
+            sprite_free_and_clear(&stage_core_blast_frames[frame]);
 #if STAGE_EFFECT_RUNTIME_DIAGNOSTICS
         } else {
             debugf("core blast load: frame=%d path=%s format=%u flags=0x%02X "
@@ -2266,7 +2267,7 @@ int main(void) {
                 debugf("core effect load: variant=%d frame=%d path=%s FAILED\n",
                        variant, frame, path);
 #endif
-                stage_core_smoke_frames[sprite_index] = NULL;
+                sprite_free_and_clear(&stage_core_smoke_frames[sprite_index]);
 #if STAGE_EFFECT_RUNTIME_DIAGNOSTICS
             } else {
                 debugf("core effect load: variant=%d frame=%d path=%s "
@@ -2296,7 +2297,7 @@ int main(void) {
     fourth_armor_master = sprite_load("rom:/X/x_sprite_atlas_fourth_armor.sprite");
     if (!fourth_armor_master || fourth_armor_master->width != 504 ||
         fourth_armor_master->height != 648) {
-        fourth_armor_master = NULL;
+        sprite_free_and_clear(&fourth_armor_master);
     }
 
     // The PL00 component atlas is an independent modular path. Keep the
@@ -2309,7 +2310,7 @@ int main(void) {
             FOURTH_ARMOR_PL00_ATLAS_WIDTH ||
         fourth_armor_pl00_component_atlas->height !=
             FOURTH_ARMOR_PL00_ATLAS_HEIGHT) {
-        fourth_armor_pl00_component_atlas = NULL;
+        sprite_free_and_clear(&fourth_armor_pl00_component_atlas);
     }
 
     for (int frame = 0; frame < FOURTH_ARMOR_FULL_FRAME_COUNT; frame++) {
@@ -2318,7 +2319,7 @@ int main(void) {
         if (!fourth_armor_full_frame_sprites[frame] ||
             fourth_armor_full_frame_sprites[frame]->width != metadata->width ||
             fourth_armor_full_frame_sprites[frame]->height != metadata->height) {
-            fourth_armor_full_frame_sprites[frame] = NULL;
+            sprite_free_and_clear(&fourth_armor_full_frame_sprites[frame]);
         }
     }
 
@@ -2329,7 +2330,7 @@ int main(void) {
             component->sprite = sprite_load(component->path);
             if (!component->sprite || component->sprite->width != 16 ||
                 component->sprite->height != 16) {
-                component->sprite = NULL;
+                sprite_free_and_clear(&component->sprite);
             }
         }
     }
@@ -2342,8 +2343,8 @@ int main(void) {
             layer->before_sprite->height != layer->height ||
             layer->after_sprite->width != layer->width ||
             layer->after_sprite->height != layer->height) {
-            layer->before_sprite = NULL;
-            layer->after_sprite = NULL;
+            sprite_free_and_clear(&layer->before_sprite);
+            sprite_free_and_clear(&layer->after_sprite);
         }
     }
 
@@ -2412,7 +2413,7 @@ int main(void) {
         zero_idle_frames[i] = sprite_load(zero_idle_frame_paths[i]);
         if (!zero_idle_frames[i] || zero_idle_frames[i]->width != 64 ||
             zero_idle_frames[i]->height != 64) {
-            zero_idle_frames[i] = NULL;
+            sprite_free_and_clear(&zero_idle_frames[i]);
         }
     }
     for (int frame = 3; frame <= 34; frame++) {
@@ -2442,7 +2443,7 @@ int main(void) {
             sprite_t *sprite = sprite_load(path);
             if (!sprite || sprite->width != ZERO_SABER_CANVAS_WIDTH ||
                 sprite->height != ZERO_SABER_CANVAS_HEIGHT) {
-                sprite = NULL;
+                sprite_free_and_clear(&sprite);
             }
             zero_saber_player_sprites[animation][step] = sprite;
         }
@@ -2453,7 +2454,7 @@ int main(void) {
             sprite_t *sprite = sprite_load(path);
             if (!sprite || sprite->width != ZERO_SABER_CANVAS_WIDTH ||
                 sprite->height != ZERO_SABER_CANVAS_HEIGHT) {
-                sprite = NULL;
+                sprite_free_and_clear(&sprite);
             }
             zero_saber_weapon_sprites[animation][step] = sprite;
         }
@@ -3128,7 +3129,7 @@ int main(void) {
                 "rom:/X/Normal X/wall_authentic/x_wall_atlas.sprite");
             if (!normal_x_wall_atlas || normal_x_wall_atlas->width != 640 ||
                 normal_x_wall_atlas->height != 160) {
-                normal_x_wall_atlas = NULL;
+                sprite_free_and_clear(&normal_x_wall_atlas);
             }
         }
         if (selected_character == CHARACTER_FOURTH_ARMOR &&
@@ -3138,7 +3139,7 @@ int main(void) {
             if (!fourth_armor_wall_atlas ||
                 fourth_armor_wall_atlas->width != 640 ||
                 fourth_armor_wall_atlas->height != 160) {
-                fourth_armor_wall_atlas = NULL;
+                sprite_free_and_clear(&fourth_armor_wall_atlas);
             }
         }
         if (selected_character == CHARACTER_ZERO) {
@@ -3169,7 +3170,7 @@ int main(void) {
                 if (!metadata || !zero_wall_frame_sprites[frame_id] ||
                     zero_wall_frame_sprites[frame_id]->width != metadata->width ||
                     zero_wall_frame_sprites[frame_id]->height != metadata->height) {
-                    zero_wall_frame_sprites[frame_id] = NULL;
+                    sprite_free_and_clear(&zero_wall_frame_sprites[frame_id]);
                 }
             }
         }
