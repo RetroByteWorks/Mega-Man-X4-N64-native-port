@@ -2458,10 +2458,6 @@ int main(void) {
      * selected by normal operation.  Fourth Armor and Zero keep their
      * existing paths unchanged. */
     sprite_t *normal_x_wall_atlas = NULL;
-#if MMX4_LIVE_CHARACTER_SWITCHING
-    sprite_t *normal_x_wall_layers[NORMAL_X_WALL_LAYER_FRAME_COUNT]
-        [NORMAL_X_WALL_LAYER_COUNT] = { 0 };
-#endif
     sprite_t *fourth_armor_wall_atlas = NULL;
     sprite_t *zero_wall_frame_sprites[66] = { 0 };
     static const int zero_wall_frame_ids[] = {
@@ -3027,16 +3023,6 @@ int main(void) {
             if (selected_character != CHARACTER_NORMAL_X && normal_x_wall_atlas) {
                 sprite_free(normal_x_wall_atlas);
                 normal_x_wall_atlas = NULL;
-            }
-            if (selected_character != CHARACTER_NORMAL_X) {
-                for (int frame = 0; frame < NORMAL_X_WALL_LAYER_FRAME_COUNT; frame++) {
-                    for (int layer = 0; layer < NORMAL_X_WALL_LAYER_COUNT; layer++) {
-                        if (normal_x_wall_layers[frame][layer]) {
-                            sprite_free(normal_x_wall_layers[frame][layer]);
-                            normal_x_wall_layers[frame][layer] = NULL;
-                        }
-                    }
-                }
             }
             if (selected_character != CHARACTER_FOURTH_ARMOR &&
                 fourth_armor_wall_atlas) {
@@ -4617,8 +4603,6 @@ int main(void) {
         const SpriteRect *active_rect = NULL;
         sprite_t *wall_x_sheet = NULL;
         const WallAtlasFrameDef *wall_x_frame = NULL;
-        sprite_t *wall_x_layers[NORMAL_X_WALL_LAYER_COUNT] = { 0 };
-        int wall_x_layered = 0;
         const WallSpriteFrameDef *wall_zero_frame = NULL;
         int wall_x_rendering = 0;
         int wall_rendering = wall_animation_id != 0;
@@ -4651,7 +4635,7 @@ int main(void) {
             /* Normal X intentionally uses the authentic full-raster atlas;
              * the retained layered assets are reference-only. */
             wall_x_rendering = wall_x_frame != NULL &&
-                (wall_x_layered || wall_x_sheet != NULL);
+                wall_x_sheet != NULL;
         } else if (wall_rendering && selected_character == CHARACTER_ZERO) {
             const WallSpriteFrameDef *frames =
                 zero_wall_animation_frames[wall_animation_id - 0x0D];
@@ -4922,21 +4906,7 @@ int main(void) {
                 facing_left);
         } else
 #endif
-        if (wall_x_rendering && wall_x_frame && wall_x_layered) {
-            int origin_x = flip_x
-                ? wall_x_frame->width - wall_x_frame->anchor_x
-                : wall_x_frame->anchor_x;
-            int draw_x = player_x + player_width / 2 - origin_x;
-            int draw_y = player_y + player_height - wall_x_frame->anchor_y;
-            SpriteRect layer_rect = {
-                0, 0, wall_x_frame->width, wall_x_frame->height,
-            };
-            for (int layer = 0; layer < NORMAL_X_WALL_LAYER_COUNT; layer++) {
-                queue_player_sprite_crop(
-                    &player_render_queue, wall_x_layers[layer], &layer_rect, 0,
-                    draw_x, draw_y, flip_x);
-            }
-        } else if (wall_x_rendering && wall_x_sheet && wall_x_frame) {
+        if (wall_x_rendering && wall_x_sheet && wall_x_frame) {
             SpriteRect wall_rect = {
                 wall_x_frame->x,
                 wall_x_frame->y,
