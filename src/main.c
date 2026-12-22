@@ -4651,10 +4651,6 @@ int main(void) {
         int charged_shot_origin_active = 0;
         int charged_shot_origin_x = 0;
         int charged_shot_origin_y = 0;
-        int normal_x_ci4_idle = selected_character == CHARACTER_NORMAL_X &&
-            grounded && !animation_moving && !walking_state &&
-            !normal_x_walk_shoot_active && !charging_buster &&
-            !shoot_active && !shoot_release_pending;
 
         // Prepare the wall frame separately from the ordinary pose selection.
         // If a wall asset is absent or has failed its load validation, fall
@@ -4942,12 +4938,7 @@ int main(void) {
                 facing_left);
         } else
 #endif
-        if (0 && normal_x_ci4_idle && normal_x_ci4_frame0_draw(
-                player_x + player_width / 2,
-                player_y + player_height,
-                facing_left)) {
-            /* Normal X idle frame 0 was submitted by the isolated CI4 path. */
-        } else if (wall_x_rendering && wall_x_frame && wall_x_layered) {
+        if (wall_x_rendering && wall_x_frame && wall_x_layered) {
             int origin_x = flip_x
                 ? wall_x_frame->width - wall_x_frame->anchor_x
                 : wall_x_frame->anchor_x;
