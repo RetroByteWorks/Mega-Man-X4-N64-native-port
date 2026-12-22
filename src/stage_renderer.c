@@ -3848,6 +3848,7 @@ void stage_renderer_draw_silhouette_target(
     surface_t page_surface;
     int target_right;
     int target_bottom;
+    bool flash_palette_uploaded = false;
     const uint16_t flash_white = 0xFFFFu;
 
     if (!renderer || !renderer->initialized || !target ||
@@ -3916,11 +3917,14 @@ void stage_renderer_draw_silhouette_target(
         /* Replace every visible indexed pixel in this object region with
          * opaque white. Palette index zero is the validated transparent entry
          * and remains transparent, preserving the original sprite silhouette. */
-        flash_palette[0] = 0x0000u;
-        for (int palette_index = 1; palette_index < 16; palette_index++) {
-            flash_palette[palette_index] = flash_white;
+        if (!flash_palette_uploaded) {
+            flash_palette[0] = 0x0000u;
+            for (int palette_index = 1; palette_index < 16; palette_index++) {
+                flash_palette[palette_index] = flash_white;
+            }
+            rdpq_tex_upload_tlut(flash_palette, 0, 16);
+            flash_palette_uploaded = true;
         }
-        rdpq_tex_upload_tlut(flash_palette, 0, 16);
         rdpq_tex_upload_sub(TILE0, &page_surface, &(rdpq_texparms_t){
             .palette = 0,
         }, tile->u, tile->v, tile->u + 16, tile->v + 16);
