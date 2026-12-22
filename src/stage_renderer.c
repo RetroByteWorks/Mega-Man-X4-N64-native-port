@@ -3276,9 +3276,9 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
 
     if (renderer->dynamic_effect_tile_count != 0) {
         stage_draw_stats_t dynamic_stats = { 0 };
-        rdpq_set_mode_standard();
-        rdpq_mode_tlut(TLUT_RGBA16);
-        rdpq_mode_alphacompare(1);
+        /* The static pass leaves standard CI4/TLUT_RGBA16/alpha-compare
+         * state here; empty and opaque passes retain it, while an additive
+         * final tile is restored above before dynamic tiles are submitted. */
         draw_stage_tiles(renderer, phase, renderer->config.world_x,
                          renderer->config.world_y, true, NULL, false,
                          palette_cache_ptr, &dynamic_stats, NULL, 0, NULL,
