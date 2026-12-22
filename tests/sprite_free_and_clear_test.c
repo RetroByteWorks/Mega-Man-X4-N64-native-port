@@ -22,6 +22,17 @@ static sprite_t *new_sprite(uint16_t width, uint16_t height)
     return sprite;
 }
 
+static int normal_x_walk_sheet_validate_or_clear(sprite_t **sheet)
+{
+    int available = *sheet &&
+        (*sheet)->width == 214 && (*sheet)->height == 218;
+
+    if (!available) {
+        sprite_free_and_clear(sheet);
+    }
+    return available;
+}
+
 static void test_null_pointer_is_safe(void)
 {
     sprite_t *sprite = NULL;
@@ -91,6 +102,25 @@ static void test_repeated_rejected_wall_loads_do_not_accumulate(void)
     assert(free_count == 9);
 }
 
+static void test_normal_x_walk_sheet_valid_missing_and_invalid_cases(void)
+{
+    int start_free_count = free_count;
+    sprite_t *valid = new_sprite(214, 218);
+    sprite_t *missing = NULL;
+    sprite_t *invalid = new_sprite(214, 217);
+
+    assert(normal_x_walk_sheet_validate_or_clear(&valid) == 1);
+    assert(valid != NULL);
+    assert(normal_x_walk_sheet_validate_or_clear(&missing) == 0);
+    assert(missing == NULL);
+    assert(normal_x_walk_sheet_validate_or_clear(&invalid) == 0);
+    assert(invalid == NULL);
+
+    assert(free_count == start_free_count + 1);
+    sprite_free_and_clear(&valid);
+    assert(free_count == start_free_count + 2);
+}
+
 int main(void)
 {
     test_null_pointer_is_safe();
@@ -98,6 +128,7 @@ int main(void)
     test_valid_sprite_is_not_rejected();
     test_rejected_pair_frees_both_once();
     test_repeated_rejected_wall_loads_do_not_accumulate();
+    test_normal_x_walk_sheet_valid_missing_and_invalid_cases();
     puts("sprite ownership host tests: PASS");
     return 0;
 }

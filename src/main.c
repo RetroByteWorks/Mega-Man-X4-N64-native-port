@@ -2084,6 +2084,9 @@ int main(void) {
         normal_x_walk_sheet_available = normal_x_walk_sheet &&
             normal_x_walk_sheet->width == NORMAL_X_WALK_SHEET_WIDTH &&
             normal_x_walk_sheet->height == NORMAL_X_WALK_SHEET_HEIGHT;
+        if (!normal_x_walk_sheet_available) {
+            sprite_free_and_clear(&normal_x_walk_sheet);
+        }
 
         // Walking-while-shooting uses the extracted transparent frame copies
         // as explicit sprites. Do not load the labeled contact sheet.
