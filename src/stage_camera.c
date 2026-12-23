@@ -199,6 +199,20 @@ void stage_camera_update(stage_camera_t *camera,
     }
 }
 
+void stage_camera_release_after_core(stage_camera_t *camera)
+{
+    if (!camera || camera->substage != 0) {
+        return;
+    }
+
+    /* The PS1 finishing state writes both the current and target upper
+     * horizontal bounds.  Mark the approach trigger consumed so a delayed
+     * trigger check cannot restore the pre-core bound. */
+    camera->max_x = STAGE_CAMERA_CORE_RELEASE_X;
+    camera->target_max_x = STAGE_CAMERA_CORE_RELEASE_X;
+    camera->trigger_mask |= 1u;
+}
+
 int stage_camera_world_to_screen_x(const stage_camera_t *camera, int world_x)
 {
     return camera ? world_x - camera->world_x : world_x;

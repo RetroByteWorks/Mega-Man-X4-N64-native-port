@@ -2,6 +2,8 @@
 
 #include <string.h>
 
+#include "gameplay_clock_trace.h"
+
 typedef struct {
     uint8_t object_id;
     uint8_t subtype;
@@ -71,6 +73,16 @@ static void stage_objects_push_visual_event(stage_objects_t *objects,
     objects->visual_event_tail = next_tail;
 }
 
+static void stage_objects_record_palette_write(
+    stage_objects_t *objects, stage_destructible_core_t *core)
+{
+    objects->palette_write_state = core->palette_write_selector != 0
+        ? STAGE_PALETTE_WRITE_NORMAL
+        : STAGE_PALETTE_WRITE_FLASH;
+    objects->palette_write_serial++;
+    core->palette_write_selector ^= 1u;
+}
+
 /* PS1 weapon IDs 0, 9, and 0x12 are the only accepted entries in
  * D_80108504 for this target.  Saber IDs 0x18..0x1B intentionally reject. */
 static int core_damage_for_weapon(uint8_t weapon_id)
@@ -89,6 +101,8 @@ void stage_objects_init(stage_objects_t *objects, int checkpoint)
         return;
     }
     memset(objects, 0, sizeof(*objects));
+    objects->palette_write_state = STAGE_PALETTE_WRITE_NORMAL;
+    objects->palette_write_serial = 0;
     for (int index = 0; index < ST00_DESTRUCTIBLE_CORE_COUNT; index++) {
         stage_destructible_core_t *core = &objects->cores[index];
         core->subtype = core_spawn_records[index].subtype;
@@ -151,6 +165,10 @@ bool stage_objects_apply_attack(stage_objects_t *objects,
         if (damage == 0 || !combat_attack_intersects(attack, &core->hurtbox)) {
             continue;
         }
+#if GAMEPLAY_CLOCK_TRACE
+        int hp_before = core->hurtbox.hp;
+        int state_before = core->state;
+#endif
         result = combat_apply_hit(&core->hurtbox, attack, damage);
         if (result == COMBAT_HIT_NONE || result == COMBAT_HIT_REJECTED) {
             continue;
@@ -164,38 +182,37 @@ bool stage_objects_apply_attack(stage_objects_t *objects,
         core->flash_palette_phase = 0;
         core->health_bar_fill = (uint8_t)((core->hurtbox.hp * 100) /
                                           core->hurtbox.max_hp);
+        /* Defer the health evaluation to the item update.  The PS1 compares
+         * accumulated health once per update, rather than writing once per
+         * accepted attack. */
+        core->palette_write_pending = true;
         if (result == COMBAT_HIT_DESTROYED) {
             core_destroy(objects, stage, core);
         }
+#if GAMEPLAY_CLOCK_TRACE
+        gameplay_clock_trace_core_attack(
+            (uint32_t)index, attack->token, damage, result, hp_before,
+            core->hurtbox.hp, state_before, core->state,
+            core->destruction_timer);
+#endif
         return attack->consumes_on_hit;
     }
     return false;
 }
 
-void stage_objects_update(stage_objects_t *objects, stage_asset_t *stage)
+void stage_objects_simulation_tick(stage_objects_t *objects)
 {
     uint32_t effect_frame_counter;
 
-    (void)stage;
     if (!objects) {
         return;
     }
-    /* The PS1 uses the global WEAPON_FRAME_COUNTER for destruction feedback;
-     * keep an equivalent stage-object clock so separate cores share the same
-     * four/eight/sixteen-frame phase instead of each starting a private one. */
+    /* The PS1 uses the global WEAPON_FRAME_COUNTER for destruction feedback.
+     * Advance its equivalent once per fixed simulation tick, rather than once
+     * per rendered outer frame. */
     effect_frame_counter = objects->effect_frame_counter++;
     for (int index = 0; index < ST00_DESTRUCTIBLE_CORE_COUNT; index++) {
         stage_destructible_core_t *core = &objects->cores[index];
-        if (core->feedback_ticks != 0) {
-            if (core->flash_started_this_frame) {
-                core->flash_started_this_frame = false;
-            } else {
-                core->feedback_ticks--;
-                if (core->feedback_ticks != 0) {
-                    core->flash_palette_phase ^= 1u;
-                }
-            }
-        }
         if (core->state != STAGE_CORE_DESTROYED) {
             continue;
         }
@@ -237,6 +254,60 @@ void stage_objects_update(stage_objects_t *objects, stage_asset_t *stage)
     }
 }
 
+void stage_objects_update(stage_objects_t *objects, stage_asset_t *stage)
+{
+    (void)stage;
+    if (!objects) {
+        return;
+    }
+    for (int index = 0; index < ST00_DESTRUCTIBLE_CORE_COUNT; index++) {
+        stage_destructible_core_t *core = &objects->cores[index];
+        if (core->palette_write_pending) {
+            core->palette_write_pending = false;
+            /* The PS1 excludes zero-health damage from this comparison, but
+             * still writes NORMAL when the selector is already in FLASH. */
+            if (core->hurtbox.hp != 0 ||
+                core->palette_write_selector != 0) {
+                stage_objects_record_palette_write(objects, core);
+            }
+            /* Leave flash_started_this_frame set until the existing feedback
+             * clock clears it below.  That preserves silhouette timing. */
+        } else if (core->state == STAGE_CORE_FINISHING &&
+                   core->palette_write_selector != 0) {
+            /* The PS1 restores the shared palette in its finishing state,
+             * after the destruction animation has completed. */
+            stage_objects_record_palette_write(objects, core);
+        } else if (!core->flash_started_this_frame &&
+                   core->state == STAGE_CORE_INTACT &&
+                   core->palette_write_selector != 0) {
+            /* The next item update performs the PS1 restoration write. */
+            stage_objects_record_palette_write(objects, core);
+        }
+        if (core->feedback_ticks != 0) {
+            if (core->flash_started_this_frame) {
+                core->flash_started_this_frame = false;
+            } else {
+                core->feedback_ticks--;
+                if (core->feedback_ticks != 0) {
+                    core->flash_palette_phase ^= 1u;
+                }
+            }
+        }
+    }
+}
+
+stage_palette_write_state_t stage_objects_palette_write_state(
+    const stage_objects_t *objects)
+{
+    return objects ? objects->palette_write_state
+                   : STAGE_PALETTE_WRITE_NORMAL;
+}
+
+uint32_t stage_objects_palette_write_serial(const stage_objects_t *objects)
+{
+    return objects ? objects->palette_write_serial : 0;
+}
+
 const stage_destructible_core_t *stage_objects_core(
     const stage_objects_t *objects, int index)
 {
@@ -269,6 +340,15 @@ bool stage_objects_pop_visual_event(stage_objects_t *objects,
     *event = objects->visual_events[objects->visual_event_head];
     objects->visual_event_head = (uint8_t)((objects->visual_event_head + 1u) %
                                            STAGE_VISUAL_EVENT_CAPACITY);
+    return true;
+}
+
+bool stage_objects_take_background_relocation(stage_objects_t *objects)
+{
+    if (!objects || !objects->background_object_relocated) {
+        return false;
+    }
+    objects->background_object_relocated = false;
     return true;
 }
 

@@ -8,6 +8,7 @@
 #define STAGE_CAMERA_WORLD_Y 256
 #define STAGE_CAMERA_FOLLOW_SCREEN_X 160
 #define STAGE_CAMERA_WORLD_WIDTH 8192
+#define STAGE_CAMERA_CORE_RELEASE_X 0x11C0
 #define STAGE_CAMERA_BOUND_STEP 2
 #define STAGE_CAMERA_VERTICAL_DEADBAND_TOP 96
 #define STAGE_CAMERA_VERTICAL_DEADBAND_BOTTOM 192
@@ -45,6 +46,10 @@ void stage_camera_init(stage_camera_t *camera, int substage);
 void stage_camera_update(stage_camera_t *camera,
                          int player_center_world_x,
                          int player_world_y);
+
+/* Apply the one-shot ST00_00 upper-bound release written by the large
+ * destructible core.  Ordinary tracking and vertical bounds are unchanged. */
+void stage_camera_release_after_core(stage_camera_t *camera);
 
 int stage_camera_world_to_screen_x(const stage_camera_t *camera, int world_x);
 int stage_camera_world_to_screen_y(const stage_camera_t *camera, int world_y);

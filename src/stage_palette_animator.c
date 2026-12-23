@@ -66,6 +66,10 @@ static bool animator_copy_frame(stage_palette_animator_t *animator,
                (unsigned)index, (unsigned)definition->target_bank);
         return false;
     }
+    if (definition->target_bank == 120u) {
+        stage_renderer_set_bank120_animation_frame(
+            animator->renderer, (uint8_t)animator->states[index].frame);
+    }
     return true;
 }
 
@@ -94,6 +98,14 @@ bool stage_palette_animator_init(stage_palette_animator_t *animator,
 
     animator->renderer = renderer;
     animator->resource_size = (uint32_t)loaded_size;
+    if (!stage_renderer_prepare_bank120_animation(
+            renderer, animator->resource, animator->resource_size,
+            STAGE_PALETTE_BANK120_ANIMATION_FIRST_FRAME,
+            STAGE_PALETTE_BANK120_ANIMATION_LAST_FRAME)) {
+        debugf("stage palette anim: immutable bank 120 preparation failed\n");
+        stage_palette_animator_shutdown(animator);
+        return false;
+    }
     for (uint32_t index = 0; index < STAGE_PALETTE_ANIMATOR_COUNT; index++) {
         const stage_palette_animator_definition_t *definition =
             animator_definition(index);

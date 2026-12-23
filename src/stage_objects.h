@@ -17,6 +17,13 @@ typedef enum {
     STAGE_CORE_FINISHING = 2,
 } stage_core_state_t;
 
+/* The PS1 writes one shared stage palette.  This is the last modeled palette
+ * value, not a per-core rendering flag. */
+typedef enum {
+    STAGE_PALETTE_WRITE_NORMAL = 0,
+    STAGE_PALETTE_WRITE_FLASH = 1,
+} stage_palette_write_state_t;
+
 typedef struct {
     uint8_t subtype;
     uint8_t object_id;
@@ -33,6 +40,13 @@ typedef struct {
     uint32_t feedback_ticks;
     uint8_t flash_palette_phase;
     bool flash_started_this_frame;
+    /* Equivalent to the PS1 core selector: zero makes the next write flash;
+     * one makes the next write restore the normal palette. */
+    uint8_t palette_write_selector;
+    /* A health change is evaluated once by the next item update.  The exact
+     * mapping from this reconstructed order to PS1 item slots remains
+     * unverified. */
+    bool palette_write_pending;
     uint32_t destruction_events;
     uint32_t debris_events;
     uint32_t sound_events;
@@ -56,6 +70,8 @@ typedef struct {
     bool background_object_relocated;
     uint32_t terrain_revision;
     uint8_t pending_tile_effects;
+    stage_palette_write_state_t palette_write_state;
+    uint32_t palette_write_serial;
     stage_visual_event_t visual_events[STAGE_VISUAL_EVENT_CAPACITY];
     uint8_t visual_event_head;
     uint8_t visual_event_tail;
@@ -65,12 +81,25 @@ typedef struct {
 } stage_objects_t;
 
 void stage_objects_init(stage_objects_t *objects, int checkpoint);
+
+/* Advance destruction timers and their PS1-paced visual events once per
+ * fixed simulation tick.  Palette writes remain owned by stage_objects_update
+ * at the existing outer-frame boundary. */
+void stage_objects_simulation_tick(stage_objects_t *objects);
+
 void stage_objects_update(stage_objects_t *objects, stage_asset_t *stage);
 
 /* Return true when an accepted projectile hit consumes the projectile. */
 bool stage_objects_apply_attack(stage_objects_t *objects,
                                 stage_asset_t *stage,
                                 const combat_attack_t *attack);
+
+/* Return the persistent shared palette state and its change serial.  A
+ * consumer can retain the serial to distinguish a new modeled palette write
+ * from a frame where the previous state simply persists. */
+stage_palette_write_state_t stage_objects_palette_write_state(
+    const stage_objects_t *objects);
+uint32_t stage_objects_palette_write_serial(const stage_objects_t *objects);
 
 const stage_destructible_core_t *stage_objects_core(
     const stage_objects_t *objects, int index);
@@ -84,6 +113,10 @@ void stage_objects_clear_tile_effects(stage_objects_t *objects,
 /* Consume renderer-independent destruction feedback at the frame boundary. */
 bool stage_objects_pop_visual_event(stage_objects_t *objects,
                                     stage_visual_event_t *event);
+
+/* Consume the one-shot camera-boundary relocation raised when the large
+ * subtype-0 core completes its destruction sequence. */
+bool stage_objects_take_background_relocation(stage_objects_t *objects);
 
 /* Original active Zero saber event IDs and hit boxes. */
 combat_box_t stage_zero_saber_hitbox(int animation_index, int weapon_step,

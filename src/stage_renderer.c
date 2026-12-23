@@ -101,19 +101,6 @@ static stage_render_phase_t stage_phase_for_lane(const stage_asset_t *asset,
 #endif
 }
 
-static uint16_t ps1_word_to_n64_rgba16(uint16_t word, uint32_t color_index)
-{
-    const int red = word & 0x1F;
-    const int green = (word >> 5) & 0x1F;
-    const int blue = (word >> 10) & 0x1F;
-
-    /* PS1 STP is retained in the STG0 palette section.  It is not treated as
-     * N64 alpha yet: index zero is the validated transparent color and every
-     * other indexed color is kept opaque until framebuffer-dependent PS1
-     * semitransparency is implemented. */
-    return color_to_packed16(RGBA16(red, green, blue, color_index != 0));
-}
-
 static int descriptor_palette_bank(uint32_t descriptor)
 {
     uint16_t clut_id = (uint16_t)(0x7900u |
@@ -1229,7 +1216,8 @@ static int stage_tlut_cache_find_slot(stage_tlut_cache_t *cache,
         cache->bank_to_slot[cache->slot_to_bank[slot]] =
             STAGE_TLUT_INVALID_BANK;
     }
-    rdpq_tex_upload_tlut((uint16_t *)renderer->tlut_banks[palette_bank],
+    rdpq_tex_upload_tlut((uint16_t *)stage_renderer_active_palette_source(
+                             renderer, palette_bank),
                          slot * 16, 16);
     cache->slot_to_bank[slot] = palette_bank;
     cache->bank_to_slot[palette_bank] = (uint8_t)slot;
@@ -2030,7 +2018,8 @@ static uint32_t draw_stage_tiles(stage_renderer_t *renderer,
             palette_slot = stage_tlut_cache_find_slot(
                 palette_cache, (uint8_t)palette_bank, renderer, stats);
         } else if (palette_bank != last_palette_bank) {
-            rdpq_tex_upload_tlut((uint16_t *)renderer->tlut_banks[palette_bank],
+            rdpq_tex_upload_tlut((uint16_t *)stage_renderer_active_palette_source(
+                                     renderer, (uint8_t)palette_bank),
                                  0, 16);
             last_palette_bank = palette_bank;
             stats->palette_uploads++;
@@ -2752,6 +2741,14 @@ bool stage_renderer_init(stage_renderer_t *renderer,
     renderer->layer_transforms_nonidentity =
         stage_layer_transform_any_nonidentity(renderer->layer_transforms);
 
+    if (!stage_palette_source_init(&renderer->palette_sources, asset)) {
+        debugf("stage renderer: immutable palette sources unavailable\n");
+        return false;
+    }
+    stage_palette_source_selection_init(&renderer->palette_selection);
+    data_cache_hit_writeback(&renderer->palette_sources,
+                             sizeof(renderer->palette_sources));
+
     bool offline_cache_ready = false;
 #if STAGE_RENDERER_OFFLINE_CACHE
     offline_cache_ready = load_renderer_cache(renderer);
@@ -2781,7 +2778,7 @@ bool stage_renderer_init(stage_renderer_t *renderer,
     if (!offline_cache_ready) {
         for (uint32_t bank = 0; bank < STG0_PALETTE_BANK_COUNT; bank++) {
             for (uint32_t color = 0; color < 16; color++) {
-                uint16_t converted = ps1_word_to_n64_rgba16(
+                uint16_t converted = stage_palette_source_ps1_word_to_n64_rgba16(
                     stage_asset_palette_word(asset, bank, color), color);
                 renderer->tlut_banks[bank][color] = converted;
             }
@@ -3102,7 +3099,8 @@ bool stage_renderer_set_active_palette_bank_ps1(stage_renderer_t *renderer,
     }
 
     for (uint32_t color = 0; color < 16u; color++) {
-        uint16_t converted = ps1_word_to_n64_rgba16(ps1_words[color], color);
+        uint16_t converted = stage_palette_source_ps1_word_to_n64_rgba16(
+            ps1_words[color], color);
         if (renderer->tlut_banks[palette_bank][color] != converted) {
             renderer->tlut_banks[palette_bank][color] = converted;
             changed = true;
@@ -3113,6 +3111,86 @@ bool stage_renderer_set_active_palette_bank_ps1(stage_renderer_t *renderer,
                                  sizeof(renderer->tlut_banks[palette_bank]));
     }
     return true;
+}
+
+const uint16_t *stage_renderer_palette_source(
+    const stage_renderer_t *renderer, uint8_t palette_bank,
+    stage_palette_source_variant_t variant, uint8_t animation_frame)
+{
+    if (!renderer) {
+        return NULL;
+    }
+    return stage_palette_source_lookup(&renderer->palette_sources,
+                                      renderer->tlut_banks,
+                                      palette_bank, variant,
+                                      animation_frame);
+}
+
+const uint16_t *stage_renderer_active_palette_source(
+    const stage_renderer_t *renderer, uint8_t palette_bank)
+{
+    if (!renderer) {
+        return NULL;
+    }
+    return stage_palette_source_lookup_selected(
+        &renderer->palette_sources, renderer->tlut_banks,
+        &renderer->palette_selection, palette_bank);
+}
+
+static void stage_renderer_bypass_palette_chunks(stage_renderer_t *renderer)
+{
+#if STAGE_CHUNK_CACHE_EXPERIMENTAL && STAGE_SUBSTAGE == 0
+    /* A completed RGBA16 chunk contains old palette colors.  Without a
+     * blocking fence, keep it out of the draw path permanently after a
+     * palette-source override rather than sampling stale pixels. */
+    renderer->chunk_cache_bypassed = true;
+#else
+    (void)renderer;
+#endif
+}
+
+bool stage_renderer_consume_palette_write(
+    stage_renderer_t *renderer, uint32_t serial,
+    stage_palette_source_variant_t variant)
+{
+    if (!renderer || !renderer->initialized) {
+        return false;
+    }
+    if (!stage_palette_source_selection_consume_write(
+            &renderer->palette_selection, serial, variant)) {
+        return false;
+    }
+    stage_renderer_bypass_palette_chunks(renderer);
+    return true;
+}
+
+void stage_renderer_set_bank120_animation_frame(
+    stage_renderer_t *renderer, uint8_t animation_frame)
+{
+    if (!renderer || !renderer->initialized) {
+        return;
+    }
+    stage_palette_source_selection_note_bank120_animation(
+        &renderer->palette_selection, animation_frame);
+    stage_renderer_bypass_palette_chunks(renderer);
+}
+
+bool stage_renderer_prepare_bank120_animation(
+    stage_renderer_t *renderer, const uint8_t *resource,
+    uint32_t resource_size, uint8_t first_frame, uint8_t last_frame)
+{
+    if (!renderer) {
+        return false;
+    }
+    bool prepared = stage_palette_source_prepare_bank120_animation(
+        &renderer->palette_sources, resource, resource_size,
+        first_frame, last_frame);
+    if (prepared) {
+        data_cache_hit_writeback(
+            renderer->palette_sources.bank120_animation_frames,
+            sizeof(renderer->palette_sources.bank120_animation_frames));
+    }
+    return prepared;
 }
 
 #if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
@@ -3220,7 +3298,8 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
                 palette_cache_ptr, (uint8_t)palette_bank, renderer,
                 &palette_stats);
         } else if (palette_bank != last_palette_bank) {
-            rdpq_tex_upload_tlut((uint16_t *)renderer->tlut_banks[palette_bank],
+            rdpq_tex_upload_tlut((uint16_t *)stage_renderer_active_palette_source(
+                                     renderer, (uint8_t)palette_bank),
                                  0, 16);
             last_palette_bank = palette_bank;
             palette_count++;
@@ -3484,8 +3563,8 @@ static bool stage_glass_span_emit_opaque_tile(
     }
 
     if (state->last_palette_bank != tile->palette_bank) {
-        rdpq_tex_upload_tlut((uint16_t *)renderer->tlut_banks[
-                                  tile->palette_bank], 0, 16);
+        rdpq_tex_upload_tlut((uint16_t *)stage_renderer_active_palette_source(
+                                  renderer, tile->palette_bank), 0, 16);
         state->last_palette_bank = tile->palette_bank;
     }
 
@@ -3655,7 +3734,8 @@ static bool stage_glass_span_cpu_batch(
             continue;
         }
         entry = stage_glass_span_find(renderer, tile->page, tile->u, tile->v);
-        const uint16_t *palette = renderer->tlut_banks[tile->palette_bank];
+        const uint16_t *palette = stage_renderer_active_palette_source(
+            renderer, tile->palette_bank);
 
         for (uint32_t y = 0; y < 16; y++) {
             int destination_y = screen_y + (int)y;

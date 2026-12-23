@@ -8,6 +8,7 @@
 
 #include "stage_loader.h"
 #include "stage_layer_transform.h"
+#include "stage_palette_source.h"
 
 /* The renderer keeps the stage origin in world coordinates. */
 #define STAGE_RENDERER_VIEWPORT_WIDTH 320u
@@ -249,6 +250,10 @@ typedef struct {
      * palette remains untouched in stage_asset_t::palette. */
     uint16_t tlut_banks[STG0_PALETTE_BANK_COUNT][16]
         __attribute__((aligned(8)));
+    /* Immutable PS1 core palette variants.  These are not selected by the
+     * production draw path until the palette-state integration is approved. */
+    stage_palette_source_t palette_sources;
+    stage_palette_source_selection_t palette_selection;
     uint16_t visible_tile_count;
     uint16_t semitransparent_tile_count;
     uint16_t used_palette_count;
@@ -390,6 +395,28 @@ bool stage_renderer_sync_tile_effects(stage_renderer_t *renderer,
 bool stage_renderer_set_active_palette_bank_ps1(stage_renderer_t *renderer,
                                                 uint8_t palette_bank,
                                                 const uint16_t *ps1_words);
+
+/* Return an immutable renderer-owned source when the requested bank/variant
+ * has one; otherwise return the existing mutable bank. */
+const uint16_t *stage_renderer_palette_source(
+    const stage_renderer_t *renderer, uint8_t palette_bank,
+    stage_palette_source_variant_t variant, uint8_t animation_frame);
+
+const uint16_t *stage_renderer_active_palette_source(
+    const stage_renderer_t *renderer, uint8_t palette_bank);
+
+bool stage_renderer_consume_palette_write(
+    stage_renderer_t *renderer, uint32_t serial,
+    stage_palette_source_variant_t variant);
+
+void stage_renderer_set_bank120_animation_frame(
+    stage_renderer_t *renderer, uint8_t animation_frame);
+
+/* Preconvert the finite bank-120 animation before any draw can queue its
+ * source.  The operation is immutable and one-time-only. */
+bool stage_renderer_prepare_bank120_animation(
+    stage_renderer_t *renderer, const uint8_t *resource,
+    uint32_t resource_size, uint8_t first_frame, uint8_t last_frame);
 
 /* Queue one side of the PS1 player ordering boundary for the current frame. */
 void stage_renderer_draw_phase(stage_renderer_t *renderer,
