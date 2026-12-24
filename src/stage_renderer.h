@@ -9,6 +9,8 @@
 #include "stage_loader.h"
 #include "stage_layer_transform.h"
 #include "stage_palette_source.h"
+#include "stage_renderer_profile.h"
+#include "stage_renderer_integrity.h"
 
 /* The renderer keeps the stage origin in world coordinates. */
 #define STAGE_RENDERER_VIEWPORT_WIDTH 320u
@@ -56,9 +58,35 @@
 #define STAGE_RENDERER_FRAME_PROFILING_LOG 1
 #endif
 
+#ifndef STAGE_RENDERER_DETAILED_PROFILING
+#define STAGE_RENDERER_DETAILED_PROFILING 0
+#endif
+
+#ifndef STAGE_RENDERER_BENCHMARK
+#define STAGE_RENDERER_BENCHMARK 0
+#endif
+
+#ifndef STAGE_RECTANGLE_MERGING
+#define STAGE_RECTANGLE_MERGING 0
+#endif
+
 #ifndef STAGE_RENDERER_DIAGNOSTIC_PATH
 #define STAGE_RENDERER_DIAGNOSTIC_PATH 0
 #endif
+
+#ifndef STAGE_RENDERER_STATIC_ISOLATION_DIAGNOSTIC
+#define STAGE_RENDERER_STATIC_ISOLATION_DIAGNOSTIC 0
+#endif
+
+#ifndef STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+#define STAGE_RENDERER_INTEGRITY_DIAGNOSTIC 0
+#endif
+
+typedef enum {
+    STAGE_RENDERER_STATIC_ISOLATION_MODE_A = 0,
+    STAGE_RENDERER_STATIC_ISOLATION_MODE_B,
+    STAGE_RENDERER_STATIC_ISOLATION_MODE_C,
+} stage_renderer_static_isolation_mode_t;
 
 #define STAGE_CHUNK_CACHE_SIZE 256u
 #define STAGE_CHUNK_COMPOSE_TILE_BUDGET 32u
@@ -224,7 +252,8 @@ typedef struct {
     uint32_t spatial_bucket_offsets[STAGE_SPATIAL_BUCKET_COUNT + 1u];
     bool spatial_index_ready;
 
-    /* One ordered, de-duplicated candidate list shared by both draw paths. */
+    /* One ordered, de-duplicated exact-visible candidate list shared by both
+     * draw paths. */
     uint16_t *visible_candidates;
     uint32_t visible_candidate_count;
     uint32_t visible_candidate_capacity;
@@ -260,23 +289,14 @@ typedef struct {
     uint16_t invalid_reference_count;
 #if STAGE_RENDERER_FRAME_PROFILING
     /* Collect both stage phases into one display-frame summary. */
-    uint32_t profile_pending_prepare_us;
-    uint64_t profile_pending_tile_submissions;
-    uint64_t profile_pending_texture_uploads;
-    uint64_t profile_pending_tlut_uploads;
-    uint64_t profile_pending_rdp_commands;
-    uint64_t profile_pending_sync_wait_us;
-    uint32_t profile_pending_sync_wait_count;
-    uint32_t profile_frame_count;
-    uint64_t profile_frame_us;
-    uint64_t profile_prepare_us;
-    uint64_t profile_tile_submissions;
-    uint64_t profile_texture_uploads;
-    uint64_t profile_tlut_uploads;
-    uint64_t profile_rdp_commands;
-    uint64_t profile_sync_wait_us;
-    uint32_t profile_sync_wait_count;
+    stage_renderer_profile_frame_t profile_pending;
+    stage_renderer_profile_accumulator_t profile;
+    bool profile_pending_frame_ready;
 #endif
+#if STAGE_RENDERER_STATIC_ISOLATION_DIAGNOSTIC
+    stage_renderer_static_isolation_mode_t static_isolation_mode;
+#endif
+
 #if STAGE_RUNTIME_DIAGNOSTICS
     /* Aggregate transform-path counters; no per-tile timestamps. */
     uint32_t transform_profile_rebuilds;
@@ -448,5 +468,42 @@ void stage_renderer_draw_phase_diagnostic(stage_renderer_t *renderer,
 
 /* Release cached background metadata and clear the renderer handle. */
 void stage_renderer_shutdown(stage_renderer_t *renderer);
+
+#if STAGE_RENDERER_FRAME_PROFILING
+/* Complete the current frame after rdpq_detach_show().  The processing
+ * interval includes the framebuffer acquisition; the helper reports the
+ * non-overlapping remainder as CPU work outside those measured intervals. */
+void stage_renderer_profile_record_frame_timing(
+    stage_renderer_t *renderer,
+    uint32_t framebuffer_acquisition_us,
+    uint32_t frame_processing_us);
+
+#if STAGE_RENDERER_BENCHMARK
+/* True only after the final benchmark profile window has been reported. */
+bool stage_renderer_benchmark_measurements_complete(
+    const stage_renderer_t *renderer);
+#endif
+#endif
+
+#if STAGE_RENDERER_STATIC_ISOLATION_DIAGNOSTIC
+void stage_renderer_set_static_isolation_mode(
+    stage_renderer_t *renderer,
+    stage_renderer_static_isolation_mode_t mode);
+
+stage_renderer_static_isolation_mode_t stage_renderer_get_static_isolation_mode(
+    const stage_renderer_t *renderer);
+#endif
+
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+void stage_renderer_integrity_bind(uintptr_t renderer_address,
+                                   const uint32_t *prefix_canary,
+                                   uint32_t prefix_words,
+                                   const uint32_t *suffix_canary,
+                                   uint32_t suffix_words);
+void stage_renderer_integrity_checkpoint(
+    const stage_renderer_t *renderer,
+    stage_renderer_integrity_checkpoint_t checkpoint);
+void stage_renderer_integrity_report_deferred(void);
+#endif
 
 #endif

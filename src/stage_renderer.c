@@ -1,5 +1,11 @@
 #include "stage_renderer.h"
 #include "ps1_clut.h"
+#include "stage_ci4_descriptor.h"
+#include "stage_rectangle_merger.h"
+#include "stage_texture_region_planner.h"
+#if STAGE_RENDERER_BENCHMARK
+#include "stage_renderer_benchmark.h"
+#endif
 
 #include <libdragon.h>
 #include <stddef.h>
@@ -12,6 +18,125 @@
 #define STAGE_RENDERER_ORDERING_COUNT 10u
 #define STAGE_TLUT_SLOT_COUNT 16u
 #define STAGE_TLUT_INVALID_BANK 0xFFu
+
+#if STAGE_RENDERER_BENCHMARK
+static bool stage_renderer_benchmark_final_measurement_emitted;
+#endif
+
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+static stage_renderer_integrity_state_t stage_integrity_state;
+
+static stage_renderer_integrity_context_t stage_integrity_context(
+    const stage_renderer_t *renderer, uint32_t candidate_index,
+    uint8_t page, uint8_t palette_bank, uint8_t source_u, uint8_t source_v,
+    uint16_t region_width, uint16_t region_height, uint32_t region_bytes)
+{
+    uint32_t flags = 0;
+    uint32_t candidate_count = renderer ? renderer->visible_candidate_count : 0;
+    uint32_t candidate_capacity = renderer
+        ? renderer->visible_candidate_capacity : 0;
+
+    if (candidate_count > candidate_capacity) {
+        flags |= STAGE_RENDERER_INTEGRITY_FLAG_CANDIDATE_CAPACITY;
+    }
+    if (region_bytes > STAGE_TEXTURE_REGION_CI4_TMEM_BYTES) {
+        flags |= STAGE_RENDERER_INTEGRITY_FLAG_REGION_TMEM;
+    }
+    return (stage_renderer_integrity_context_t){
+        .initialized = renderer && renderer->initialized,
+        .candidate_index = candidate_index,
+        .candidate_count = candidate_count,
+        .candidate_capacity = candidate_capacity,
+        .camera_x = renderer ? renderer->config.world_x : 0,
+        .camera_y = renderer ? renderer->config.world_y : 0,
+        .page = page,
+        .palette_bank = palette_bank,
+        .source_u = source_u,
+        .source_v = source_v,
+        .region_width = region_width,
+        .region_height = region_height,
+        .region_bytes = region_bytes,
+        .flags = flags,
+    };
+}
+
+static void stage_integrity_check(
+    const stage_renderer_t *renderer,
+    stage_renderer_integrity_checkpoint_t checkpoint,
+    uint32_t candidate_index, uint8_t page, uint8_t palette_bank,
+    uint8_t source_u, uint8_t source_v, uint16_t region_width,
+    uint16_t region_height)
+{
+    uint32_t region_bytes = ((uint32_t)region_width * region_height) / 2u;
+    stage_renderer_integrity_context_t context = stage_integrity_context(
+        renderer, candidate_index, page, palette_bank, source_u, source_v,
+        region_width, region_height, region_bytes);
+    (void)stage_renderer_integrity_check(&stage_integrity_state, checkpoint,
+                                         &context);
+}
+
+static void stage_integrity_check_plain(
+    const stage_renderer_t *renderer,
+    stage_renderer_integrity_checkpoint_t checkpoint)
+{
+    stage_integrity_check(renderer, checkpoint, UINT32_MAX, 0, 0, 0, 0, 0, 0);
+}
+#endif
+
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+void stage_renderer_integrity_bind(uintptr_t renderer_address,
+                                   const uint32_t *prefix_canary,
+                                   uint32_t prefix_words,
+                                   const uint32_t *suffix_canary,
+                                   uint32_t suffix_words)
+{
+    stage_renderer_integrity_init(
+        &stage_integrity_state, renderer_address, prefix_canary, prefix_words,
+        suffix_canary, suffix_words, 0x51A7C0DEu);
+}
+
+void stage_renderer_integrity_checkpoint(
+    const stage_renderer_t *renderer,
+    stage_renderer_integrity_checkpoint_t checkpoint)
+{
+    stage_integrity_check_plain(renderer, checkpoint);
+}
+
+void stage_renderer_integrity_report_deferred(void)
+{
+    stage_renderer_integrity_state_t *state = &stage_integrity_state;
+    const stage_renderer_integrity_context_t *first =
+        &state->first_failure_context;
+    const stage_renderer_integrity_context_t *last =
+        &state->last_success_context;
+
+    if (state->report_emitted || state->failure_count == 0) {
+        return;
+    }
+    state->report_emitted = true;
+    debugf("stage integrity: first=%s transition=%s failures=%u checks=%u "
+           "renderer=0x%08lx first_init=%u flags=0x%08X "
+           "first_camera=(%d,%d) candidate=%u region=%ux%u page=%u "
+           "palette=%u source=(%u,%u) last_ok=%s last_camera=(%d,%d) "
+           "last_candidate=%u\n",
+           stage_renderer_integrity_checkpoint_name(
+               state->first_failure_checkpoint),
+           stage_renderer_integrity_checkpoint_name(
+               state->first_transition_checkpoint),
+           (unsigned)state->failure_count, (unsigned)state->check_count,
+           (unsigned long)state->renderer_address,
+           first->initialized ? 1u : 0u, (unsigned)first->flags,
+           (int)first->camera_x, (int)first->camera_y,
+           (unsigned)first->candidate_index, (unsigned)first->region_width,
+           (unsigned)first->region_height, (unsigned)first->page,
+           (unsigned)first->palette_bank, (unsigned)first->source_u,
+           (unsigned)first->source_v,
+           stage_renderer_integrity_checkpoint_name(
+               state->last_success_checkpoint),
+           (int)last->camera_x, (int)last->camera_y,
+           (unsigned)last->candidate_index);
+}
+#endif
 
 #if STAGE_RENDERER_MEMORY_DIAGNOSTICS
 /* These linker symbols are emitted by libdragon's N64 linker script. */
@@ -136,6 +261,30 @@ static void sort_draw_ops(stage_tile_metadata_t *ops, uint32_t count)
         }
         ops[insert] = current;
     }
+}
+
+/* The metadata sort order is also the canonical render order.  Phase 0 is
+ * emitted before phase 1, so an indexed visibility result can be partitioned
+ * without changing the relative order of either phase. */
+static bool stage_phase_order_is_valid(const stage_tile_metadata_t *tiles,
+                                       uint32_t count)
+{
+    bool saw_post_player = false;
+
+    if (count != 0 && !tiles) {
+        return false;
+    }
+    for (uint32_t index = 0; index < count; index++) {
+        if (tiles[index].render_phase > STAGE_RENDER_PHASE_POST_PLAYER) {
+            return false;
+        }
+        if (tiles[index].render_phase == STAGE_RENDER_PHASE_POST_PLAYER) {
+            saw_post_player = true;
+        } else if (saw_post_player) {
+            return false;
+        }
+    }
+    return true;
 }
 
 #if STAGE_RENDERER_MEMORY_DIAGNOSTICS
@@ -711,6 +860,12 @@ static bool load_renderer_cache(stage_renderer_t *renderer)
             return false;
         }
     }
+    if (!stage_phase_order_is_valid(tiles, cache->tile_count)) {
+        free(tiles);
+        free(spatial_indices);
+        free(visible_candidates);
+        return false;
+    }
     for (uint32_t index = 0; index < STG0_SPATIAL_BUCKET_OFFSET_COUNT;
          index++) {
         renderer->spatial_bucket_offsets[index] = renderer_cache_read_be32(
@@ -846,6 +1001,29 @@ static bool tile_screen_position(stage_renderer_t *renderer,
         screen_y);
 }
 
+/* The indexed candidate list has already applied this exact viewport
+ * predicate using the same effective layer cameras.  Keep the coordinate
+ * calculation for submission, but let that caller skip the duplicate boolean
+ * visibility test. */
+static bool tile_screen_position_unclipped(stage_renderer_t *renderer,
+                                          const stage_tile_metadata_t *tile,
+                                          int *screen_x, int *screen_y)
+{
+    if (!renderer || !tile ||
+        tile->layer >= STAGE_LAYER_TRANSFORM_LAYER_COUNT ||
+        renderer->config.width == 0 || renderer->config.height == 0) {
+        return false;
+    }
+    if (!update_effective_layer_cameras(renderer)) {
+        return false;
+    }
+    *screen_x = (int)tile->world_x -
+        (int)renderer->effective_layer_cameras[tile->layer].x;
+    *screen_y = (int)tile->world_y -
+        (int)renderer->effective_layer_cameras[tile->layer].y;
+    return true;
+}
+
 static bool rebuild_visible_candidates(stage_renderer_t *renderer)
 {
     stage_layer_transform_spatial_view_t view;
@@ -853,6 +1031,8 @@ static bool rebuild_visible_candidates(stage_renderer_t *renderer)
     uint32_t bucket_count;
 #if STAGE_RUNTIME_DIAGNOSTICS
     stage_layer_transform_metrics_t metrics = { 0 };
+#endif
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING
     uint32_t rebuild_start = TICKS_READ();
 #endif
 
@@ -911,6 +1091,12 @@ static bool rebuild_visible_candidates(stage_renderer_t *renderer)
         metrics.candidate_screen_tests;
     renderer->transform_profile_candidate_visible += metrics.candidate_visible;
 #endif
+#if STAGE_RENDERER_FRAME_PROFILING
+    renderer->profile_pending.candidate_rebuilds++;
+    renderer->profile_pending.candidate_count += candidate_count;
+    renderer->profile_pending.candidate_rebuild_us += TICKS_TO_US(
+        TICKS_DISTANCE(rebuild_start, TICKS_READ()));
+#endif
 
     renderer->visible_candidate_count = candidate_count;
     renderer->visible_bucket_query_count = bucket_count;
@@ -924,12 +1110,20 @@ static bool rebuild_visible_candidates(stage_renderer_t *renderer)
 
 static bool prepare_visible_candidates(stage_renderer_t *renderer)
 {
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+    stage_integrity_check_plain(
+        renderer, STAGE_RENDERER_INTEGRITY_CHECK_CANDIDATES_BEFORE);
+#endif
     if (!renderer || !renderer->spatial_index_ready) {
         if (renderer) {
             renderer->visible_candidates_valid = false;
             renderer->visible_candidate_count = 0;
             renderer->visible_bucket_query_count = 0;
         }
+        #if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+        stage_integrity_check_plain(
+            renderer, STAGE_RENDERER_INTEGRITY_CHECK_CANDIDATES_AFTER);
+        #endif
         return false;
     }
 
@@ -938,6 +1132,10 @@ static bool prepare_visible_candidates(stage_renderer_t *renderer)
         renderer->visible_candidates_camera_y == renderer->config.world_y &&
         renderer->visible_candidates_transform_revision ==
             renderer->layer_transform_revision) {
+        #if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+        stage_integrity_check_plain(
+            renderer, STAGE_RENDERER_INTEGRITY_CHECK_CANDIDATES_AFTER);
+        #endif
         return true;
     }
 
@@ -945,7 +1143,75 @@ static bool prepare_visible_candidates(stage_renderer_t *renderer)
         renderer->visible_candidates_valid = false;
         renderer->visible_candidate_count = 0;
         renderer->visible_bucket_query_count = 0;
+        #if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+        stage_integrity_check_plain(
+            renderer, STAGE_RENDERER_INTEGRITY_CHECK_CANDIDATES_AFTER);
+        #endif
         return false;
+    }
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+    stage_integrity_check_plain(
+        renderer, STAGE_RENDERER_INTEGRITY_CHECK_CANDIDATES_AFTER);
+#endif
+    return true;
+}
+
+/* Return the half-open range of the already ordered candidate list for one
+ * render phase.  The metadata validator makes this a binary search rather
+ * than a second scan.  Any unexpected index or phase value deliberately
+ * selects the caller's existing full-traversal fallback. */
+static bool stage_renderer_visible_phase_bounds(
+    const stage_renderer_t *renderer, stage_render_phase_t phase,
+    uint32_t candidate_count, uint32_t *phase_start, uint32_t *phase_end)
+{
+    uint32_t low = 0;
+    uint32_t high = candidate_count;
+    uint32_t boundary;
+
+    if (!renderer || !phase_start || !phase_end ||
+        phase > STAGE_RENDER_PHASE_POST_PLAYER ||
+        (candidate_count != 0 && !renderer->visible_candidates)) {
+        return false;
+    }
+    while (low < high) {
+        uint32_t middle = low + (high - low) / 2u;
+        uint32_t index = renderer->visible_candidates[middle];
+        if (index >= renderer->cached_tile_count) {
+            return false;
+        }
+        if (renderer->cached_tiles[index].render_phase ==
+            STAGE_RENDER_PHASE_POST_PLAYER) {
+            high = middle;
+        } else if (renderer->cached_tiles[index].render_phase ==
+                   STAGE_RENDER_PHASE_PRE_PLAYER) {
+            low = middle + 1u;
+        } else {
+            return false;
+        }
+    }
+    boundary = low;
+    if (boundary != 0) {
+        uint32_t index = renderer->visible_candidates[boundary - 1u];
+        if (index >= renderer->cached_tile_count ||
+            renderer->cached_tiles[index].render_phase !=
+                STAGE_RENDER_PHASE_PRE_PLAYER) {
+            return false;
+        }
+    }
+    if (boundary != candidate_count) {
+        uint32_t index = renderer->visible_candidates[boundary];
+        if (index >= renderer->cached_tile_count ||
+            renderer->cached_tiles[index].render_phase !=
+                STAGE_RENDER_PHASE_POST_PLAYER) {
+            return false;
+        }
+    }
+    if (phase == STAGE_RENDER_PHASE_PRE_PLAYER) {
+        *phase_start = 0;
+        *phase_end = boundary;
+    } else {
+        *phase_start = boundary;
+        *phase_end = candidate_count;
     }
     return true;
 }
@@ -955,39 +1221,267 @@ typedef struct {
     uint32_t semitransparent_tiles;
     uint32_t palette_uploads;
     uint32_t texture_uploads;
+    uint32_t texture_upload_bytes;
     uint32_t draw_commands;
-#if STAGE_RUNTIME_DIAGNOSTICS
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING
+    /* Timing fields accumulate raw tick deltas during the hot path and are
+     * converted to microseconds once per static phase. */
+    uint32_t logical_palette_uploads;
+    uint32_t logical_texture_uploads;
+    uint32_t logical_texture_upload_bytes;
+    uint32_t logical_draw_commands;
+    uint32_t logical_texture_residency_hits;
+    uint32_t logical_texture_source_changes;
+    uint32_t region_planner_invocations;
+    uint32_t region_lookahead_entries;
+    uint32_t region_lookahead_clipping_calls;
+    uint32_t static_traversal_prepare_us;
+    uint32_t region_lookahead_us;
+    uint32_t region_compatibility_us;
+    uint32_t texture_submission_us;
+    uint32_t palette_submission_us;
+    uint32_t rectangle_submission_us;
     uint32_t metadata_scan_us;
     uint32_t pass_us;
     uint32_t palette_cache_hits;
     uint32_t palette_cache_misses;
     uint32_t palette_rebindings;
     uint32_t palette_fallbacks;
+    uint32_t palette_fallback_uploads;
+    uint32_t texture_residency_hits;
+    uint32_t texture_source_changes;
     uint8_t palette_fallback_reason;
 #endif
 } stage_draw_stats_t;
 
+#if STAGE_RECTANGLE_MERGING
+/* Emit the one pending horizontal rectangle, if any.  The caller performs
+ * all compatibility checks before a state-changing operation, so this helper
+ * has no renderer traversal or allocation responsibilities. */
+static void stage_flush_pending_rectangle(
+    stage_rectangle_merge_pending_t *pending,
+    stage_draw_stats_t *stats,
+    bool submit_static_submissions)
+{
+    (void)stats;
+    if (!pending || !pending->valid) {
+        return;
+    }
+    if (submit_static_submissions) {
+#if STAGE_RENDERER_DETAILED_PROFILING
+        uint32_t rectangle_submission_start = TICKS_READ();
+#endif
+        rdpq_texture_rectangle(
+            TILE0,
+            pending->screen_x,
+            pending->screen_y,
+            pending->screen_x + pending->width,
+            pending->screen_y + 16,
+            (int)pending->source_u,
+            (int)pending->source_v);
+#if STAGE_RENDERER_DETAILED_PROFILING
+        stats->rectangle_submission_us += TICKS_DISTANCE(
+            rectangle_submission_start, TICKS_READ());
+#endif
 #if STAGE_RENDERER_FRAME_PROFILING
+        stats->draw_commands++;
+#endif
+    }
+    stage_rectangle_merge_reset(pending);
+}
+#endif
+
+#if STAGE_RENDERER_FRAME_PROFILING
+static uint32_t stage_profile_average(uint64_t value, uint32_t frames)
+{
+    return frames == 0 ? 0u : (uint32_t)(value / frames);
+}
+
 static void stage_renderer_profile_report(stage_renderer_t *renderer)
 {
-    const uint32_t frames = renderer->profile_frame_count;
+    const stage_renderer_profile_accumulator_t *profile = &renderer->profile;
+    const uint32_t frames = profile->frame_count;
+#if STAGE_RENDERER_BENCHMARK
+    static uint32_t benchmark_report_index;
+#endif
+#if STAGE_RENDERER_STATIC_ISOLATION_DIAGNOSTIC
+    const unsigned mode = (unsigned)renderer->static_isolation_mode;
+#else
+    const unsigned mode = 0u;
+#endif
+    const char *mode_name = mode == 1u ? "B" : mode == 2u ? "C" : "A";
 
     if (frames == 0) {
         return;
     }
 #if STAGE_RENDERER_FRAME_PROFILING_LOG
-    debugf("stage profile: frames=%u avg_frame_us=%u avg_prepare_us=%u "
-           "avg_tiles=%u avg_texture_uploads=%u avg_tlut_uploads=%u "
-           "avg_rdp_commands=%u avg_sync_wait_us=%u sync_waits=%u\n",
+    debugf("stage profile: mode=%s mode_id=%u frames=%u "
+           "avg_frame_processing_us=%u "
+           "max_frame_processing_us=%u avg_framebuffer_us=%u "
+           "max_framebuffer_us=%u avg_remaining_cpu_us=%u "
+           "max_remaining_cpu_us=%u avg_stage_prepare_us=%u "
+           "max_stage_prepare_us=%u avg_static_us=%u avg_dynamic_us=%u\n",
+           mode_name,
+           mode,
            (unsigned)frames,
-           (unsigned)(renderer->profile_frame_us / frames),
-           (unsigned)(renderer->profile_prepare_us / frames),
-           (unsigned)(renderer->profile_tile_submissions / frames),
-           (unsigned)(renderer->profile_texture_uploads / frames),
-           (unsigned)(renderer->profile_tlut_uploads / frames),
-           (unsigned)(renderer->profile_rdp_commands / frames),
-           (unsigned)(renderer->profile_sync_wait_us / frames),
-           (unsigned)renderer->profile_sync_wait_count);
+           (unsigned)stage_profile_average(profile->frame_processing_us, frames),
+           (unsigned)profile->max_frame_processing_us,
+           (unsigned)stage_profile_average(
+               profile->framebuffer_acquisition_us, frames),
+           (unsigned)profile->max_framebuffer_acquisition_us,
+           (unsigned)stage_profile_average(profile->remaining_cpu_us, frames),
+           (unsigned)profile->max_remaining_cpu_us,
+           (unsigned)stage_profile_average(profile->stage_prepare_us, frames),
+           (unsigned)profile->max_stage_prepare_us,
+           (unsigned)stage_profile_average(profile->static_us, frames),
+           (unsigned)stage_profile_average(profile->dynamic_us, frames));
+#if STAGE_RENDERER_DETAILED_PROFILING
+    debugf("stage profile: rebuilds_total=%u candidates_total=%u "
+           "rebuild_us_total=%u frames_with_rebuild=%u "
+           "avg_rebuilds=%u avg_candidates_per_rebuild=%u "
+           "avg_rebuild_us=%u static_us=%u dynamic_us=%u "
+           "exact_visible_tiles=%u dynamic_tiles=%u static_uploads=%u "
+           "static_upload_bytes=%u "
+           "dynamic_uploads=%u static_tlut=%u dynamic_tlut=%u "
+           "static_rectangles=%u dynamic_rectangles=%u\n",
+           (unsigned)profile->candidate_rebuilds,
+           (unsigned)profile->candidate_count,
+           (unsigned)profile->candidate_rebuild_us,
+           (unsigned)profile->frames_with_candidate_rebuilds,
+           (unsigned)stage_profile_average(profile->candidate_rebuilds, frames),
+           (unsigned)(profile->candidate_rebuilds == 0 ? 0u :
+                      profile->candidate_count /
+                          profile->candidate_rebuilds),
+           (unsigned)(profile->candidate_rebuilds == 0 ? 0u :
+                      profile->candidate_rebuild_us /
+                          profile->candidate_rebuilds),
+           (unsigned)stage_profile_average(profile->static_us, frames),
+           (unsigned)stage_profile_average(profile->dynamic_us, frames),
+           (unsigned)stage_profile_average(profile->static_visible_tiles, frames),
+           (unsigned)stage_profile_average(profile->dynamic_visible_tiles, frames),
+           (unsigned)stage_profile_average(
+               profile->static_texture_uploads, frames),
+           (unsigned)stage_profile_average(
+               profile->static_texture_upload_bytes, frames),
+           (unsigned)stage_profile_average(
+               profile->dynamic_texture_uploads, frames),
+           (unsigned)stage_profile_average(profile->static_tlut_uploads, frames),
+           (unsigned)stage_profile_average(
+               profile->dynamic_tlut_uploads, frames),
+           (unsigned)stage_profile_average(profile->static_rectangles, frames),
+           (unsigned)stage_profile_average(profile->dynamic_rectangles, frames));
+    debugf("stage profile: static_logical_resident_hits=%u "
+           "dynamic_resident_hits=%u static_actual_source_changes=%u "
+           "static_logical_source_changes=%u dynamic_source_changes=%u "
+           "palette_hits=%u palette_misses=%u palette_rebindings=%u "
+           "fallback_uploads=%u avg_sync_wait_us=%u sync_waits=%u "
+           "static_actual_uploads=%u static_actual_upload_bytes=%u "
+           "static_logical_uploads=%u static_logical_upload_bytes=%u "
+           "static_actual_tlut=%u static_logical_tlut=%u "
+           "static_actual_rectangles=%u static_logical_rectangles=%u "
+           "region_planner=%u region_lookahead=%u "
+           "region_lookahead_clips=%u\n",
+           (unsigned)stage_profile_average(
+               profile->static_texture_residency_hits, frames),
+           (unsigned)stage_profile_average(
+               profile->dynamic_texture_residency_hits, frames),
+           (unsigned)stage_profile_average(
+               profile->static_texture_source_changes, frames),
+           (unsigned)stage_profile_average(
+               profile->static_logical_texture_source_changes, frames),
+           (unsigned)stage_profile_average(
+               profile->dynamic_texture_source_changes, frames),
+           (unsigned)stage_profile_average(profile->palette_cache_hits, frames),
+           (unsigned)stage_profile_average(
+               profile->palette_cache_misses, frames),
+           (unsigned)stage_profile_average(profile->palette_rebindings, frames),
+           (unsigned)stage_profile_average(
+               profile->palette_fallback_uploads, frames),
+           (unsigned)stage_profile_average(profile->sync_wait_us, frames),
+           (unsigned)profile->sync_wait_count,
+           (unsigned)stage_profile_average(profile->static_texture_uploads,
+                                           frames),
+           (unsigned)stage_profile_average(
+               profile->static_texture_upload_bytes, frames),
+           (unsigned)stage_profile_average(
+               profile->static_logical_texture_uploads, frames),
+           (unsigned)stage_profile_average(
+               profile->static_logical_texture_upload_bytes, frames),
+           (unsigned)stage_profile_average(profile->static_tlut_uploads,
+                                           frames),
+           (unsigned)stage_profile_average(
+               profile->static_logical_tlut_uploads, frames),
+           (unsigned)stage_profile_average(profile->static_rectangles, frames),
+           (unsigned)stage_profile_average(
+               profile->static_logical_rectangles, frames),
+           (unsigned)stage_profile_average(
+               profile->static_region_planner_invocations, frames),
+           (unsigned)stage_profile_average(
+               profile->static_region_lookahead_entries, frames),
+           (unsigned)stage_profile_average(
+               profile->static_region_lookahead_clipping_calls, frames));
+    debugf("stage profile static cost us: visibility_rebuild=%u "
+           "traversal_prepare=%u region_lookahead=%u "
+           "region_compatibility=%u texture_submission=%u "
+           "palette_submission=%u rectangle_submission=%u\n",
+           (unsigned)stage_profile_average(profile->candidate_rebuild_us,
+                                           frames),
+           (unsigned)stage_profile_average(
+               profile->static_traversal_prepare_us, frames),
+           (unsigned)stage_profile_average(
+               profile->static_region_lookahead_us, frames),
+           (unsigned)stage_profile_average(
+               profile->static_region_compatibility_us, frames),
+           (unsigned)stage_profile_average(
+               profile->static_texture_submission_us, frames),
+           (unsigned)stage_profile_average(
+               profile->static_palette_submission_us, frames),
+           (unsigned)stage_profile_average(
+               profile->static_rectangle_submission_us, frames));
+#endif
+#endif
+#if STAGE_RENDERER_BENCHMARK
+    if (benchmark_report_index <
+        2u * STAGE_RENDERER_BENCHMARK_WORKLOAD_COUNT) {
+        const stage_renderer_benchmark_workload_t workload =
+            (stage_renderer_benchmark_workload_t)(benchmark_report_index / 2u);
+        const bool warmup = (benchmark_report_index & 1u) == 0u;
+        debugf("renderer benchmark: window=%u workload=%s phase=%s frames=%u "
+               "stage_processing_us=%u stage_prepare_us=%u static_us=%u "
+               "dynamic_us=%u logical_rectangles=%u actual_rectangles=%u "
+               "logical_texture_uploads=%u actual_texture_uploads=%u "
+               "logical_tlut_uploads=%u actual_tlut_uploads=%u "
+               "sync_wait_us=%u sync_waits=%u\n",
+               (unsigned)(benchmark_report_index / 2u),
+               stage_renderer_benchmark_workload_name(workload),
+               warmup ? "discarded_warmup" : "measurement",
+               (unsigned)frames,
+               (unsigned)stage_profile_average(
+                   profile->static_us + profile->dynamic_us, frames),
+               (unsigned)stage_profile_average(profile->stage_prepare_us,
+                                               frames),
+               (unsigned)stage_profile_average(profile->static_us, frames),
+               (unsigned)stage_profile_average(profile->dynamic_us, frames),
+               (unsigned)stage_profile_average(
+                   profile->static_logical_rectangles, frames),
+               (unsigned)stage_profile_average(profile->static_rectangles,
+                                               frames),
+               (unsigned)stage_profile_average(
+                   profile->static_logical_texture_uploads, frames),
+               (unsigned)stage_profile_average(
+                   profile->static_texture_uploads, frames),
+               (unsigned)stage_profile_average(
+                   profile->static_logical_tlut_uploads, frames),
+               (unsigned)stage_profile_average(profile->static_tlut_uploads,
+                                               frames),
+               (unsigned)stage_profile_average(profile->sync_wait_us, frames),
+               (unsigned)profile->sync_wait_count);
+        if (!warmup &&
+            workload == STAGE_RENDERER_BENCHMARK_DENSE) {
+            stage_renderer_benchmark_final_measurement_emitted = true;
+        }
+    }
+    benchmark_report_index++;
 #endif
 #if STAGE_RUNTIME_DIAGNOSTICS
     debugf("stage transform profile: frames=%u rebuilds=%u "
@@ -1034,58 +1528,162 @@ static void stage_renderer_profile_report(stage_renderer_t *renderer)
     renderer->transform_profile_draw_screen_calls = 0;
     renderer->transform_profile_draw_fixed_point_calculations = 0;
 #endif
-    renderer->profile_frame_count = 0;
-    renderer->profile_frame_us = 0;
-    renderer->profile_prepare_us = 0;
-    renderer->profile_tile_submissions = 0;
-    renderer->profile_texture_uploads = 0;
-    renderer->profile_tlut_uploads = 0;
-    renderer->profile_rdp_commands = 0;
-    renderer->profile_sync_wait_us = 0;
-    renderer->profile_sync_wait_count = 0;
+    stage_renderer_profile_reset(&renderer->profile);
+}
+
+static void stage_renderer_profile_add_stats(
+    stage_renderer_profile_frame_t *frame,
+    const stage_draw_stats_t *stats,
+    bool dynamic)
+{
+    if (!stats) {
+        return;
+    }
+    uint32_t *visible_tiles = dynamic ? &frame->dynamic_visible_tiles
+                                      : &frame->static_visible_tiles;
+    uint32_t *texture_uploads = dynamic ? &frame->dynamic_texture_uploads
+                                        : &frame->static_texture_uploads;
+    uint32_t *tlut_uploads = dynamic ? &frame->dynamic_tlut_uploads
+                                     : &frame->static_tlut_uploads;
+    uint32_t *rectangles = dynamic ? &frame->dynamic_rectangles
+                                   : &frame->static_rectangles;
+    uint32_t *residency_hits = dynamic
+        ? &frame->dynamic_texture_residency_hits
+        : &frame->static_texture_residency_hits;
+    uint32_t *source_changes = dynamic
+        ? &frame->dynamic_texture_source_changes
+        : &frame->static_texture_source_changes;
+
+    *visible_tiles += stats->visible_tiles;
+    *texture_uploads += stats->texture_uploads;
+    if (!dynamic) {
+        frame->static_texture_upload_bytes += stats->texture_upload_bytes;
+    }
+    *tlut_uploads += stats->palette_uploads;
+    *rectangles += stats->draw_commands;
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING
+    if (!dynamic) {
+        frame->static_logical_texture_uploads +=
+            stats->logical_texture_uploads;
+        frame->static_logical_texture_upload_bytes +=
+            stats->logical_texture_upload_bytes;
+        frame->static_logical_tlut_uploads += stats->logical_palette_uploads;
+        frame->static_logical_rectangles += stats->logical_draw_commands;
+        frame->static_logical_texture_residency_hits +=
+            stats->logical_texture_residency_hits;
+        frame->static_logical_texture_source_changes +=
+            stats->logical_texture_source_changes;
+        frame->static_region_planner_invocations +=
+            stats->region_planner_invocations;
+        frame->static_region_lookahead_entries +=
+            stats->region_lookahead_entries;
+        frame->static_region_lookahead_clipping_calls +=
+            stats->region_lookahead_clipping_calls;
+        frame->static_traversal_prepare_us +=
+            stats->static_traversal_prepare_us;
+        frame->static_region_lookahead_us += stats->region_lookahead_us;
+        frame->static_region_compatibility_us +=
+            stats->region_compatibility_us;
+        frame->static_texture_submission_us +=
+            stats->texture_submission_us;
+        frame->static_palette_submission_us +=
+            stats->palette_submission_us;
+        frame->static_rectangle_submission_us +=
+            stats->rectangle_submission_us;
+    }
+    *residency_hits += stats->texture_residency_hits;
+    *source_changes += stats->texture_source_changes;
+    frame->palette_cache_hits += stats->palette_cache_hits;
+    frame->palette_cache_misses += stats->palette_cache_misses;
+    frame->palette_rebindings += stats->palette_rebindings;
+    frame->palette_fallback_uploads += stats->palette_fallback_uploads;
+#endif
 }
 
 static void stage_renderer_profile_record_phase(
     stage_renderer_t *renderer, stage_render_phase_t phase,
     const stage_draw_stats_t *cached_stats,
     const stage_draw_stats_t *reference_stats, uint32_t prepare_us,
-    uint32_t frame_duration_us)
+    const stage_draw_stats_t *static_stats,
+    const stage_draw_stats_t *dynamic_stats,
+    uint32_t static_us, uint32_t dynamic_us, uint32_t frame_duration_us)
 {
-    renderer->profile_pending_prepare_us += prepare_us;
-    renderer->profile_pending_tile_submissions +=
-        cached_stats->visible_tiles + reference_stats->visible_tiles;
-    renderer->profile_pending_texture_uploads +=
-        cached_stats->texture_uploads + reference_stats->texture_uploads;
-    renderer->profile_pending_tlut_uploads +=
-        cached_stats->palette_uploads + reference_stats->palette_uploads;
-    renderer->profile_pending_rdp_commands +=
-        cached_stats->draw_commands + reference_stats->draw_commands;
+    (void)frame_duration_us;
+    renderer->profile_pending.stage_prepare_us += prepare_us;
+    if (static_stats || dynamic_stats) {
+        stage_renderer_profile_add_stats(
+            &renderer->profile_pending, static_stats, false);
+        stage_renderer_profile_add_stats(
+            &renderer->profile_pending, dynamic_stats, true);
+        renderer->profile_pending.static_us += static_us;
+        renderer->profile_pending.dynamic_us += dynamic_us;
+    } else {
+        stage_renderer_profile_add_stats(
+            &renderer->profile_pending, cached_stats, false);
+        stage_renderer_profile_add_stats(
+            &renderer->profile_pending, reference_stats, false);
+        renderer->profile_pending.static_us += prepare_us;
+    }
 
     if (phase != STAGE_RENDER_PHASE_POST_PLAYER) {
         return;
     }
-    renderer->profile_frame_count++;
-    renderer->profile_frame_us += frame_duration_us;
-    renderer->profile_prepare_us += renderer->profile_pending_prepare_us;
-    renderer->profile_tile_submissions +=
-        renderer->profile_pending_tile_submissions;
-    renderer->profile_texture_uploads +=
-        renderer->profile_pending_texture_uploads;
-    renderer->profile_tlut_uploads += renderer->profile_pending_tlut_uploads;
-    renderer->profile_rdp_commands += renderer->profile_pending_rdp_commands;
-    renderer->profile_sync_wait_us += renderer->profile_pending_sync_wait_us;
-    renderer->profile_sync_wait_count +=
-        renderer->profile_pending_sync_wait_count;
-    renderer->profile_pending_prepare_us = 0;
-    renderer->profile_pending_tile_submissions = 0;
-    renderer->profile_pending_texture_uploads = 0;
-    renderer->profile_pending_tlut_uploads = 0;
-    renderer->profile_pending_rdp_commands = 0;
-    renderer->profile_pending_sync_wait_us = 0;
-    renderer->profile_pending_sync_wait_count = 0;
-    if (renderer->profile_frame_count == 120u) {
+    renderer->profile_pending_frame_ready = true;
+}
+
+void stage_renderer_profile_record_frame_timing(
+    stage_renderer_t *renderer,
+    uint32_t framebuffer_acquisition_us,
+    uint32_t frame_processing_us)
+{
+    if (!renderer || !renderer->profile_pending_frame_ready) {
+        return;
+    }
+
+    stage_renderer_profile_accumulate(
+        &renderer->profile, &renderer->profile_pending,
+        framebuffer_acquisition_us, frame_processing_us);
+    memset(&renderer->profile_pending, 0,
+           sizeof(renderer->profile_pending));
+    renderer->profile_pending_frame_ready = false;
+    if (renderer->profile.frame_count == 120u) {
         stage_renderer_profile_report(renderer);
     }
+}
+
+#if STAGE_RENDERER_BENCHMARK
+bool stage_renderer_benchmark_measurements_complete(
+    const stage_renderer_t *renderer)
+{
+    (void)renderer;
+    return stage_renderer_benchmark_final_measurement_emitted;
+}
+#endif
+#endif
+
+#if STAGE_RENDERER_STATIC_ISOLATION_DIAGNOSTIC
+void stage_renderer_set_static_isolation_mode(
+    stage_renderer_t *renderer,
+    stage_renderer_static_isolation_mode_t mode)
+{
+    if (!renderer || mode > STAGE_RENDERER_STATIC_ISOLATION_MODE_C ||
+        renderer->static_isolation_mode == mode) {
+        return;
+    }
+    renderer->static_isolation_mode = mode;
+#if STAGE_RENDERER_FRAME_PROFILING
+    stage_renderer_profile_reset(&renderer->profile);
+    memset(&renderer->profile_pending, 0,
+           sizeof(renderer->profile_pending));
+    renderer->profile_pending_frame_ready = false;
+#endif
+}
+
+stage_renderer_static_isolation_mode_t stage_renderer_get_static_isolation_mode(
+    const stage_renderer_t *renderer)
+{
+    return renderer ? renderer->static_isolation_mode
+                    : STAGE_RENDERER_STATIC_ISOLATION_MODE_A;
 }
 #endif
 
@@ -1100,9 +1698,9 @@ static void stage_renderer_sync_wait(stage_renderer_t *renderer, bool detach)
         rspq_wait();
     }
 #if STAGE_RENDERER_FRAME_PROFILING
-    renderer->profile_pending_sync_wait_us += TICKS_TO_US(
+    renderer->profile_pending.sync_wait_us += TICKS_TO_US(
         TICKS_DISTANCE(wait_start, TICKS_READ()));
-    renderer->profile_pending_sync_wait_count++;
+    renderer->profile_pending.sync_wait_count++;
 #else
     (void)renderer;
 #endif
@@ -1182,12 +1780,13 @@ static bool stage_tlut_cache_begin(const stage_renderer_t *renderer,
 static int stage_tlut_cache_find_slot(stage_tlut_cache_t *cache,
                                       uint8_t palette_bank,
                                       stage_renderer_t *renderer,
-                                      stage_draw_stats_t *stats)
+                                      stage_draw_stats_t *stats,
+                                      bool submit)
 {
     int slot = cache->bank_to_slot[palette_bank];
     if (slot != STAGE_TLUT_INVALID_BANK) {
         cache->slot_age[slot] = ++cache->age;
-#if STAGE_RUNTIME_DIAGNOSTICS
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING
         stats->palette_cache_hits++;
 #else
         (void)renderer;
@@ -1196,7 +1795,7 @@ static int stage_tlut_cache_find_slot(stage_tlut_cache_t *cache,
         return slot;
     }
 
-#if STAGE_RUNTIME_DIAGNOSTICS
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING
     stats->palette_cache_misses++;
 #else
     (void)stats;
@@ -1216,26 +1815,43 @@ static int stage_tlut_cache_find_slot(stage_tlut_cache_t *cache,
         cache->bank_to_slot[cache->slot_to_bank[slot]] =
             STAGE_TLUT_INVALID_BANK;
     }
-    rdpq_tex_upload_tlut((uint16_t *)stage_renderer_active_palette_source(
-                             renderer, palette_bank),
-                         slot * 16, 16);
+    if (submit) {
+#if STAGE_RENDERER_DETAILED_PROFILING
+        uint32_t palette_submission_start = TICKS_READ();
+#endif
+        rdpq_tex_upload_tlut((uint16_t *)stage_renderer_active_palette_source(
+                                 renderer, palette_bank),
+                             slot * 16, 16);
+#if STAGE_RENDERER_DETAILED_PROFILING
+        stats->palette_submission_us += TICKS_DISTANCE(
+            palette_submission_start, TICKS_READ());
+#endif
+    }
     cache->slot_to_bank[slot] = palette_bank;
     cache->bank_to_slot[palette_bank] = (uint8_t)slot;
     cache->slot_age[slot] = ++cache->age;
-    stats->palette_uploads++;
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING
+    stats->logical_palette_uploads++;
+#endif
+    if (submit) {
+        stats->palette_uploads++;
+    }
     return slot;
 }
 
-static void stage_rebind_ci4_palette(uint8_t palette_slot)
+static void stage_rebind_ci4_palette(
+    const stage_ci4_descriptor_t *resident_descriptor,
+    uint8_t palette_slot)
 {
-    /* These are the exact descriptor parameters generated by
-     * rdpq_tex_upload_sub for a 16x16 CI4 sub-rectangle of the STG0 page:
-     * format CI4, TMEM address 0, 8-byte pitch, clamped S/T. */
-    rdpq_set_tile(TILE0, FMT_CI4, 0, 8, &(rdpq_tileparms_t){
+    rdpq_set_tile(TILE0, FMT_CI4, resident_descriptor->tmem_addr,
+                  resident_descriptor->tmem_pitch, &(rdpq_tileparms_t){
         .palette = palette_slot,
         .s = { .clamp = true },
         .t = { .clamp = true },
     });
+    rdpq_set_tile_size(TILE0, resident_descriptor->s0,
+                       resident_descriptor->t0, resident_descriptor->s1,
+                       resident_descriptor->t1);
 }
 
 /* ST00_00 background tiles use the PS1 tile-entry 0x4000 bit to enable
@@ -1257,7 +1873,7 @@ static void stage_report_tlut_fallback(stage_draw_stats_t *stats,
 {
     debugf("stage palette cache: fallback reason=%s\n",
            stage_tlut_fallback_reason_name(reason));
-#if STAGE_RUNTIME_DIAGNOSTICS
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING
     stats->palette_fallbacks++;
     stats->palette_fallback_reason = (uint8_t)reason;
 #else
@@ -1840,13 +2456,8 @@ static void draw_stage_chunk_record(stage_renderer_t *renderer,
         if (!tile_in_chunk_record(record, tile)) {
             continue;
         }
-        if (indexed_visibility) {
-            screen_x = (int)tile->world_x - camera_x;
-            screen_y = (int)tile->world_y - camera_y;
-        } else {
-            if (!tile_screen_position(renderer, tile, &screen_x, &screen_y)) {
-                continue;
-            }
+        if (!tile_screen_position(renderer, tile, &screen_x, &screen_y)) {
+            continue;
         }
 
         stats->visible_tiles++;
@@ -1914,6 +2525,8 @@ static uint32_t draw_stage_tiles(stage_renderer_t *renderer,
     uint32_t resident_u = 0;
     uint32_t resident_v = 0;
     bool resident_source_valid = false;
+    stage_ci4_descriptor_t resident_descriptor = { 0 };
+    bool resident_descriptor_valid = false;
     bool additive_blender_enabled = false;
     const bool dynamic_metadata = metadata_list != NULL;
     const bool indexed_visibility = !dynamic_metadata &&
@@ -2016,13 +2629,16 @@ static uint32_t draw_stage_tiles(stage_renderer_t *renderer,
         int palette_slot = 0;
         if (palette_cache) {
             palette_slot = stage_tlut_cache_find_slot(
-                palette_cache, (uint8_t)palette_bank, renderer, stats);
+                palette_cache, (uint8_t)palette_bank, renderer, stats, true);
         } else if (palette_bank != last_palette_bank) {
             rdpq_tex_upload_tlut((uint16_t *)stage_renderer_active_palette_source(
                                      renderer, (uint8_t)palette_bank),
                                  0, 16);
             last_palette_bank = palette_bank;
             stats->palette_uploads++;
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING
+            stats->palette_fallback_uploads++;
+#endif
         }
 
         /* STG0 already stores CI4 with the first pixel in the high nibble. */
@@ -2033,27 +2649,77 @@ static uint32_t draw_stage_tiles(stage_renderer_t *renderer,
         /* TLUT uploads affect the palette region, not the resident CI4 tile. */
         if (!resident_source_valid || resident_page != page ||
             resident_u != u || resident_v != v) {
+            stage_ci4_descriptor_t upload_descriptor;
+            if (!stage_ci4_descriptor_build(&upload_descriptor, 0, 0,
+                                            (uint16_t)u, (uint16_t)v,
+                                            16, 16)) {
+                continue;
+            }
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+            stage_integrity_check(
+                renderer, STAGE_RENDERER_INTEGRITY_CHECK_TEXTURE_BEFORE,
+                index, (uint8_t)page, (uint8_t)palette_bank,
+                (uint8_t)u, (uint8_t)v, 16, 16);
+#endif
             rdpq_tex_upload_sub(TILE0, &page_surface, &(rdpq_texparms_t){
                 .palette = palette_slot,
             }, (int)u, (int)v, (int)u + 16, (int)v + 16);
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+            stage_integrity_check(
+                renderer, STAGE_RENDERER_INTEGRITY_CHECK_TEXTURE_AFTER,
+                index, (uint8_t)page, (uint8_t)palette_bank,
+                (uint8_t)u, (uint8_t)v, 16, 16);
+#endif
             resident_page = page;
             resident_u = u;
             resident_v = v;
             resident_source_valid = true;
+            resident_descriptor = upload_descriptor;
+            resident_descriptor_valid = true;
             stats->texture_uploads++;
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING
+            stats->texture_source_changes++;
+#endif
             if (palette_cache) {
                 palette_cache->tile0_palette = (uint8_t)palette_slot;
                 palette_cache->tile0_valid = true;
             }
-        } else if (palette_cache &&
-                   (!palette_cache->tile0_valid ||
-                    palette_cache->tile0_palette != (uint8_t)palette_slot)) {
-            stage_rebind_ci4_palette((uint8_t)palette_slot);
-            palette_cache->tile0_palette = (uint8_t)palette_slot;
-            palette_cache->tile0_valid = true;
-#if STAGE_RUNTIME_DIAGNOSTICS
-            stats->palette_rebindings++;
+        } else {
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING
+            stats->texture_residency_hits++;
 #endif
+            if (palette_cache &&
+                (!palette_cache->tile0_valid ||
+                 palette_cache->tile0_palette != (uint8_t)palette_slot)) {
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+                stage_integrity_check(
+                    renderer, STAGE_RENDERER_INTEGRITY_CHECK_REBIND_BEFORE,
+                    index, (uint8_t)page, (uint8_t)palette_bank,
+                    (uint8_t)u, (uint8_t)v, 16, 16);
+#endif
+                if (resident_descriptor_valid) {
+#if STAGE_RENDERER_DETAILED_PROFILING
+                    uint32_t palette_submission_start = TICKS_READ();
+#endif
+                    stage_rebind_ci4_palette(&resident_descriptor,
+                                             (uint8_t)palette_slot);
+#if STAGE_RENDERER_DETAILED_PROFILING
+                    stats->palette_submission_us += TICKS_DISTANCE(
+                        palette_submission_start, TICKS_READ());
+#endif
+                }
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+                stage_integrity_check(
+                    renderer, STAGE_RENDERER_INTEGRITY_CHECK_REBIND_AFTER,
+                    index, (uint8_t)page, (uint8_t)palette_bank,
+                    (uint8_t)u, (uint8_t)v, 16, 16);
+#endif
+                palette_cache->tile0_palette = (uint8_t)palette_slot;
+                palette_cache->tile0_valid = true;
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING
+                stats->palette_rebindings++;
+#endif
+            }
         }
         if (tile->semitransparent != additive_blender_enabled) {
             stage_set_indexed_blend_state(tile->semitransparent);
@@ -2788,7 +3454,12 @@ bool stage_renderer_init(stage_renderer_t *renderer,
             return false;
         }
 
-        if (!build_spatial_visibility_index(renderer)) {
+        if (!stage_phase_order_is_valid(renderer->cached_tiles,
+                                        renderer->cached_tile_count)) {
+            /* Keep the valid metadata and use the existing full-scan path if
+             * a rebuilt source does not provide the phase ordering contract. */
+            debugf("stage renderer: phase ordering unavailable; using full scans\n");
+        } else if (!build_spatial_visibility_index(renderer)) {
             debugf("stage renderer: spatial visibility index unavailable; using full scans\n");
         }
     }
@@ -2827,6 +3498,9 @@ bool stage_renderer_init(stage_renderer_t *renderer,
     }
 #endif
     renderer->initialized = true;
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+    stage_integrity_check_plain(renderer, STAGE_RENDERER_INTEGRITY_CHECK_INIT);
+#endif
 #if STAGE_CHUNK_CACHE_EXPERIMENTAL && STAGE_SUBSTAGE == 0
 #if STAGE_RUNTIME_DIAGNOSTICS
     stage_chunk_report_records(renderer, "stage runtime chunks",
@@ -3093,6 +3767,11 @@ bool stage_renderer_set_active_palette_bank_ps1(stage_renderer_t *renderer,
 {
     bool changed = false;
 
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+    stage_integrity_check_plain(
+        renderer, STAGE_RENDERER_INTEGRITY_CHECK_PALETTE_BEFORE);
+#endif
+
     if (!renderer || !renderer->initialized || !ps1_words ||
         palette_bank >= STG0_PALETTE_BANK_COUNT) {
         return false;
@@ -3110,6 +3789,10 @@ bool stage_renderer_set_active_palette_bank_ps1(stage_renderer_t *renderer,
         data_cache_hit_writeback(renderer->tlut_banks[palette_bank],
                                  sizeof(renderer->tlut_banks[palette_bank]));
     }
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+    stage_integrity_check_plain(
+        renderer, STAGE_RENDERER_INTEGRITY_CHECK_PALETTE_AFTER);
+#endif
     return true;
 }
 
@@ -3200,6 +3883,9 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
                                          stage_render_phase_t phase,
                                          uint32_t frame_duration_us)
 {
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+    stage_integrity_check_plain(renderer, STAGE_RENDERER_INTEGRITY_CHECK_DRAW_BEFORE);
+#endif
     if (!renderer || !renderer->initialized) {
         return;
     }
@@ -3218,53 +3904,134 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
 
 #if !(STAGE_CHUNK_CACHE_EXPERIMENTAL && STAGE_SUBSTAGE == 0)
     const stage_asset_t *asset = renderer->asset;
+    /* cached_tiles is published only by load_renderer_cache() or
+     * build_tile_cache().  Both paths validate every page and palette field
+     * before publishing the array, and STG0 validation guarantees the fixed
+     * CI4 page layout and backing storage.  Keep the defensive accessor in
+     * draw_stage_tiles(), where dynamic metadata is also accepted; this
+     * static path can use the validated address directly. */
+    const uint8_t *texture_ci4 = asset->texture_ci4;
+#if STAGE_RENDERER_STATIC_ISOLATION_DIAGNOSTIC
+    const stage_renderer_static_isolation_mode_t isolation_mode =
+        renderer->static_isolation_mode;
+    const bool submit_static_submissions =
+        isolation_mode == STAGE_RENDERER_STATIC_ISOLATION_MODE_A;
+    const bool prepare_static =
+        isolation_mode != STAGE_RENDERER_STATIC_ISOLATION_MODE_C;
+#else
+    const bool submit_static_submissions = true;
+    const bool prepare_static = true;
+#endif
 #if STAGE_RENDERER_FRAME_PROFILING
     uint32_t draw_start = TICKS_READ();
+    uint32_t candidate_rebuild_us_before =
+        renderer->profile_pending.candidate_rebuild_us;
+    uint32_t visibility_rebuild_us = 0;
 #endif
     int last_palette_bank = -1;
     /* TILE0/TMEM state is not preserved across draws or other renderers. */
-    uint32_t resident_page = 0;
-    uint32_t resident_u = 0;
-    uint32_t resident_v = 0;
-    bool resident_source_valid = false;
+    stage_texture_region_t resident_region = { 0 };
+    bool resident_region_valid = false;
+    stage_ci4_descriptor_t resident_descriptor = { 0 };
+    bool resident_descriptor_valid = false;
+#if STAGE_RECTANGLE_MERGING
+    uint32_t resident_region_serial = 0;
+    stage_rectangle_merge_pending_t pending_rectangle = { 0 };
+#endif
     bool additive_blender_enabled = false;
     uint32_t visible_count = 0;
     uint32_t semitransparent_count = 0;
     uint32_t palette_count = 0;
-    stage_draw_stats_t palette_stats = { 0 };
-    stage_tlut_cache_t palette_cache;
+    stage_draw_stats_t static_stats = { 0 };
+#if STAGE_RENDERER_FRAME_PROFILING
+    uint32_t static_us = 0;
+    uint32_t dynamic_us = 0;
+#endif
+    stage_tlut_cache_t static_palette_cache;
+#if STAGE_RENDERER_STATIC_ISOLATION_DIAGNOSTIC
+    stage_tlut_cache_t dynamic_palette_cache;
+#endif
     stage_tlut_fallback_reason_t palette_fallback_reason;
     const bool use_palette_cache = stage_tlut_cache_begin(
-        renderer, &palette_cache, &palette_fallback_reason);
-    stage_tlut_cache_t *palette_cache_ptr = use_palette_cache
-        ? &palette_cache : NULL;
+        renderer, &static_palette_cache, &palette_fallback_reason);
+    stage_tlut_cache_t *static_palette_cache_ptr = use_palette_cache
+        ? &static_palette_cache : NULL;
+    stage_tlut_cache_t *dynamic_palette_cache_ptr = static_palette_cache_ptr;
+#if STAGE_RENDERER_STATIC_ISOLATION_DIAGNOSTIC
+    if (use_palette_cache && !submit_static_submissions) {
+        /* Mode B's cache is a logical model only.  Dynamic rendering starts
+         * with a separate cache so skipped static uploads cannot masquerade
+         * as actual TMEM/TLUT residency. */
+        (void)stage_tlut_cache_begin(
+            renderer, &dynamic_palette_cache, &palette_fallback_reason);
+        dynamic_palette_cache_ptr = &dynamic_palette_cache;
+    }
+#endif
 
     if (!use_palette_cache) {
-        stage_report_tlut_fallback(&palette_stats, palette_fallback_reason);
+        stage_report_tlut_fallback(&static_stats, palette_fallback_reason);
     }
-    const bool indexed_visibility = prepare_visible_candidates(renderer);
+    const bool indexed_visibility = prepare_static
+        ? prepare_visible_candidates(renderer) : false;
+#if STAGE_RENDERER_FRAME_PROFILING
+    visibility_rebuild_us = renderer->profile_pending.candidate_rebuild_us -
+        candidate_rebuild_us_before;
+#endif
     const uint32_t iteration_count = indexed_visibility
         ? renderer->visible_candidate_count : renderer->cached_tile_count;
+    uint32_t iteration_start = 0;
+    uint32_t iteration_end = iteration_count;
+    if (indexed_visibility &&
+        !stage_renderer_visible_phase_bounds(
+            renderer, phase, iteration_count, &iteration_start,
+            &iteration_end)) {
+        /* Preserve the existing exact full traversal if the ordered-list
+         * contract is not available at runtime. */
+        iteration_start = 0;
+        iteration_end = iteration_count;
+    }
 
-    rdpq_set_mode_standard();
-    rdpq_mode_tlut(TLUT_RGBA16);
-    rdpq_mode_alphacompare(1);
+    if (submit_static_submissions) {
+        rdpq_set_mode_standard();
+        rdpq_mode_tlut(TLUT_RGBA16);
+        rdpq_mode_alphacompare(1);
+    }
 
-    for (uint32_t iteration = 0; iteration < iteration_count; iteration++) {
+    for (uint32_t iteration = iteration_start;
+         prepare_static && iteration < iteration_end; iteration++) {
         uint32_t index = indexed_visibility
             ? renderer->visible_candidates[iteration] : iteration;
         const stage_tile_metadata_t *tile = &renderer->cached_tiles[index];
         int screen_x;
         int screen_y;
         if (tile->render_phase != phase) {
+#if STAGE_RECTANGLE_MERGING
+            stage_flush_pending_rectangle(
+                &pending_rectangle, &static_stats, submit_static_submissions);
+#endif
             continue;
         }
         if (stage_asset_world_tile_is_overridden(
                 asset, tile->layer, (uint32_t)tile->world_x / 16u,
                 (uint32_t)tile->world_y / 16u)) {
+#if STAGE_RECTANGLE_MERGING
+            stage_flush_pending_rectangle(
+                &pending_rectangle, &static_stats, submit_static_submissions);
+#endif
             continue;
         }
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_DIAGNOSTIC_PATH
         if (!tile_screen_position(renderer, tile, &screen_x, &screen_y)) {
+#else
+        if (indexed_visibility
+                ? !tile_screen_position_unclipped(renderer, tile,
+                                                  &screen_x, &screen_y)
+                : !tile_screen_position(renderer, tile, &screen_x, &screen_y)) {
+#endif
+#if STAGE_RECTANGLE_MERGING
+            stage_flush_pending_rectangle(
+                &pending_rectangle, &static_stats, submit_static_submissions);
+#endif
             continue;
         }
         visible_count++;
@@ -3272,9 +4039,9 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
             semitransparent_count++;
         }
 #if STAGE_RENDERER_FRAME_PROFILING
-        palette_stats.visible_tiles++;
+        static_stats.visible_tiles++;
         if (tile->semitransparent) {
-            palette_stats.semitransparent_tiles++;
+            static_stats.semitransparent_tiles++;
         }
 #endif
 
@@ -3282,113 +4049,435 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
         int palette_bank = tile->palette_bank;
         uint32_t u = tile->u;
         uint32_t v = tile->v;
-        const uint8_t *page_data = stage_asset_texture_page(asset, page);
-        surface_t page_surface;
+        const uint8_t *page_data = texture_ci4 +
+            page * STG0_TEXTURE_PAGE_BYTES;
 
-        if (!page_data || palette_bank < 0 ||
-            palette_bank >= (int)asset->palette_bank_count) {
-            debugf("stage renderer: cached draw rejected page=%u palette=%d\n",
-                   (unsigned)page, palette_bank);
-            continue;
+        stage_texture_region_source_t tile_source = {
+            (uint8_t)page, (uint8_t)u, (uint8_t)v,
+        };
+        bool source_resident = resident_region_valid &&
+            stage_texture_region_contains(&resident_region, &tile_source);
+
+        /* Decide whether the next tile can extend the pending rectangle
+         * before consulting palette state or changing resident texture state.
+         * A false result flushes first, so no incompatible state transition
+         * can occur while an earlier rectangle remains deferred. */
+#if STAGE_RECTANGLE_MERGING
+        stage_rectangle_merge_tile_t merge_tile = {
+            .screen_x = screen_x,
+            .screen_y = screen_y,
+            .source_u = (uint16_t)u,
+            .source_v = (uint16_t)v,
+            .page = (uint8_t)page,
+            .palette_bank = (uint8_t)palette_bank,
+            .layer = tile->layer,
+            .priority = tile->priority,
+            .ordering_lane = tile->ordering_lane,
+            .render_phase = (uint8_t)tile->render_phase,
+            .semitransparent = tile->semitransparent,
+            .resident_region_serial = resident_region_serial,
+            .resident_tmem_pitch = resident_descriptor.tmem_pitch,
+        };
+        const bool merge_with_pending = source_resident &&
+            stage_rectangle_merge_try_append(&pending_rectangle, &merge_tile);
+        if (!merge_with_pending) {
+            stage_flush_pending_rectangle(
+                &pending_rectangle, &static_stats, submit_static_submissions);
         }
+#endif
 
         int palette_slot = 0;
-        if (palette_cache_ptr) {
+        if (static_palette_cache_ptr) {
             palette_slot = stage_tlut_cache_find_slot(
-                palette_cache_ptr, (uint8_t)palette_bank, renderer,
-                &palette_stats);
+                static_palette_cache_ptr, (uint8_t)palette_bank, renderer,
+                &static_stats, submit_static_submissions);
         } else if (palette_bank != last_palette_bank) {
-            rdpq_tex_upload_tlut((uint16_t *)stage_renderer_active_palette_source(
-                                     renderer, (uint8_t)palette_bank),
-                                 0, 16);
+            if (submit_static_submissions) {
+#if STAGE_RENDERER_DETAILED_PROFILING
+                uint32_t palette_submission_start = TICKS_READ();
+#endif
+                rdpq_tex_upload_tlut((uint16_t *)stage_renderer_active_palette_source(
+                                         renderer, (uint8_t)palette_bank),
+                                     0, 16);
+#if STAGE_RENDERER_DETAILED_PROFILING
+            static_stats.palette_submission_us += TICKS_DISTANCE(
+                palette_submission_start, TICKS_READ());
+#endif
+            }
             last_palette_bank = palette_bank;
             palette_count++;
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING
+            static_stats.logical_palette_uploads++;
+            if (submit_static_submissions) {
+                static_stats.palette_uploads++;
+            }
+            static_stats.palette_fallback_uploads++;
+#endif
         }
 
-        /* STG0 already stores CI4 with the first pixel in the high nibble. */
-        page_surface = surface_make((void *)page_data, FMT_CI4,
-                                    STG0_TEXTURE_PAGE_WIDTH,
-                                    STG0_TEXTURE_PAGE_HEIGHT,
-                                    STG0_TEXTURE_PAGE_WIDTH / 2);
-        /* TLUT uploads affect the palette region, not the resident CI4 tile. */
-        if (!resident_source_valid || resident_page != page ||
-            resident_u != u || resident_v != v) {
-            rdpq_tex_upload_sub(TILE0, &page_surface, &(rdpq_texparms_t){
-                .palette = palette_slot,
-            }, (int)u, (int)v, (int)u + 16, (int)v + 16);
-            resident_page = page;
-            resident_u = u;
-            resident_v = v;
-            resident_source_valid = true;
-#if STAGE_RENDERER_FRAME_PROFILING
-            palette_stats.texture_uploads++;
+        /* Keep one CI4 source region resident.  Lookahead is restricted to
+         * the same phase and the same static draw sequence; skipped tiles do
+         * not affect draw order and remain on the existing candidate path. */
+        if (!source_resident) {
+            stage_texture_region_builder_t region_builder;
+            stage_texture_region_t upload_region;
+#if STAGE_RENDERER_DETAILED_PROFILING
+            uint32_t region_compatibility_ticks = 0;
+            uint32_t region_pass_start = TICKS_READ();
 #endif
-            if (palette_cache_ptr) {
-                palette_cache_ptr->tile0_palette = (uint8_t)palette_slot;
-                palette_cache_ptr->tile0_valid = true;
+
+#if STAGE_RENDERER_DETAILED_PROFILING
+            uint32_t region_compatibility_start = TICKS_READ();
+#endif
+            bool region_builder_valid = stage_texture_region_builder_begin(
+                &region_builder, &tile_source,
+                STAGE_TEXTURE_REGION_CI4_TMEM_BYTES);
+#if STAGE_RENDERER_DETAILED_PROFILING
+            region_compatibility_ticks += TICKS_DISTANCE(
+                region_compatibility_start, TICKS_READ());
+#endif
+            for (uint32_t lookahead = iteration + 1;
+                 lookahead < iteration_end &&
+                 region_builder_valid &&
+                 region_builder.tile_count < STAGE_TEXTURE_REGION_MAX_TILES;
+                 lookahead++) {
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING
+                static_stats.region_lookahead_entries++;
+#endif
+                uint32_t lookahead_index = indexed_visibility
+                    ? renderer->visible_candidates[lookahead] : lookahead;
+                const stage_tile_metadata_t *lookahead_tile =
+                    &renderer->cached_tiles[lookahead_index];
+
+                if (lookahead_tile->render_phase != phase) {
+                    break;
+                }
+                if (stage_asset_world_tile_is_overridden(
+                        asset, lookahead_tile->layer,
+                        (uint32_t)lookahead_tile->world_x / 16u,
+                        (uint32_t)lookahead_tile->world_y / 16u)) {
+                    continue;
+                }
+                if (!indexed_visibility || STAGE_RUNTIME_DIAGNOSTICS ||
+                    STAGE_RENDERER_DIAGNOSTIC_PATH) {
+                    int lookahead_screen_x;
+                    int lookahead_screen_y;
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING
+                    static_stats.region_lookahead_clipping_calls++;
+#endif
+                    if (!tile_screen_position(renderer, lookahead_tile,
+                                              &lookahead_screen_x,
+                                              &lookahead_screen_y)) {
+                        continue;
+                    }
+                }
+                stage_texture_region_source_t lookahead_source = {
+                    lookahead_tile->page, lookahead_tile->u, lookahead_tile->v,
+                };
+#if STAGE_RENDERER_DETAILED_PROFILING
+                region_compatibility_start = TICKS_READ();
+#endif
+                if (!stage_texture_region_builder_append(
+                        &region_builder, &lookahead_source)) {
+#if STAGE_RENDERER_DETAILED_PROFILING
+                    region_compatibility_ticks += TICKS_DISTANCE(
+                        region_compatibility_start, TICKS_READ());
+#endif
+                    break;
+                }
+#if STAGE_RENDERER_DETAILED_PROFILING
+                region_compatibility_ticks += TICKS_DISTANCE(
+                    region_compatibility_start, TICKS_READ());
+#endif
             }
-        } else if (palette_cache_ptr &&
-                   (!palette_cache_ptr->tile0_valid ||
-                    palette_cache_ptr->tile0_palette != (uint8_t)palette_slot)) {
-            stage_rebind_ci4_palette((uint8_t)palette_slot);
-            palette_cache_ptr->tile0_palette = (uint8_t)palette_slot;
-            palette_cache_ptr->tile0_valid = true;
-#if STAGE_RUNTIME_DIAGNOSTICS
-            palette_stats.palette_rebindings++;
+#if STAGE_RENDERER_DETAILED_PROFILING
+            {
+                uint32_t region_pass_ticks = TICKS_DISTANCE(
+                    region_pass_start, TICKS_READ());
+                static_stats.region_compatibility_us +=
+                    region_compatibility_ticks;
+                static_stats.region_lookahead_us +=
+                    region_pass_ticks > region_compatibility_ticks
+                    ? region_pass_ticks - region_compatibility_ticks : 0u;
+            }
+#endif
+
+ #if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+            stage_integrity_check(
+                renderer, STAGE_RENDERER_INTEGRITY_CHECK_REGION_BEFORE,
+                iteration, (uint8_t)page, (uint8_t)palette_bank,
+                (uint8_t)u, (uint8_t)v, 0, 0);
+ #endif
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING
+            static_stats.region_planner_invocations++;
+#endif
+            if (!region_builder_valid ||
+                !stage_texture_region_builder_finish(
+                    &region_builder, &upload_region)) {
+                stage_texture_region_make_single(&tile_source, &upload_region);
+            }
+#if STAGE_RENDERER_DETAILED_PROFILING
+            uint32_t texture_submission_start = TICKS_READ();
+#endif
+            stage_ci4_descriptor_t upload_descriptor;
+            if (!stage_ci4_descriptor_build(
+                    &upload_descriptor, (uint8_t)palette_slot, 0,
+                    upload_region.u, upload_region.v, upload_region.width,
+                    upload_region.height)) {
+                stage_texture_region_make_single(&tile_source, &upload_region);
+                if (!stage_ci4_descriptor_build(
+                        &upload_descriptor, (uint8_t)palette_slot, 0,
+                        upload_region.u, upload_region.v,
+                        upload_region.width, upload_region.height)) {
+#if STAGE_RENDERER_DETAILED_PROFILING
+                    static_stats.texture_submission_us += TICKS_DISTANCE(
+                        texture_submission_start, TICKS_READ());
+#endif
+                    continue;
+                }
+            }
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+            stage_integrity_check(
+                renderer, STAGE_RENDERER_INTEGRITY_CHECK_REGION_AFTER,
+                iteration, (uint8_t)upload_region.page,
+                (uint8_t)palette_bank, (uint8_t)u, (uint8_t)v,
+                upload_region.width, upload_region.height);
+#endif
+            if (submit_static_submissions) {
+                /* Construct the source surface only for an actual upload.
+                 * STG0 already stores CI4 with the first pixel in the high
+                 * nibble. */
+                surface_t page_surface = surface_make(
+                    (void *)page_data, FMT_CI4,
+                    STG0_TEXTURE_PAGE_WIDTH, STG0_TEXTURE_PAGE_HEIGHT,
+                    STG0_TEXTURE_PAGE_WIDTH / 2);
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+                stage_integrity_check(
+                    renderer, STAGE_RENDERER_INTEGRITY_CHECK_TEXTURE_BEFORE,
+                    iteration, (uint8_t)upload_region.page,
+                    (uint8_t)palette_bank, (uint8_t)u, (uint8_t)v,
+                    upload_region.width, upload_region.height);
+#endif
+                rdpq_tex_upload_sub(TILE0, &page_surface,
+                    &(rdpq_texparms_t){ .palette = palette_slot },
+                    (int)upload_region.u, (int)upload_region.v,
+                    (int)upload_region.u + upload_region.width,
+                    (int)upload_region.v + upload_region.height);
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+                stage_integrity_check(
+                    renderer, STAGE_RENDERER_INTEGRITY_CHECK_TEXTURE_AFTER,
+                    iteration, (uint8_t)upload_region.page,
+                    (uint8_t)palette_bank, (uint8_t)u, (uint8_t)v,
+                    upload_region.width, upload_region.height);
+#endif
+            }
+#if STAGE_RENDERER_DETAILED_PROFILING
+            static_stats.texture_submission_us += TICKS_DISTANCE(
+                texture_submission_start, TICKS_READ());
+#endif
+            resident_region = upload_region;
+            resident_region_valid = true;
+            resident_descriptor = upload_descriptor;
+            resident_descriptor_valid = true;
+#if STAGE_RECTANGLE_MERGING
+            resident_region_serial++;
+#endif
+#if STAGE_RENDERER_FRAME_PROFILING
+            {
+                uint32_t upload_bytes =
+                    stage_texture_region_bytes(&upload_region);
+                static_stats.logical_texture_uploads++;
+                static_stats.logical_texture_upload_bytes += upload_bytes;
+                if (submit_static_submissions) {
+                    static_stats.texture_uploads++;
+                    static_stats.texture_upload_bytes += upload_bytes;
+                    static_stats.texture_source_changes++;
+                }
+                static_stats.logical_texture_source_changes++;
+            }
+#endif
+            if (static_palette_cache_ptr) {
+                static_palette_cache_ptr->tile0_palette = (uint8_t)palette_slot;
+                static_palette_cache_ptr->tile0_valid = true;
+            }
+        } else {
+#if STAGE_RENDERER_FRAME_PROFILING
+            static_stats.texture_residency_hits++;
+            static_stats.logical_texture_residency_hits++;
+#endif
+        }
+
+#if STAGE_RECTANGLE_MERGING
+        merge_tile.resident_region_serial = resident_region_serial;
+        merge_tile.resident_tmem_pitch = resident_descriptor.tmem_pitch;
+#endif
+
+        /* TLUT uploads affect the palette region, not the resident CI4
+         * source region.  Rebind before every tile whose palette differs. */
+        if (static_palette_cache_ptr &&
+            (!static_palette_cache_ptr->tile0_valid ||
+             static_palette_cache_ptr->tile0_palette != (uint8_t)palette_slot)) {
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+            stage_integrity_check(
+                renderer, STAGE_RENDERER_INTEGRITY_CHECK_REBIND_BEFORE,
+                iteration, (uint8_t)resident_region.page,
+                (uint8_t)palette_bank, (uint8_t)u, (uint8_t)v,
+                resident_region.width, resident_region.height);
+#endif
+            if (submit_static_submissions) {
+                if (resident_descriptor_valid) {
+#if STAGE_RENDERER_DETAILED_PROFILING
+                    uint32_t palette_submission_start = TICKS_READ();
+#endif
+                    stage_rebind_ci4_palette(&resident_descriptor,
+                                             (uint8_t)palette_slot);
+#if STAGE_RENDERER_DETAILED_PROFILING
+                    static_stats.palette_submission_us += TICKS_DISTANCE(
+                        palette_submission_start, TICKS_READ());
+#endif
+                }
+            }
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+            stage_integrity_check(
+                renderer, STAGE_RENDERER_INTEGRITY_CHECK_REBIND_AFTER,
+                iteration, (uint8_t)resident_region.page,
+                (uint8_t)palette_bank, (uint8_t)u, (uint8_t)v,
+                resident_region.width, resident_region.height);
+#endif
+            static_palette_cache_ptr->tile0_palette = (uint8_t)palette_slot;
+            static_palette_cache_ptr->tile0_valid = true;
+#if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING
+            static_stats.palette_rebindings++;
 #endif
         }
         if (tile->semitransparent != additive_blender_enabled) {
-            stage_set_indexed_blend_state(tile->semitransparent);
+            if (submit_static_submissions) {
+                stage_set_indexed_blend_state(tile->semitransparent);
+            }
             additive_blender_enabled = tile->semitransparent;
         }
-        rdpq_texture_rectangle(TILE0, screen_x, screen_y,
-                               screen_x + 16, screen_y + 16,
-                               (int)u, (int)v);
+#if STAGE_RECTANGLE_MERGING
+        if (!merge_with_pending) {
+            stage_rectangle_merge_begin(&pending_rectangle, &merge_tile);
+        }
+#else
+#if STAGE_RENDERER_DETAILED_PROFILING
+        uint32_t rectangle_submission_start = TICKS_READ();
+#endif
+        if (submit_static_submissions) {
+            rdpq_texture_rectangle(
+                TILE0, screen_x, screen_y, screen_x + 16, screen_y + 16,
+                (int)u, (int)v);
+        }
+#if STAGE_RENDERER_DETAILED_PROFILING
+        static_stats.rectangle_submission_us += TICKS_DISTANCE(
+            rectangle_submission_start, TICKS_READ());
+#endif
 #if STAGE_RENDERER_FRAME_PROFILING
-        palette_stats.draw_commands++;
+        if (submit_static_submissions) {
+            static_stats.draw_commands++;
+        }
+#endif
+#endif
+#if STAGE_RENDERER_FRAME_PROFILING
+        static_stats.logical_draw_commands++;
 #endif
     }
 
-    if (additive_blender_enabled) {
+#if STAGE_RECTANGLE_MERGING
+    stage_flush_pending_rectangle(
+        &pending_rectangle, &static_stats, submit_static_submissions);
+#endif
+
+    if (additive_blender_enabled && submit_static_submissions) {
         stage_set_indexed_blend_state(false);
     }
 
+ #if STAGE_RENDERER_FRAME_PROFILING
+    static_us = TICKS_TO_US(TICKS_DISTANCE(draw_start, TICKS_READ()));
+    static_stats.region_lookahead_us = TICKS_TO_US(
+        static_stats.region_lookahead_us);
+    static_stats.region_compatibility_us = TICKS_TO_US(
+        static_stats.region_compatibility_us);
+    static_stats.texture_submission_us = TICKS_TO_US(
+        static_stats.texture_submission_us);
+    static_stats.palette_submission_us = TICKS_TO_US(
+        static_stats.palette_submission_us);
+    static_stats.rectangle_submission_us = TICKS_TO_US(
+        static_stats.rectangle_submission_us);
+    {
+        uint32_t accounted_us = visibility_rebuild_us +
+            static_stats.region_lookahead_us +
+            static_stats.region_compatibility_us +
+            static_stats.texture_submission_us +
+            static_stats.palette_submission_us +
+            static_stats.rectangle_submission_us;
+        /* The residual is the non-submission static CPU work: candidate
+         * traversal, exact preparation, state setup and uninstrumented API
+         * overhead.  It is intentionally derived so timing buckets do not
+         * overlap or double-count. */
+        static_stats.static_traversal_prepare_us = static_us > accounted_us
+            ? static_us - accounted_us : 0u;
+    }
+ #endif
+
+    stage_draw_stats_t dynamic_stats = { 0 };
     if (renderer->dynamic_effect_tile_count != 0) {
-        stage_draw_stats_t dynamic_stats = { 0 };
+#if STAGE_RENDERER_STATIC_ISOLATION_DIAGNOSTIC
+        if (!submit_static_submissions) {
+            rdpq_set_mode_standard();
+            rdpq_mode_tlut(TLUT_RGBA16);
+            rdpq_mode_alphacompare(1);
+        }
+#endif
+#if STAGE_RENDERER_FRAME_PROFILING
+        uint32_t dynamic_start = TICKS_READ();
+#endif
         /* The static pass leaves standard CI4/TLUT_RGBA16/alpha-compare
          * state here; empty and opaque passes retain it, while an additive
          * final tile is restored above before dynamic tiles are submitted. */
         draw_stage_tiles(renderer, phase, renderer->config.world_x,
                          renderer->config.world_y, true, NULL, false,
-                         palette_cache_ptr, &dynamic_stats, NULL, 0, NULL,
+                         dynamic_palette_cache_ptr, &dynamic_stats, NULL, 0, NULL,
                          renderer->dynamic_effect_tiles,
                          renderer->dynamic_effect_tile_count);
         visible_count += dynamic_stats.visible_tiles;
         semitransparent_count += dynamic_stats.semitransparent_tiles;
         palette_count += dynamic_stats.palette_uploads;
 #if STAGE_RENDERER_FRAME_PROFILING
-        palette_stats.visible_tiles += dynamic_stats.visible_tiles;
-        palette_stats.semitransparent_tiles +=
-            dynamic_stats.semitransparent_tiles;
-        palette_stats.texture_uploads += dynamic_stats.texture_uploads;
-        palette_stats.draw_commands += dynamic_stats.draw_commands;
+        dynamic_us = TICKS_TO_US(TICKS_DISTANCE(dynamic_start, TICKS_READ()));
 #endif
     }
 
+#if STAGE_RENDERER_STATIC_ISOLATION_DIAGNOSTIC
+    if (!submit_static_submissions && renderer->dynamic_effect_tile_count == 0) {
+        /* Leave a known indexed state for the next renderer without making
+         * the static diagnostic path submit any tile, TLUT, or rectangle. */
+        rdpq_set_mode_standard();
+        rdpq_mode_tlut(TLUT_RGBA16);
+        rdpq_mode_alphacompare(1);
+    }
+#endif
+
     renderer->visible_tile_count = (uint16_t)visible_count;
     renderer->semitransparent_tile_count = (uint16_t)semitransparent_count;
-    if (palette_cache_ptr) {
-        palette_count = palette_stats.palette_uploads;
+    if (dynamic_palette_cache_ptr) {
+        palette_count = static_stats.palette_uploads +
+            dynamic_stats.palette_uploads;
     }
     renderer->used_palette_count = (uint16_t)palette_count;
 #if STAGE_RENDERER_FRAME_PROFILING
     {
         const stage_draw_stats_t empty_stats = { 0 };
         stage_renderer_profile_record_phase(
-            renderer, phase, &palette_stats, &empty_stats,
+            renderer, phase, &static_stats, &empty_stats,
             TICKS_TO_US(TICKS_DISTANCE(draw_start, TICKS_READ())),
+            &static_stats, &dynamic_stats, static_us, dynamic_us,
             frame_duration_us);
     }
+#endif
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+    stage_integrity_check_plain(renderer, STAGE_RENDERER_INTEGRITY_CHECK_DRAW_AFTER);
 #endif
     return;
 }
@@ -3524,7 +4613,11 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
     stage_renderer_profile_record_phase(
         renderer, phase, &cached_stats, &reference_stats,
         TICKS_TO_US(TICKS_DISTANCE(draw_start, TICKS_READ())),
+        NULL, NULL, 0, 0,
         frame_duration_us);
+#endif
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+    stage_integrity_check_plain(renderer, STAGE_RENDERER_INTEGRITY_CHECK_DRAW_AFTER);
 #endif
 }
 #endif

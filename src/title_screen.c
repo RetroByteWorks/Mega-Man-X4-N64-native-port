@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "title_animation_debugger.h"
+#include "hardware_budget_diagnostic.h"
 
 #define TITLE_SCREEN_WIDTH 320
 #define TITLE_SCREEN_HEIGHT 240
@@ -950,11 +951,13 @@ bool title_screen_run(uint32_t *start_ticks_out)
         debugf("title: command-table resources unavailable; gameplay fallback\n");
         title_table_free(&table);
         title_free_resources(&resources);
+        hardware_budget_diagnostic_memory_snapshot("title_resources_released");
         return false;
     }
 
     rdpq_text_register_font(TITLE_SCREEN_FONT_ID,
                             rdpq_font_load_builtin(FONT_BUILTIN_DEBUG_MONO));
+    hardware_budget_diagnostic_memory_snapshot("title_resources_loaded");
     debugf("title: native command-table assets loaded in %uus\n",
            (unsigned)TICKS_TO_US(TICKS_DISTANCE(init_ticks, TICKS_READ())));
 
@@ -1082,6 +1085,7 @@ bool title_screen_run(uint32_t *start_ticks_out)
     rdpq_text_unregister_font(TITLE_SCREEN_FONT_ID);
     title_table_free(&table);
     title_free_resources(&resources);
+    hardware_budget_diagnostic_memory_snapshot("title_resources_released");
 
     debugf("title: Start pressed at command_frame=%u time=%uus; "
            "title-only resources released\n", (unsigned)phase_frame,

@@ -15,6 +15,8 @@
 #include "gameplay_clock_trace.h"
 #include "stage_objects.h"
 #include "stage_renderer.h"
+#include "stage_renderer_benchmark.h"
+#include "hardware_budget_diagnostic.h"
 #include "stage_palette_animator.h"
 #include "stage_searchlight.h"
 #include "stage_glass_diagnostic.h"
@@ -36,6 +38,18 @@
  * alongside the palette-based flash. */
 #ifndef STAGE_CORE_PALETTE_SILHOUETTE_ENABLED
 #define STAGE_CORE_PALETTE_SILHOUETTE_ENABLED 0
+#endif
+
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+#define STAGE_RENDERER_INTEGRITY_GUARD_WORDS 4u
+typedef struct {
+    uint32_t prefix[STAGE_RENDERER_INTEGRITY_GUARD_WORDS];
+    stage_renderer_t renderer;
+    uint32_t suffix[STAGE_RENDERER_INTEGRITY_GUARD_WORDS];
+} stage_renderer_integrity_storage_t;
+#define ST00_RENDERER_HANDLE st00_renderer
+#else
+#define ST00_RENDERER_HANDLE (&st00_renderer)
 #endif
 
 #if STAGE_LOADING_ENABLED && STAGE_SUBSTAGE == 0
@@ -1645,13 +1659,18 @@ int main(void) {
 #if HARDWARE_USB_LOGGING
     (void)debug_init_usblog();
 #endif
-    display_init(RESOLUTION_320x240, DEPTH_16_BPP, 2,
+#ifndef MMX4_DISPLAY_BUFFER_COUNT
+#define MMX4_DISPLAY_BUFFER_COUNT 2
+#endif
+    display_init(RESOLUTION_320x240, DEPTH_16_BPP, MMX4_DISPLAY_BUFFER_COUNT,
                  GAMMA_NONE, FILTERS_RESAMPLE);
     register_VI_handler(count_display_vblank);
 
     rdpq_init();
     joypad_init();
     dfs_init(DFS_DEFAULT_LOCATION);
+    hardware_budget_diagnostic_init();
+    hardware_budget_diagnostic_memory_snapshot("runtime_init");
 
     /* Keep the first visible frame independent of stage, character, combat,
      * and gameplay asset loading. The title state owns and releases its two
@@ -1684,7 +1703,22 @@ int main(void) {
     stage_camera_init(&st00_camera, STAGE_SUBSTAGE);
     stage_asset_t st00_stage;
     stage_objects_t st00_objects;
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+    stage_renderer_integrity_storage_t st00_renderer_storage;
+    stage_renderer_t *st00_renderer = &st00_renderer_storage.renderer;
+    for (uint32_t canary_index = 0;
+         canary_index < STAGE_RENDERER_INTEGRITY_GUARD_WORDS;
+         canary_index++) {
+        st00_renderer_storage.prefix[canary_index] = 0x51A7C0DEu;
+        st00_renderer_storage.suffix[canary_index] = 0x51A7C0DEu;
+    }
+    stage_renderer_integrity_bind(
+        (uintptr_t)st00_renderer,
+        st00_renderer_storage.prefix, STAGE_RENDERER_INTEGRITY_GUARD_WORDS,
+        st00_renderer_storage.suffix, STAGE_RENDERER_INTEGRITY_GUARD_WORDS);
+#else
     stage_renderer_t st00_renderer;
+#endif
 #if STAGE_SUBSTAGE == 0
     stage_searchlight_t st00_searchlight;
     stage_palette_animator_t st00_palette_animator;
@@ -1700,10 +1734,12 @@ int main(void) {
     if (!stage_asset_ready) {
         stage_load_phase.failed_count = 1;
         startup_profile_report_skipped("stage_renderer_cache");
+        hardware_budget_diagnostic_memory_snapshot("stage_load_failed");
         debugf("stage: ST00_%02d_X.stg unavailable; continuing without stage data\n",
                STAGE_SUBSTAGE);
     } else {
         stage_load_phase.loaded_count = 1;
+        hardware_budget_diagnostic_memory_snapshot("stage_asset_loaded");
         st00_collision_ready = true;
         stage_renderer_config_t stage_config;
         stage_renderer_config_default(&stage_config);
@@ -1714,10 +1750,13 @@ int main(void) {
 #endif
         startup_profile_begin(&stage_renderer_phase,
                               "stage_renderer_cache");
-        st00_renderer_ready = stage_renderer_init(&st00_renderer,
+        st00_renderer_ready = stage_renderer_init(ST00_RENDERER_HANDLE,
                                                   &st00_stage,
                                                   &stage_config);
         startup_profile_end(&stage_renderer_phase);
+        hardware_budget_diagnostic_memory_snapshot(
+            st00_renderer_ready ? "stage_renderer_ready" :
+                                  "stage_renderer_init_failed");
         if (!st00_renderer_ready) {
             debugf("stage renderer: initialization failed; continuing without background\n");
         } else {
@@ -1728,7 +1767,7 @@ int main(void) {
                                          st00_camera.world_y);
             st00_palette_animator_ready =
                 stage_palette_animator_init(&st00_palette_animator,
-                                            &st00_renderer);
+                                            ST00_RENDERER_HANDLE);
             if (!st00_palette_animator_ready) {
                 debugf("stage palette anim: unavailable; keeping static palettes\n");
             }
@@ -1739,6 +1778,7 @@ int main(void) {
 #else
     startup_profile_report_skipped("stage_load_parse");
     startup_profile_report_skipped("stage_renderer_cache");
+    hardware_budget_diagnostic_memory_snapshot("stage_loading_skipped");
 #endif
     /* The CI4 frame-0 draw path is intentionally disabled in the active
      * renderer. Keep its source/assets intact, but do not pay its startup
@@ -1746,6 +1786,7 @@ int main(void) {
      * old initialization with STARTUP_SKIP_CI4_SUPPORT=0. */
 #if MMX4_SKIP_CI4_SUPPORT
     startup_profile_report_skipped("ci4_support");
+    hardware_budget_diagnostic_memory_snapshot("ci4_support_skipped");
 #else
     startup_profile_begin(&ci4_phase, "ci4_support");
     bool ci4_ready = normal_x_ci4_frame0_init();
@@ -1753,6 +1794,8 @@ int main(void) {
     ci4_phase.loaded_count = ci4_ready ? 20 : 0;
     ci4_phase.failed_count = ci4_ready ? 0 : 1;
     startup_profile_end(&ci4_phase);
+    hardware_budget_diagnostic_memory_snapshot(
+        ci4_ready ? "ci4_support_loaded" : "ci4_support_failed");
 #endif
 
     sprite_t *walk_frames[WALK_FRAME_COUNT] = { 0 };
@@ -1940,6 +1983,9 @@ int main(void) {
     }
     if (normal_x_selected) {
         startup_profile_end(&normal_x_phase);
+        hardware_budget_diagnostic_memory_snapshot("normal_x_resources_loaded");
+    } else {
+        hardware_budget_diagnostic_memory_snapshot("normal_x_resources_skipped");
     }
 
     startup_profile_begin(&combat_effect_phase, "combat_effect_resources");
@@ -2001,6 +2047,7 @@ int main(void) {
     }
 
     startup_profile_end(&combat_effect_phase);
+    hardware_budget_diagnostic_memory_snapshot("combat_effect_resources_loaded");
 
     const bool fourth_selected =
         !MMX4_CHARACTER_SCOPED_INIT || selected_character == CHARACTER_FOURTH_ARMOR;
@@ -2114,6 +2161,11 @@ int main(void) {
     }
     if (fourth_selected) {
         startup_profile_end(&fourth_armor_phase);
+        hardware_budget_diagnostic_memory_snapshot(
+            "fourth_armor_resources_loaded");
+    } else {
+        hardware_budget_diagnostic_memory_snapshot(
+            "fourth_armor_resources_skipped");
     }
 
     static const char *zero_idle_frame_paths[ZERO_IDLE_FRAME_COUNT] = {
@@ -2180,6 +2232,8 @@ int main(void) {
     } else {
         startup_profile_report_skipped("zero_resources");
     }
+    hardware_budget_diagnostic_memory_snapshot(
+        zero_selected ? "zero_resources_loaded" : "zero_resources_skipped");
 
     debugf("startup: deferred gameplay initialization complete in %uus; "
            "Sky Lagoon intro resources ready\n",
@@ -2472,13 +2526,25 @@ int main(void) {
     const uint32_t startup_start_ticks = title_start_ticks
         ? title_start_ticks : gameplay_init_start_ticks;
     bool startup_first_playable_frame_reported = false;
+#if STAGE_RENDERER_BENCHMARK
+    uint32_t stage_renderer_benchmark_frame = 0;
+    bool stage_renderer_benchmark_completion_reported = false;
+#if HARDWARE_BUDGET_DIAGNOSTIC
+    stage_renderer_benchmark_workload_t frame_benchmark_workload =
+        STAGE_RENDERER_BENCHMARK_STATIONARY;
+    bool frame_benchmark_measurement = false;
+    bool frame_benchmark_active = false;
+#endif
+#endif
 #if GAMEPLAY_CLOCK_TRACE
     uint32_t gameplay_clock_outer_frame = 0;
     uint32_t gameplay_clock_last_vblank = display_vblank_count;
     gameplay_clock_trace_init();
 #endif
-
     while (1) {
+#if STAGE_LOADING_ENABLED && STAGE_RENDERER_FRAME_PROFILING
+        uint32_t frame_processing_start_ticks = TICKS_READ();
+#endif
 #if GAMEPLAY_CLOCK_TRACE
         uint32_t gameplay_clock_frame = gameplay_clock_outer_frame++;
         uint32_t gameplay_clock_vblank = display_vblank_count;
@@ -2501,6 +2567,16 @@ int main(void) {
                                                simulation_vblank_count);
         player_simulation_scheduler_capture_with_held_b(
             &simulation_scheduler, pressed, released, buttons.b);
+#if STAGE_RENDERER_STATIC_ISOLATION_DIAGNOSTIC && STAGE_LOADING_ENABLED
+        if (st00_renderer_ready && pressed.start) {
+            stage_renderer_static_isolation_mode_t mode =
+                stage_renderer_get_static_isolation_mode(ST00_RENDERER_HANDLE);
+            mode = (stage_renderer_static_isolation_mode_t)((mode + 1u) % 3u);
+            stage_renderer_set_static_isolation_mode(ST00_RENDERER_HANDLE, mode);
+            debugf("stage static isolation: mode=%c\n",
+                   (char)('A' + (unsigned)mode));
+        }
+#endif
         uint32_t b_event_overflow_count =
             player_simulation_scheduler_b_event_overflow_count(
                 &simulation_scheduler);
@@ -3212,7 +3288,17 @@ int main(void) {
             camera_interpolation_valid = true;
 #if STAGE_SUBSTAGE == 0
             if (st00_palette_animator_ready) {
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+                stage_renderer_integrity_checkpoint(
+                    st00_renderer,
+                    STAGE_RENDERER_INTEGRITY_CHECK_PALETTE_BEFORE);
+#endif
                 stage_palette_animator_update(&st00_palette_animator);
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+                stage_renderer_integrity_checkpoint(
+                    st00_renderer,
+                    STAGE_RENDERER_INTEGRITY_CHECK_PALETTE_AFTER);
+#endif
 #if GAMEPLAY_CLOCK_TRACE
                 for (uint32_t animator_index = 0;
                      animator_index < STAGE_PALETTE_ANIMATOR_COUNT;
@@ -3291,6 +3377,9 @@ int main(void) {
 
         int render_camera_world_x = st00_camera.world_x;
         int render_camera_world_y = st00_camera.world_y;
+#if STAGE_RENDERER_BENCHMARK
+        bool benchmark_camera_overridden = false;
+#endif
 #if STAGE_CAMERA_RUNTIME_DIAGNOSTICS
         uint32_t camera_diagnostic_interpolation_fraction = 0;
         int camera_diagnostic_interpolation_used = 0;
@@ -3311,13 +3400,76 @@ int main(void) {
                 current_simulation_camera_y,
                 camera_fraction);
         }
-        if (st00_renderer_ready &&
-            !stage_renderer_set_camera(&st00_renderer,
-                                       (int16_t)render_camera_world_x,
-                                       (int16_t)render_camera_world_y)) {
-            debugf("stage camera: renderer update failed at origin=(%d,%d)\n",
-                   render_camera_world_x, render_camera_world_y);
+#if STAGE_RENDERER_BENCHMARK
+        if (st00_renderer_ready) {
+            int16_t benchmark_camera_x;
+            int16_t benchmark_camera_y;
+#if HARDWARE_BUDGET_DIAGNOSTIC
+            frame_benchmark_active = false;
+#else
+            stage_renderer_benchmark_workload_t benchmark_workload;
+            bool benchmark_measurement;
+#endif
+            if (stage_renderer_benchmark_camera(
+                    stage_renderer_benchmark_frame, &benchmark_camera_x,
+                    &benchmark_camera_y,
+#if HARDWARE_BUDGET_DIAGNOSTIC
+                    &frame_benchmark_workload, &frame_benchmark_measurement
+#else
+                    &benchmark_workload, &benchmark_measurement
+#endif
+                    )) {
+#if HARDWARE_BUDGET_DIAGNOSTIC
+                frame_benchmark_active = true;
+#else
+                (void)benchmark_workload;
+                (void)benchmark_measurement;
+#endif
+                render_camera_world_x = benchmark_camera_x;
+                render_camera_world_y = benchmark_camera_y;
+                benchmark_camera_overridden = true;
+            }
         }
+#endif
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+        if (st00_renderer_ready) {
+            stage_renderer_integrity_checkpoint(
+                st00_renderer, STAGE_RENDERER_INTEGRITY_CHECK_CAMERA_BEFORE);
+        }
+#endif
+        bool renderer_camera_update_succeeded = false;
+        if (st00_renderer_ready) {
+            renderer_camera_update_succeeded = stage_renderer_set_camera(
+                ST00_RENDERER_HANDLE, (int16_t)render_camera_world_x,
+                (int16_t)render_camera_world_y);
+            if (!renderer_camera_update_succeeded) {
+                debugf("stage camera: renderer update failed at origin=(%d,%d)\n",
+                       render_camera_world_x, render_camera_world_y);
+            }
+        }
+#if STAGE_RENDERER_BENCHMARK
+        if (st00_renderer_ready && !benchmark_camera_overridden &&
+            stage_renderer_benchmark_frame >=
+                STAGE_RENDERER_BENCHMARK_TOTAL_FRAMES &&
+            renderer_camera_update_succeeded &&
+            !stage_renderer_benchmark_completion_reported &&
+            stage_renderer_benchmark_measurements_complete(
+                ST00_RENDERER_HANDLE)) {
+            debugf("renderer benchmark complete: variant=%s "
+                   "total_warmup_frames=480 total_measured_frames=480 "
+                   "completed_measurement_windows=4/4 "
+                   "normal_gameplay_camera_restored=1\n",
+                   STAGE_RECTANGLE_MERGING ? "horizontal_merge" : "baseline");
+            stage_renderer_benchmark_completion_reported = true;
+            hardware_budget_diagnostic_benchmark_complete();
+        }
+#endif
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+        if (st00_renderer_ready) {
+            stage_renderer_integrity_checkpoint(
+                st00_renderer, STAGE_RENDERER_INTEGRITY_CHECK_CAMERA_AFTER);
+        }
+#endif
 #if STAGE_CAMERA_RUNTIME_DIAGNOSTICS
         if (camera_diagnostic_frame_event) {
             debugf("camera-diag: render vblank=%u interp_used=%d "
@@ -3393,7 +3545,7 @@ int main(void) {
                     ? STAGE_PALETTE_SOURCE_FLASH
                     : STAGE_PALETTE_SOURCE_NORMAL;
                 stage_renderer_consume_palette_write(
-                        &st00_renderer,
+                        ST00_RENDERER_HANDLE,
                         stage_objects_palette_write_serial(&st00_objects),
                         palette_variant);
             }
@@ -4031,7 +4183,14 @@ int main(void) {
             }
         }
 #endif
+ #if STAGE_LOADING_ENABLED && STAGE_RENDERER_FRAME_PROFILING
+        uint32_t framebuffer_acquisition_start_ticks = TICKS_READ();
+ #endif
         surface_t *disp = display_get();
+#if STAGE_LOADING_ENABLED && STAGE_RENDERER_FRAME_PROFILING
+        uint32_t framebuffer_acquisition_us = TICKS_TO_US(
+            TICKS_DISTANCE(framebuffer_acquisition_start_ticks, TICKS_READ()));
+#endif
 #if (STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING) && \
     STAGE_LOADING_ENABLED
         /* libdragon measures time since the last complete display frame.
@@ -4122,7 +4281,7 @@ int main(void) {
             uint8_t pending_effects =
                 stage_objects_pending_tile_effects(&st00_objects);
             if (pending_effects &&
-                stage_renderer_sync_tile_effects(&st00_renderer,
+                stage_renderer_sync_tile_effects(ST00_RENDERER_HANDLE,
                                                  pending_effects)) {
                 stage_objects_clear_tile_effects(&st00_objects,
                                                 pending_effects);
@@ -4133,7 +4292,7 @@ int main(void) {
 #if STAGE_GLASS_BLEND_DIAGNOSTIC && STAGE_LOADING_ENABLED && \
     STAGE_SUBSTAGE == 0
         if (st00_renderer_ready) {
-            stage_glass_blend_diagnostic_run(&st00_renderer, disp);
+            stage_glass_blend_diagnostic_run(ST00_RENDERER_HANDLE, disp);
             /* The isolated diagnostic fully detaches and synchronizes each
              * test target before returning.  There is no active attachment
              * left for rdpq_detach_show(); schedule the completed display
@@ -4151,11 +4310,11 @@ int main(void) {
 #if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING || \
     STAGE_RENDERER_DIAGNOSTIC_PATH
             stage_renderer_draw_phase_diagnostic(
-                &st00_renderer, STAGE_RENDER_PHASE_PRE_PLAYER,
+                ST00_RENDERER_HANDLE, STAGE_RENDER_PHASE_PRE_PLAYER,
                 0);
 #else
             stage_renderer_draw_phase(
-                &st00_renderer, STAGE_RENDER_PHASE_PRE_PLAYER);
+                ST00_RENDERER_HANDLE, STAGE_RENDER_PHASE_PRE_PLAYER);
 #endif
 #if STAGE_SUBSTAGE == 0
             stage_searchlight_draw(&st00_searchlight);
@@ -4840,7 +4999,7 @@ int main(void) {
 #if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING || \
     STAGE_RENDERER_DIAGNOSTIC_PATH
             stage_renderer_draw_phase_diagnostic(
-                &st00_renderer, STAGE_RENDER_PHASE_POST_PLAYER,
+                ST00_RENDERER_HANDLE, STAGE_RENDER_PHASE_POST_PLAYER,
 #if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING
                 frame_duration_us);
 #else
@@ -4848,7 +5007,7 @@ int main(void) {
 #endif
 #else
             stage_renderer_draw_phase(
-                &st00_renderer, STAGE_RENDER_PHASE_POST_PLAYER);
+                ST00_RENDERER_HANDLE, STAGE_RENDER_PHASE_POST_PLAYER);
 #endif
         }
 #endif
@@ -4864,7 +5023,7 @@ int main(void) {
                                       stage_core_smoke_frames,
                                       camera_world_x, camera_world_y);
 #if STAGE_CORE_PALETTE_SILHOUETTE_ENABLED
-            draw_stage_core_damage_flash(&st00_objects, &st00_renderer);
+            draw_stage_core_damage_flash(&st00_objects, ST00_RENDERER_HANDLE);
 #endif
         }
 #endif
@@ -4882,6 +5041,38 @@ int main(void) {
 #endif
 
         rdpq_detach_show();
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+        if (st00_renderer_ready) {
+            stage_renderer_integrity_report_deferred();
+        }
+#endif
+#if STAGE_LOADING_ENABLED && STAGE_RENDERER_FRAME_PROFILING
+        if (st00_renderer_ready) {
+            uint32_t frame_processing_us = TICKS_TO_US(TICKS_DISTANCE(
+                frame_processing_start_ticks, TICKS_READ()));
+            stage_renderer_profile_record_frame_timing(
+                ST00_RENDERER_HANDLE, framebuffer_acquisition_us,
+                frame_processing_us);
+#if STAGE_RENDERER_BENCHMARK && HARDWARE_BUDGET_DIAGNOSTIC
+            if (frame_benchmark_active) {
+                hardware_budget_diagnostic_frame_end(
+                    stage_renderer_benchmark_workload_name(
+                        frame_benchmark_workload),
+                    frame_benchmark_measurement,
+                    simulation_vblank_count, display_vblank_count,
+                    frame_processing_us, framebuffer_acquisition_us,
+                    frame_duration_us, simulation_ticks);
+            }
+#endif
+        }
+#endif
+#if STAGE_RENDERER_BENCHMARK && STAGE_LOADING_ENABLED
+        if (st00_renderer_ready &&
+            stage_renderer_benchmark_frame <
+                STAGE_RENDERER_BENCHMARK_TOTAL_FRAMES) {
+            stage_renderer_benchmark_frame++;
+        }
+#endif
 #if GAMEPLAY_CLOCK_TRACE
         gameplay_clock_trace_flush_if_ready(gameplay_clock_frame,
                                             display_vblank_count);
