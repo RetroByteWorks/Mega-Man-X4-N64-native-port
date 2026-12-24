@@ -57,47 +57,47 @@ Rather than brute-forcing PlayStation GPU behavior, this project approaches the 
 
 * Sky Lagoon stage rendering and scrolling.
 
-Independent 60 Hz gameplay simulation.
+* Independent 60 Hz gameplay simulation.
 
-X and Zero basic movement.
+* X and Zero basic movement.
 
-Wall sliding, wall jumping, dashing and slope collision.
+* Wall sliding, wall jumping, dashing and slope collision.
 
-Normal X buster shooting and charge mechanics.
+* Normal X buster shooting and charge mechanics.
 
-Destructible stage objects and explosion effects.
+* Destructible stage objects and explosion effects.
 
-Moving searchlights.
+* Moving searchlights.
 
-Experimental glass transparency.
+* Experimental glass transparency.
 
-Rendering optimizations
+* Rendering optimizations
 
-Triple buffering.
+* Triple buffering. (was a significant FPS boost)
 
-CI4 texture-region residency.
+* CI4 texture-region residency.
 
-Efficient TLUT rebinding.
+* Efficient TLUT rebinding.
 
-Single-pass texture-region planning.
+* Single-pass texture-region planning.
 
-Indexed visible-tile traversal.
+* Indexed visible-tile traversal.
 
-Phase-bounded terrain traversal.
+* Phase-bounded terrain traversal.
 
-Static texture fast path.
+* Static texture fast path.
 
-Real-hardware testing
+* Real-hardware testing
 
-Tested on original Nintendo 64 hardware using SummerCart and Expansion Pak.
+* Tested on original Nintendo 64 hardware using SummerCart and Expansion Pak.
 
-Historical optimized gameplay captures averaged approximately 38.8 FPS, with lighter stationary scenes reaching approximately 52 FPS.
+* Historical optimized gameplay captures averaged approximately 38.8 FPS, with lighter stationary scenes reaching approximately 52 FPS.
 
-Performance varies by scene and workload.
+* Performance varies by scene and workload.
 
-Latest searchlight and experimental glass effects show no noticeable performance loss during user hardware testing; quantitative validation remains pending.
+* Latest searchlight and experimental glass effects show no noticeable performance loss during user hardware testing; quantitative validation remains pending.
 
-Current development priorities
+## Current development priorities
 
 Searchlight geometry and layering accuracy.
 
