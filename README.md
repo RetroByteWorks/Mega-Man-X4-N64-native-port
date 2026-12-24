@@ -51,6 +51,76 @@ I built the initial playable prototype in 30 days using an iterative, clean-room
 
 Rather than brute-forcing PlayStation GPU behavior, this project approaches the Nintendo 64 as its own distinct hardware architecture—respecting its 4 KB TMEM cache, RDRAM bandwidth, and RDP combiner/blender pipeline while preserving the authentic feel and responsiveness of the original game.
 
+## Implemented features as of 12/24/26
+
+Native N64 implementation using libdragon.
+
+Sky Lagoon stage rendering and scrolling.
+
+Independent 60 Hz gameplay simulation.
+
+X and Zero basic movement.
+
+Wall sliding, wall jumping, dashing and slope collision.
+
+Normal X buster shooting and charge mechanics.
+
+Destructible stage objects and explosion effects.
+
+Moving searchlights.
+
+Experimental glass transparency.
+
+Rendering optimizations
+
+Triple buffering.
+
+CI4 texture-region residency.
+
+Efficient TLUT rebinding.
+
+Single-pass texture-region planning.
+
+Indexed visible-tile traversal.
+
+Phase-bounded terrain traversal.
+
+Static texture fast path.
+
+Real-hardware testing
+
+Tested on original Nintendo 64 hardware using SummerCart and Expansion Pak.
+
+Historical optimized gameplay captures averaged approximately 38.8 FPS, with lighter stationary scenes reaching approximately 52 FPS.
+
+Performance varies by scene and workload.
+
+Latest searchlight and experimental glass effects show no noticeable performance loss during user hardware testing; quantitative validation remains pending.
+
+Current development priorities
+
+Searchlight geometry and layering accuracy.
+
+Glass blending accuracy.
+
+Dash-jump shooting.
+
+Charged-shot running animation.
+
+Enemy behavior and combat.
+
+Sky Lagoon completion.
+
+Deferred features
+
+Character level-entry sequences.
+
+Sound effects and music.
+
+Title screen completion.
+
+Final presentation polish.
+
 ---
 
 ## Disclaimer
