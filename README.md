@@ -53,9 +53,9 @@ Rather than brute-forcing PlayStation GPU behavior, this project approaches the 
 
 ## Implemented features as of 12/24/26
 
-Native N64 implementation using libdragon.
+* Native N64 implementation using libdragon.
 
-Sky Lagoon stage rendering and scrolling.
+* Sky Lagoon stage rendering and scrolling.
 
 Independent 60 Hz gameplay simulation.
 
@@ -111,7 +111,7 @@ Enemy behavior and combat.
 
 Sky Lagoon completion.
 
-Deferred features
+## Defered features
 
 Character level-entry sequences.
 
