@@ -89,7 +89,7 @@ Rather than brute-forcing PlayStation GPU behavior, this project approaches the 
 
 * Real-hardware testing
 
-* Tested on original Nintendo 64 hardware using SummerCart and Expansion Pak.
+* Tested on original Nintendo 64 hardware using SummerCart and Expansion Pak.  (This helped advance the project even further, along with cleaning up dead code and merging code together)
 
 * Historical optimized gameplay captures averaged approximately 38.8 FPS, with lighter stationary scenes reaching approximately 52 FPS.
 
