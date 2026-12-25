@@ -143,6 +143,7 @@ static void test_projectiles_and_destruction(void)
     assert(stage_collision_attribute(&stage, 0x680, 0x130) == 0);
     stage_objects_clear_tile_effects(&objects, 1u << 1);
     assert(stage_objects_pending_tile_effects(&objects) == 0);
+    stage_objects_simulation_tick(&objects);
     stage_objects_update(&objects, &stage);
     assert(objects.cores[1].destruction_events == 1);
 }

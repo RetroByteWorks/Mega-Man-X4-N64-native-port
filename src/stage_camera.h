@@ -20,6 +20,8 @@ typedef struct {
     int16_t y_max;
     int16_t target_min_x;
     int16_t target_max_x;
+    int16_t target_min_y;
+    int16_t target_max_y;
 } stage_camera_trigger_t;
 
 typedef struct {
@@ -31,18 +33,38 @@ typedef struct {
     int16_t max_y;
     int16_t target_min_x;
     int16_t target_max_x;
+    /* Active and target vertical bounds mirror PS1 unk22/unk20 and
+     * unk2A/unk28.  min_y/max_y remain the outer STG0 safety envelope. */
+    int16_t active_min_y;
+    int16_t active_max_y;
+    int16_t target_min_y;
+    int16_t target_max_y;
+    int16_t player_checkpoint_y;
+    int16_t player_reference_y;
+    int16_t previous_player_world_y;
     uint16_t viewport_width;
     uint16_t viewport_height;
     uint8_t substage;
     uint8_t checkpoint;
     uint8_t trigger_mask;
+    uint8_t player_reference_valid;
 } stage_camera_t;
 
 /* Initialize the original checkpoint-0 camera for the selected ST00 section. */
 void stage_camera_init(stage_camera_t *camera, int substage);
 
-/* Follow the player, process checkpoint/trigger regions, ease horizontal
- * bounds, and keep vertical movement inside the fixed stage envelope. */
+/* Set the settled N64 physics Y used to convert the canvas top-left into the
+ * PS1 player-origin coordinate.  This must be called after player spawn. */
+void stage_camera_set_player_reference(stage_camera_t *camera,
+                                       int settled_player_world_y);
+
+/* Convert an N64 physics/canvas top-left Y into the PS1 player-origin Y. */
+int stage_camera_player_origin_y(const stage_camera_t *camera,
+                                int player_world_y);
+
+/* Follow the player, process checkpoint/trigger regions, ease horizontal and
+ * PS1 vertical bounds, and apply the vertical deadband plus active-bound
+ * clamp inside the fixed STG0 envelope. */
 void stage_camera_update(stage_camera_t *camera,
                          int player_center_world_x,
                          int player_world_y);

@@ -68,6 +68,7 @@ typedef struct {
     uint32_t ground_dash_dpad_activation_vblank_count;
     int ground_dash_velocity_fp;
     int ground_dash_ticks;
+    int air_dash_momentum_direction;
     int jump_wall_check_grace_ticks;
     WallMovementState wall_state;
     int wall_side;
@@ -117,6 +118,7 @@ static player_simulation_state_t state_for(test_player_t *player)
             &player->ground_dash_dpad_activation_vblank_count,
         .ground_dash_velocity_fp = &player->ground_dash_velocity_fp,
         .ground_dash_ticks = &player->ground_dash_ticks,
+        .air_dash_momentum_direction = &player->air_dash_momentum_direction,
         .jump_wall_check_grace_ticks = &player->jump_wall_check_grace_ticks,
         .wall_state = &player->wall_state,
         .wall_side = &player->wall_side,
@@ -158,6 +160,17 @@ static player_simulation_input_t make_input(
         .collision_bounds = NULL,
         .collision_ready = 0,
     };
+}
+
+static player_simulation_input_t make_zero_input(
+    int move_left, int move_right, int held_z, int pressed_z,
+    int dpad_dash_requested, int dpad_dash_direction, uint32_t vblank_count)
+{
+    player_simulation_input_t input = make_input(
+        move_left, move_right, held_z, pressed_z,
+        dpad_dash_requested, dpad_dash_direction, vblank_count);
+    input.selected_character = CHARACTER_ZERO;
+    return input;
 }
 
 static test_player_t new_grounded_player(void)
@@ -247,11 +260,82 @@ static void test_wall_blocked_request_does_not_replay(void)
     assert(player.ground_dash_dpad_activation_vblank_count == UINT32_MAX);
 }
 
+static void test_normal_x_shared_cursor_and_dash_jump_ownership(void)
+{
+    test_player_t player = new_grounded_player();
+
+    run_tick(&player, make_input(0, 1, 1, 1, 0, 0, 700));
+    assert(player.ground_dash_active);
+    assert(player.dash_animation_state == DASH_ANIMATION_START);
+    assert(player.dash_animation_step == 0);
+
+    run_tick(&player, make_input(0, 1, 1, 0, 0, 0, 701));
+    assert(player.dash_animation_step == 1);
+    run_tick(&player, make_input(0, 1, 1, 0, 0, 0, 702));
+    assert(player.dash_animation_step == 2);
+    run_tick(&player, make_input(0, 1, 1, 0, 0, 0, 703));
+    assert(player.dash_animation_step == 2);
+    run_tick(&player, make_input(0, 1, 1, 0, 0, 0, 704));
+    assert(player.dash_animation_state == DASH_ANIMATION_LOOP);
+    assert(player.dash_animation_step == 3);
+
+    int x_before_jump = player.x_fp;
+    player_simulation_input_t jump =
+        make_input(0, 1, 1, 0, 0, 0, 705);
+    jump.held.a = 1;
+    jump.pressed.a = 1;
+    run_tick(&player, jump);
+    assert(!player.ground_dash_active);
+    assert(player.dash_animation_state == DASH_ANIMATION_NONE);
+    assert(player.air_animation == AIR_ANIMATION_JUMP);
+    assert(player.air_dash_momentum_direction == 1);
+    assert(player.x_fp == x_before_jump + 1056);
+}
+
+static void test_normal_x_dash_end_negative_sentinel(void)
+{
+    test_player_t player = new_grounded_player();
+
+    run_tick(&player, make_input(0, 1, 1, 1, 0, 0, 800));
+    player.ground_dash_ticks = 1;
+    run_tick(&player, make_input(0, 1, 1, 0, 0, 0, 801));
+    assert(!player.ground_dash_active);
+    assert(player.dash_animation_state == DASH_ANIMATION_END);
+    assert(player.dash_animation_step == 0);
+
+    for (int tick = 0; tick < 17; tick++) {
+        run_tick(&player, make_input(0, 0, 0, 0, 0, 0,
+                                     (uint32_t)(802 + tick)));
+    }
+    assert(player.dash_animation_state == DASH_ANIMATION_NONE);
+    assert(player.dash_animation_step == 0);
+}
+
+static void test_zero_dash_jump_restores_momentum(void)
+{
+    test_player_t player = new_grounded_player();
+
+    run_tick(&player, make_zero_input(0, 1, 1, 1, 0, 0, 900));
+    assert(player.ground_dash_active);
+    int x_before_jump = player.x_fp;
+    player_simulation_input_t jump = make_zero_input(0, 1, 1, 0, 0, 0, 901);
+    jump.held.a = 1;
+    jump.pressed.a = 1;
+    run_tick(&player, jump);
+    assert(!player.ground_dash_active);
+    assert(player.air_animation == AIR_ANIMATION_JUMP);
+    assert(player.air_dash_momentum_direction == 1);
+    assert(player.x_fp == x_before_jump + 1056);
+}
+
 int main(void)
 {
     test_single_tick_then_real_release();
     test_multi_tick_same_vblank_and_stale_marker_expiry();
     test_direct_z_behavior_has_no_dpad_marker();
     test_wall_blocked_request_does_not_replay();
+    test_normal_x_shared_cursor_and_dash_jump_ownership();
+    test_normal_x_dash_end_negative_sentinel();
+    test_zero_dash_jump_restores_momentum();
     return 0;
 }

@@ -62,3 +62,23 @@ combat_hit_result_t combat_apply_hit(combat_hurtbox_t *target,
     }
     return COMBAT_HIT_ACCEPTED;
 }
+
+int combat_target_damage(const combat_hurtbox_t *target,
+                         const combat_attack_t *attack)
+{
+    if (!attack) {
+        return 0;
+    }
+    if (target && target->damage_by_weapon &&
+        attack->weapon_id < target->damage_table_count) {
+        return target->damage_by_weapon[attack->weapon_id];
+    }
+    return attack->damage;
+}
+
+combat_hit_result_t combat_apply_target_hit(combat_hurtbox_t *target,
+                                            const combat_attack_t *attack)
+{
+    return combat_apply_hit(target, attack, combat_target_damage(target,
+                                                                  attack));
+}

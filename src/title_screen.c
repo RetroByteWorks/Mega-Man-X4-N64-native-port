@@ -1,17 +1,32 @@
 #include "title_screen.h"
 
+#ifndef STAGE_SEARCHLIGHT_RECORD_ID_DIAGNOSTIC
+#define STAGE_SEARCHLIGHT_RECORD_ID_DIAGNOSTIC 0
+#endif
+
+#ifndef STAGE_GLASS_BLEND_DIAGNOSTIC
+#define STAGE_GLASS_BLEND_DIAGNOSTIC 0
+#endif
+
 #include <libdragon.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "title_animation_debugger.h"
+#include "directional_input.h"
 #include "hardware_budget_diagnostic.h"
 
 #define TITLE_SCREEN_WIDTH 320
 #define TITLE_SCREEN_HEIGHT 240
 #define TITLE_SCREEN_FONT_ID 1
 #define TITLE_COMMAND_TABLE_PATH "rom:/title/title_command_table.bin"
+
+#ifndef MMX4_STARTUP_CHARACTER
+#define MMX4_STARTUP_CHARACTER CHARACTER_NORMAL_X
+#endif
+
+static bool title_screen_debug_font_registered;
 
 #define TITLE_TABLE_HEADER_SIZE 52u
 #define TITLE_TABLE_RECORD_SIZE 24u
@@ -939,7 +954,100 @@ static void title_wait_next_vblank(uint32_t submitted_vblank)
     }
 }
 
-bool title_screen_run(uint32_t *start_ticks_out)
+static Character title_default_character(void)
+{
+    return MMX4_STARTUP_CHARACTER == CHARACTER_ZERO
+        ? CHARACTER_ZERO : CHARACTER_NORMAL_X;
+}
+
+static void title_character_select_draw(Character selected_character)
+{
+    const int box_left = selected_character == CHARACTER_NORMAL_X ? 104 : 184;
+    const int box_right = selected_character == CHARACTER_NORMAL_X ? 144 : 248;
+
+    /* The selector owns every pixel of every submitted framebuffer. This is
+     * intentional: title artwork must not survive triple-buffer rotation. */
+    rdpq_set_mode_fill(RGBA32(0, 0, 0, 255));
+    rdpq_fill_rectangle(0, 0, TITLE_SCREEN_WIDTH, TITLE_SCREEN_HEIGHT);
+    rdpq_set_mode_fill(RGBA32(255, 255, 255, 255));
+    rdpq_fill_rectangle(box_left, 112, box_right, 114);
+    rdpq_fill_rectangle(box_left, 142, box_right, 144);
+    rdpq_fill_rectangle(box_left, 112, box_left + 2, 144);
+    rdpq_fill_rectangle(box_right - 2, 112, box_right, 144);
+    rdpq_set_mode_standard();
+    rdpq_set_prim_color(RGBA32(255, 255, 255, 255));
+    rdpq_text_print(NULL, TITLE_SCREEN_FONT_ID, 104, 72, "PLAYER SELECT");
+    rdpq_text_print(NULL, TITLE_SCREEN_FONT_ID, 116, 124, "X");
+    rdpq_text_print(NULL, TITLE_SCREEN_FONT_ID, 196, 124, "ZERO");
+    rdpq_text_print(NULL, TITLE_SCREEN_FONT_ID, 76, 190, "PRESS A TO CONFIRM");
+}
+
+static void title_character_select_wait_for_release(void)
+{
+    for (;;) {
+        joypad_poll();
+        joypad_buttons_t held = joypad_get_buttons_held(JOYPAD_PORT_1);
+        joypad_inputs_t inputs = joypad_get_inputs(JOYPAD_PORT_1);
+        bool stick_released =
+            inputs.stick_x >= DIRECTIONAL_INPUT_STICK_LEFT_THRESHOLD &&
+            inputs.stick_x <= DIRECTIONAL_INPUT_STICK_RIGHT_THRESHOLD;
+        if (!held.a && !held.d_left && !held.d_right && stick_released) {
+            return;
+        }
+        title_wait_next_vblank(mmx4_display_vblank_count());
+    }
+}
+
+static void title_character_select(Character *selected_character_out)
+{
+    Character selected_character = title_default_character();
+    if (selected_character_out &&
+        (*selected_character_out == CHARACTER_NORMAL_X ||
+         *selected_character_out == CHARACTER_ZERO)) {
+        selected_character = *selected_character_out;
+    }
+
+    directional_input_state_t direction_state = { 0 };
+    joypad_poll();
+    directional_input_reset(
+        &direction_state,
+        joypad_get_buttons_held(JOYPAD_PORT_1),
+        joypad_get_inputs(JOYPAD_PORT_1).stick_x);
+
+    for (;;) {
+        joypad_poll();
+        joypad_buttons_t held = joypad_get_buttons_held(JOYPAD_PORT_1);
+        joypad_buttons_t pressed = joypad_get_buttons_pressed(JOYPAD_PORT_1);
+        joypad_buttons_t released = joypad_get_buttons_released(JOYPAD_PORT_1);
+        joypad_inputs_t inputs = joypad_get_inputs(JOYPAD_PORT_1);
+        directional_input_t direction = directional_input_update(
+            &direction_state, held, pressed, released, inputs.stick_x);
+        int direction_pressed = directional_input_pressed_direction(&direction);
+        if (direction_pressed != 0) {
+            selected_character = direction_pressed < 0
+                ? CHARACTER_NORMAL_X : CHARACTER_ZERO;
+        }
+
+        surface_t *display = display_get();
+        rdpq_attach(display, NULL);
+        title_character_select_draw(selected_character);
+        rdpq_detach_show();
+
+        if (pressed.a) {
+            title_character_select_wait_for_release();
+            if (selected_character_out) {
+                *selected_character_out = selected_character;
+            }
+            debugf("title: character selected=%s\n",
+                   selected_character == CHARACTER_ZERO ? "ZERO" : "NORMAL_X");
+            return;
+        }
+        title_wait_next_vblank(mmx4_display_vblank_count());
+    }
+}
+
+bool title_screen_run(uint32_t *start_ticks_out,
+                      Character *selected_character_out)
 {
     const uint32_t init_ticks = TICKS_READ();
     title_command_table_t table;
@@ -957,6 +1065,7 @@ bool title_screen_run(uint32_t *start_ticks_out)
 
     rdpq_text_register_font(TITLE_SCREEN_FONT_ID,
                             rdpq_font_load_builtin(FONT_BUILTIN_DEBUG_MONO));
+    title_screen_debug_font_registered = true;
     hardware_budget_diagnostic_memory_snapshot("title_resources_loaded");
     debugf("title: native command-table assets loaded in %uus\n",
            (unsigned)TICKS_TO_US(TICKS_DISTANCE(init_ticks, TICKS_READ())));
@@ -1067,6 +1176,7 @@ bool title_screen_run(uint32_t *start_ticks_out)
 #endif
     }
 
+    title_character_select(selected_character_out);
     title_diag_summary(0, phase_frame);
 
     surface_t *loading_display = display_get();
@@ -1082,7 +1192,14 @@ bool title_screen_run(uint32_t *start_ticks_out)
     rdpq_text_print(NULL, TITLE_SCREEN_FONT_ID, 8, 228, "LOADING");
     rdpq_detach_show();
     rspq_wait();
+#if STAGE_SEARCHLIGHT_RECORD_ID_DIAGNOSTIC || STAGE_GLASS_BLEND_DIAGNOSTIC
+    /* Transfer the existing title-screen registration to the isolated
+     * gameplay overlays. Do not unregister or load the builtin again:
+     * libdragon keeps the builtin buffer marked loaded after registration. */
+#else
     rdpq_text_unregister_font(TITLE_SCREEN_FONT_ID);
+    title_screen_debug_font_registered = false;
+#endif
     title_table_free(&table);
     title_free_resources(&resources);
     hardware_budget_diagnostic_memory_snapshot("title_resources_released");
@@ -1095,4 +1212,9 @@ bool title_screen_run(uint32_t *start_ticks_out)
         *start_ticks_out = start_ticks;
     }
     return true;
+}
+
+bool title_screen_debug_font_available(void)
+{
+    return title_screen_debug_font_registered;
 }

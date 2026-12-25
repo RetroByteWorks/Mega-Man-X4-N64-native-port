@@ -122,4 +122,23 @@ bool stage_objects_take_background_relocation(stage_objects_t *objects);
 combat_box_t stage_zero_saber_hitbox(int animation_index, int weapon_step,
                                      bool *active);
 
+typedef struct {
+    combat_box_t local_box;
+    uint8_t event;
+    uint8_t weapon_id;
+    uint32_t token;
+} stage_zero_saber_attack_t;
+
+bool stage_zero_saber_attack_for_step(
+    int animation_index, int weapon_step, uint32_t slash_instance,
+    stage_zero_saber_attack_t *attack);
+
+/* Build and submit one PS1-authentic ground/air-saber attack.  The caller owns
+ * slash_instance and increments it only when a new saber object/slash starts;
+ * the event value remains the PS1 per-window repeat-hit key. */
+bool stage_objects_apply_zero_saber_attack(
+    stage_objects_t *objects, stage_asset_t *stage,
+    int player_x, int player_y, bool facing_left,
+    int animation_index, int weapon_step, uint32_t slash_instance);
+
 #endif

@@ -27,7 +27,6 @@
 #define NORMAL_X_FULL_SHOOT_POSE_TICKS 35
 #define NORMAL_X_BUSTER_CHARGE_MAX_TICKS 90
 #define NORMAL_X_BUSTER_CHARGE_PARTIAL_TICKS 25
-#define NORMAL_X_WALK_SHOOT_GRACE_TICKS 30
 
 typedef enum {
     NORMAL_X_BUSTER_EFFECT_LOW,
@@ -60,8 +59,9 @@ typedef struct {
     int walk_shoot_start_step;
     int walk_shoot_loop_step;
     int walk_shoot_ticks;
-    int walk_shoot_grace_ticks;
 
+    /* The authoritative successful-shot attack timer. It is started only
+     * after a projectile has been spawned successfully. */
     int shoot_active;
     int shoot_step;
     int shoot_ticks;

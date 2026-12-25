@@ -31,6 +31,15 @@ static const uint8_t rubble_animation_frames[14] = {
     4, 5, 6, 7, 14, 15, 16, 17, 12, 13, 8, 9, 10, 11,
 };
 
+/* D_80108504's per-target weapon damage entries.  In particular, the four
+ * saber IDs remain invalid for the existing Sky Lagoon destructible cores;
+ * this is intentional PS1 target immunity, not a global saber rule. */
+static const uint8_t core_damage_by_weapon[32] = {
+    [0x00] = 3,
+    [0x09] = 15,
+    [0x12] = 8,
+};
+
 static uint32_t stage_effect_random(stage_objects_t *objects)
 {
     uint32_t value;
@@ -83,18 +92,6 @@ static void stage_objects_record_palette_write(
     core->palette_write_selector ^= 1u;
 }
 
-/* PS1 weapon IDs 0, 9, and 0x12 are the only accepted entries in
- * D_80108504 for this target.  Saber IDs 0x18..0x1B intentionally reject. */
-static int core_damage_for_weapon(uint8_t weapon_id)
-{
-    switch (weapon_id) {
-    case 0x00: return 3;
-    case 0x09: return 15;
-    case 0x12: return 8;
-    default: return 0;
-    }
-}
-
 void stage_objects_init(stage_objects_t *objects, int checkpoint)
 {
     if (!objects) {
@@ -116,6 +113,8 @@ void stage_objects_init(stage_objects_t *objects, int checkpoint)
             .local_box = core_boxes[index],
             .hp = index == 0 ? 0x50 : 0x20,
             .max_hp = index == 0 ? 0x50 : 0x20,
+            .damage_by_weapon = core_damage_by_weapon,
+            .damage_table_count = sizeof(core_damage_by_weapon),
         };
         core->health_bar_max = 100;
         core->health_bar_fill = 100;
@@ -161,7 +160,7 @@ bool stage_objects_apply_attack(stage_objects_t *objects,
         if (core->state != STAGE_CORE_INTACT) {
             continue;
         }
-        damage = core_damage_for_weapon(attack->weapon_id);
+        damage = combat_target_damage(&core->hurtbox, attack);
         if (damage == 0 || !combat_attack_intersects(attack, &core->hurtbox)) {
             continue;
         }
@@ -169,7 +168,7 @@ bool stage_objects_apply_attack(stage_objects_t *objects,
         int hp_before = core->hurtbox.hp;
         int state_before = core->state;
 #endif
-        result = combat_apply_hit(&core->hurtbox, attack, damage);
+        result = combat_apply_target_hit(&core->hurtbox, attack);
         if (result == COMBAT_HIT_NONE || result == COMBAT_HIT_REJECTED) {
             continue;
         }
@@ -195,7 +194,9 @@ bool stage_objects_apply_attack(stage_objects_t *objects,
             core->hurtbox.hp, state_before, core->state,
             core->destruction_timer);
 #endif
-        return attack->consumes_on_hit;
+        if (attack->consumes_on_hit) {
+            return true;
+        }
     }
     return false;
 }
@@ -352,9 +353,10 @@ bool stage_objects_take_background_relocation(stage_objects_t *objects)
     return true;
 }
 
-/* Indices 1..16 are the first three PS1 saber weapon animation groups used by
- * the current runtime.  The weapon frame event is the active combat gate. */
-static const combat_box_t zero_saber_boxes[17] = {
+/* The PS1 saber weapon animations use the event byte, not the sequential
+ * runtime step, as their combat key.  This preserves inactive startup/settle
+ * frames in 0x71, 0x72, 0x73, and 0x74. */
+static const combat_box_t zero_saber_boxes[33] = {
     { 0, 0, 0, 0 },
     { -23, -43, 0x1F, 0x1F }, { -57, -43, 0x33, 0x36 },
     { -60, -39, 0x28, 0x3A }, { -59, -16, 0x26, 0x24 },
@@ -364,22 +366,89 @@ static const combat_box_t zero_saber_boxes[17] = {
     { -13, -41, 0x2C, 0x1D }, { -81, -44, 0x5B, 0x3E },
     { -83, -44, 0x4B, 0x4E }, { -83, -34, 0x4C, 0x44 },
     { -83, -8, 0x4C, 0x29 }, { -50, 6, 0x28, 0x1B },
+    { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 },
+    { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 },
+    /* PS1 weapon_24_zero_saber.c events 25-32: jump/fall slash. */
+    { -44, -32, 0x2B, 0x26 }, { -64, -30, 0x4E, 0x34 },
+    { -74, -26, 0x6A, 0x3E }, { 8, -14, 0x18, 0x22 },
+    { -44, -36, 0x2B, 0x26 }, { -64, -34, 0x4E, 0x34 },
+    { -74, -30, 0x6A, 0x3E }, { 8, -18, 0x18, 0x22 },
 };
+
+static const uint8_t zero_saber_events[5][13] = {
+    { 1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 6, 7, 8, 9, 10, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 0, 11, 12, 13, 14, 15, 16, 0, 0, 0, 0, 0 },
+    { 0, 0, 25, 26, 27, 28, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 0, 29, 30, 31, 32, 0, 0, 0, 0, 0, 0, 0 },
+};
+
+bool stage_zero_saber_attack_for_step(
+    int animation_index, int weapon_step, uint32_t slash_instance,
+    stage_zero_saber_attack_t *attack)
+{
+    uint8_t saber_event;
+
+    if (animation_index < 0 || animation_index >= 5 || weapon_step < 0 ||
+        weapon_step >= 13) {
+        return false;
+    }
+    saber_event = zero_saber_events[animation_index][weapon_step];
+    if (saber_event == 0) {
+        return false;
+    }
+    if (!attack) {
+        return true;
+    }
+    attack->local_box = zero_saber_boxes[saber_event];
+    attack->event = saber_event;
+    attack->weapon_id = (uint8_t)(0x18 + animation_index);
+    /* PS1 IDs 0x18/0x19 use combo+1 for the hit window; IDs 0x1A and above
+     * use the event byte.  The high portion is the independent slash
+     * instance, preventing a later slash from reusing a prior target token. */
+    attack->token = (slash_instance << 8) |
+        (animation_index < 2 ? (uint8_t)(animation_index + 1) : saber_event);
+    return true;
+}
 
 combat_box_t stage_zero_saber_hitbox(int animation_index, int weapon_step,
                                      bool *active)
 {
-    /* 0x70: events 1..5; 0x71: events 6..10; 0x72: events 11..16. */
-    int event = 0;
-    if (animation_index == 0 && weapon_step >= 0 && weapon_step < 5) {
-        event = weapon_step + 1;
-    } else if (animation_index == 1 && weapon_step >= 0 && weapon_step < 5) {
-        event = weapon_step + 6;
-    } else if (animation_index == 2 && weapon_step >= 0 && weapon_step < 6) {
-        event = weapon_step + 11;
+    combat_box_t box = { 0, 0, 0, 0 };
+    stage_zero_saber_attack_t attack;
+    bool is_active = stage_zero_saber_attack_for_step(
+        animation_index, weapon_step, 0, &attack);
+    if (is_active) {
+        box = attack.local_box;
     }
     if (active) {
-        *active = event != 0;
+        *active = is_active;
     }
-    return event != 0 ? zero_saber_boxes[event] : zero_saber_boxes[0];
+    return box;
+}
+
+bool stage_objects_apply_zero_saber_attack(
+    stage_objects_t *objects, stage_asset_t *stage,
+    int player_x, int player_y, bool facing_left,
+    int animation_index, int weapon_step, uint32_t slash_instance)
+{
+    stage_zero_saber_attack_t saber;
+    combat_attack_t attack;
+
+    if (!stage_zero_saber_attack_for_step(
+            animation_index, weapon_step, slash_instance,
+            &saber)) {
+        return false;
+    }
+    attack = (combat_attack_t){
+        .x = player_x,
+        .y = player_y,
+        .local_box = saber.local_box,
+        .facing_left = facing_left,
+        .token = saber.token,
+        .weapon_id = saber.weapon_id,
+        .damage = 0,
+        .consumes_on_hit = false,
+    };
+    return stage_objects_apply_attack(objects, stage, &attack);
 }

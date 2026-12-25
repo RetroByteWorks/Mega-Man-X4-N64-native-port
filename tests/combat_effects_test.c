@@ -113,6 +113,7 @@ static void test_destruction_event_is_world_space_and_bounded(void)
         assert(stage_objects_apply_attack(&objects, &stage, &attack));
     }
     assert(objects.cores[1].state == STAGE_CORE_DESTROYED);
+    stage_objects_simulation_tick(&objects);
     stage_objects_update(&objects, &stage);
     assert(stage_objects_pop_visual_event(&objects, &event));
     assert(event.type == STAGE_VISUAL_EVENT_EXPLOSION);
@@ -146,6 +147,7 @@ static void test_consecutive_core_destruction_events(void)
             assert(stage_objects_apply_attack(&objects, &stage, &attack));
         }
     }
+    stage_objects_simulation_tick(&objects);
     stage_objects_update(&objects, &stage);
     while (stage_objects_pop_visual_event(&objects, &event)) {
         int core_index = event_count;

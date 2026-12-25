@@ -1216,6 +1216,32 @@ static bool stage_renderer_visible_phase_bounds(
     return true;
 }
 
+/* The cached terrain list is already sorted by descending ordering lane.  A
+ * binary search gives the first candidate at or below a lane without adding a
+ * second terrain traversal or a per-tile callback. */
+static uint32_t stage_renderer_ordering_lane_boundary(
+    const stage_renderer_t *renderer, bool indexed_visibility,
+    uint32_t iteration_start, uint32_t iteration_end, uint8_t ordering_lane)
+{
+    uint32_t low = iteration_start;
+    uint32_t high = iteration_end;
+
+    while (low < high) {
+        uint32_t middle = low + (high - low) / 2u;
+        uint32_t index = indexed_visibility
+            ? renderer->visible_candidates[middle] : middle;
+        if (index >= renderer->cached_tile_count) {
+            return iteration_end;
+        }
+        if (renderer->cached_tiles[index].ordering_lane <= ordering_lane) {
+            high = middle;
+        } else {
+            low = middle + 1u;
+        }
+    }
+    return low;
+}
+
 typedef struct {
     uint32_t visible_tiles;
     uint32_t semitransparent_tiles;
@@ -1314,6 +1340,10 @@ static void stage_renderer_profile_report(stage_renderer_t *renderer)
     if (frames == 0) {
         return;
     }
+#if STAGE_GLASS_BLEND_DIAGNOSTIC
+    debugf("glass blend diagnostic: benchmark_variant=%s\n",
+           stage_renderer_glass_blend_variant_name(renderer));
+#endif
 #if STAGE_RENDERER_FRAME_PROFILING_LOG
     debugf("stage profile: mode=%s mode_id=%u frames=%u "
            "avg_frame_processing_us=%u "
@@ -1858,12 +1888,19 @@ static void stage_rebind_ci4_palette(
  * primitive semitransparency.  The stage's PS1 tpage mode is abr=1, which is
  * the additive blender.  Keep indexed transparency active in both states:
  * palette index zero must still fail alpha compare. */
-static void stage_set_indexed_blend_state(bool additive)
+static void stage_set_indexed_blend_state(bool additive, bool half_strength)
 {
     rdpq_set_mode_standard();
     rdpq_mode_tlut(TLUT_RGBA16);
     rdpq_mode_alphacompare(1);
     if (additive) {
+        if (half_strength) {
+            rdpq_set_env_color(RGBA32(128, 128, 128, 255));
+            rdpq_mode_combiner(RDPQ_COMBINER1(
+                (TEX0, 0, ENV, 0), (0, 0, 0, TEX0)));
+        } else {
+            rdpq_mode_combiner(RDPQ_COMBINER_TEX);
+        }
         rdpq_mode_blender(RDPQ_BLENDER_ADDITIVE);
     }
 }
@@ -2722,7 +2759,8 @@ static uint32_t draw_stage_tiles(stage_renderer_t *renderer,
             }
         }
         if (tile->semitransparent != additive_blender_enabled) {
-            stage_set_indexed_blend_state(tile->semitransparent);
+            stage_set_indexed_blend_state(
+                tile->semitransparent, renderer->glass_blend_half_strength);
             additive_blender_enabled = tile->semitransparent;
         }
         rdpq_texture_rectangle(TILE0, screen_x, screen_y,
@@ -2732,7 +2770,7 @@ static uint32_t draw_stage_tiles(stage_renderer_t *renderer,
         tiles_drawn++;
     }
     if (additive_blender_enabled) {
-        stage_set_indexed_blend_state(false);
+        stage_set_indexed_blend_state(false, false);
     }
 #if STAGE_RUNTIME_DIAGNOSTICS
     stats->pass_us = TICKS_TO_US(TICKS_DISTANCE(pass_start, TICKS_READ()));
@@ -3380,6 +3418,18 @@ bool stage_renderer_init(stage_renderer_t *renderer,
         return false;
     }
     memset(renderer, 0, sizeof(*renderer));
+    /* Keep the verified glass source scale active even when the diagnostic
+     * swatch/controller overlay is compiled out. */
+    renderer->glass_blend_half_strength =
+        STAGE_GLASS_BLEND_HALF_STRENGTH != 0;
+#if STAGE_GLASS_BLEND_DIAGNOSTIC
+    /* Preserve the older diagnostic-only initial selector for existing
+     * overlay builds; the independent baseline flag above is authoritative
+     * for normal gameplay builds. */
+    if (STAGE_GLASS_BLEND_DIAGNOSTIC_INITIAL_HALF != 0) {
+        renderer->glass_blend_half_strength = true;
+    }
+#endif
     renderer->asset = asset;
     for (uint32_t layer = 0; layer < STAGE_LAYER_TRANSFORM_LAYER_COUNT;
          layer++) {
@@ -3881,7 +3931,10 @@ __attribute__((unused))
 #endif
 static void stage_renderer_draw_internal(stage_renderer_t *renderer,
                                          stage_render_phase_t phase,
-                                         uint32_t frame_duration_us)
+                                         uint32_t frame_duration_us,
+                                         stage_renderer_lane_boundary_callback_t
+                                             lane_boundary_callback,
+                                         void *lane_boundary_context)
 {
 #if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
     stage_integrity_check_plain(renderer, STAGE_RENDERER_INTEGRITY_CHECK_DRAW_BEFORE);
@@ -3900,6 +3953,14 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
 #if !STAGE_RUNTIME_DIAGNOSTICS || \
     !(STAGE_CHUNK_CACHE_EXPERIMENTAL && STAGE_SUBSTAGE == 0)
     (void)frame_duration_us;
+#endif
+
+#if STAGE_CHUNK_CACHE_EXPERIMENTAL && STAGE_SUBSTAGE == 0
+    /* Lane-boundary searchlight insertion is scoped to the existing ordered
+     * static traversal.  The experimental chunk compositor has a different
+     * submission path and does not opt into this callback. */
+    (void)lane_boundary_callback;
+    (void)lane_boundary_context;
 #endif
 
 #if !(STAGE_CHUNK_CACHE_EXPERIMENTAL && STAGE_SUBSTAGE == 0)
@@ -3922,6 +3983,7 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
     const bool submit_static_submissions = true;
     const bool prepare_static = true;
 #endif
+
 #if STAGE_RENDERER_FRAME_PROFILING
     uint32_t draw_start = TICKS_READ();
     uint32_t candidate_rebuild_us_before =
@@ -3991,14 +4053,45 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
         iteration_end = iteration_count;
     }
 
+    uint8_t lane_boundary_lanes[2] = { 10u, 9u };
+    uint32_t lane_boundary_iterations[2] = { 0u, 0u };
+    uint32_t lane_boundary_count = 0;
+    uint32_t lane_boundary_cursor = 0;
+    if (lane_boundary_callback && submit_static_submissions && prepare_static &&
+        phase == STAGE_RENDER_PHASE_PRE_PLAYER) {
+        lane_boundary_iterations[0] = iteration_start;
+        lane_boundary_iterations[1] =
+            stage_renderer_ordering_lane_boundary(
+                renderer, indexed_visibility, iteration_start, iteration_end,
+                lane_boundary_lanes[1]);
+        lane_boundary_count = 2;
+    }
+
     if (submit_static_submissions) {
         rdpq_set_mode_standard();
         rdpq_mode_tlut(TLUT_RGBA16);
         rdpq_mode_alphacompare(1);
     }
 
+    while (lane_boundary_cursor < lane_boundary_count &&
+           lane_boundary_iterations[lane_boundary_cursor] == iteration_start) {
+        lane_boundary_callback(lane_boundary_lanes[lane_boundary_cursor],
+                               lane_boundary_context);
+        lane_boundary_cursor++;
+    }
+
     for (uint32_t iteration = iteration_start;
          prepare_static && iteration < iteration_end; iteration++) {
+        if (lane_boundary_cursor < lane_boundary_count &&
+            lane_boundary_iterations[lane_boundary_cursor] == iteration) {
+#if STAGE_RECTANGLE_MERGING
+            stage_flush_pending_rectangle(
+                &pending_rectangle, &static_stats, submit_static_submissions);
+#endif
+            lane_boundary_callback(lane_boundary_lanes[lane_boundary_cursor],
+                                   lane_boundary_context);
+            lane_boundary_cursor++;
+        }
         uint32_t index = indexed_visibility
             ? renderer->visible_candidates[iteration] : iteration;
         const stage_tile_metadata_t *tile = &renderer->cached_tiles[index];
@@ -4352,7 +4445,9 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
         }
         if (tile->semitransparent != additive_blender_enabled) {
             if (submit_static_submissions) {
-                stage_set_indexed_blend_state(tile->semitransparent);
+                stage_set_indexed_blend_state(
+                    tile->semitransparent,
+                    renderer->glass_blend_half_strength);
             }
             additive_blender_enabled = tile->semitransparent;
         }
@@ -4384,13 +4479,24 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
 #endif
     }
 
+    while (lane_boundary_cursor < lane_boundary_count &&
+           lane_boundary_iterations[lane_boundary_cursor] == iteration_end) {
+#if STAGE_RECTANGLE_MERGING
+        stage_flush_pending_rectangle(
+            &pending_rectangle, &static_stats, submit_static_submissions);
+#endif
+        lane_boundary_callback(lane_boundary_lanes[lane_boundary_cursor],
+                               lane_boundary_context);
+        lane_boundary_cursor++;
+    }
+
 #if STAGE_RECTANGLE_MERGING
     stage_flush_pending_rectangle(
         &pending_rectangle, &static_stats, submit_static_submissions);
 #endif
 
     if (additive_blender_enabled && submit_static_submissions) {
-        stage_set_indexed_blend_state(false);
+        stage_set_indexed_blend_state(false, false);
     }
 
  #if STAGE_RENDERER_FRAME_PROFILING
@@ -4635,7 +4741,7 @@ typedef struct {
 static void stage_glass_span_rdp_reset(
     stage_glass_span_rdp_state_t *state)
 {
-    stage_set_indexed_blend_state(false);
+    stage_set_indexed_blend_state(false, false);
     state->last_palette_bank = -1;
     state->resident_page = 0;
     state->resident_u = 0;
@@ -4999,17 +5105,26 @@ static void stage_renderer_draw_phase_span_cpu_diagnostic(
 void stage_renderer_draw_phase(stage_renderer_t *renderer,
                                stage_render_phase_t phase)
 {
+    stage_renderer_draw_phase_with_lane_boundaries(
+        renderer, phase, NULL, NULL);
+}
+
+void stage_renderer_draw_phase_with_lane_boundaries(
+    stage_renderer_t *renderer, stage_render_phase_t phase,
+    stage_renderer_lane_boundary_callback_t callback, void *context)
+{
 #if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
-    if (renderer && renderer->dynamic_effect_tile_count != 0) {
+    if (callback || (renderer && renderer->dynamic_effect_tile_count != 0)) {
         /* The span diagnostic owns a static metadata walk.  Once a mutable
          * effect exists, use the normal indexed path so overridden static
-         * tiles and their fixed replacement entries are both honored. */
-        stage_renderer_draw_internal(renderer, phase, 0);
+         * tiles and their fixed replacement entries are both honored.  Lane
+         * hooks likewise require the normal ordered traversal. */
+        stage_renderer_draw_internal(renderer, phase, 0, callback, context);
     } else {
         stage_renderer_draw_phase_span_cpu_diagnostic(renderer, phase);
     }
 #else
-    stage_renderer_draw_internal(renderer, phase, 0);
+    stage_renderer_draw_internal(renderer, phase, 0, callback, context);
 #endif
 }
 
@@ -5127,15 +5242,26 @@ void stage_renderer_draw_phase_diagnostic(stage_renderer_t *renderer,
                                           stage_render_phase_t phase,
                                           uint32_t frame_duration_us)
 {
+    stage_renderer_draw_phase_diagnostic_with_lane_boundaries(
+        renderer, phase, frame_duration_us, NULL, NULL);
+}
+
+void stage_renderer_draw_phase_diagnostic_with_lane_boundaries(
+    stage_renderer_t *renderer, stage_render_phase_t phase,
+    uint32_t frame_duration_us,
+    stage_renderer_lane_boundary_callback_t callback, void *context)
+{
 #if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
-    if (renderer && renderer->dynamic_effect_tile_count != 0) {
-        stage_renderer_draw_internal(renderer, phase, frame_duration_us);
+    if (callback || (renderer && renderer->dynamic_effect_tile_count != 0)) {
+        stage_renderer_draw_internal(
+            renderer, phase, frame_duration_us, callback, context);
     } else {
         (void)frame_duration_us;
         stage_renderer_draw_phase_span_cpu_diagnostic(renderer, phase);
     }
 #else
-    stage_renderer_draw_internal(renderer, phase, frame_duration_us);
+    stage_renderer_draw_internal(
+        renderer, phase, frame_duration_us, callback, context);
 #endif
 }
 
@@ -5148,6 +5274,28 @@ void stage_renderer_draw_diagnostic(stage_renderer_t *renderer,
         renderer, STAGE_RENDER_PHASE_POST_PLAYER, frame_duration_us);
 }
 #endif
+
+void stage_renderer_set_glass_blend_half_strength(stage_renderer_t *renderer,
+                                                   bool half_strength)
+{
+    if (!renderer) {
+        return;
+    }
+    renderer->glass_blend_half_strength = half_strength;
+}
+
+bool stage_renderer_get_glass_blend_half_strength(
+    const stage_renderer_t *renderer)
+{
+    return renderer && renderer->glass_blend_half_strength;
+}
+
+const char *stage_renderer_glass_blend_variant_name(
+    const stage_renderer_t *renderer)
+{
+    return stage_renderer_get_glass_blend_half_strength(renderer)
+        ? "half-strength-additive" : "full-strength-additive";
+}
 
 void stage_renderer_shutdown(stage_renderer_t *renderer)
 {

@@ -126,10 +126,21 @@ void render_queue_flush(render_queue_t *queue,
                         render_queue_emit_fn emit,
                         void *context);
 
+/* Emits a bounded half-open item span in the queue's selected order. The
+ * queue remains intact; overflow reporting is reserved for render_queue_flush. */
+void render_queue_flush_span(render_queue_t *queue,
+                             uint16_t start,
+                             uint16_t end,
+                             render_queue_emit_fn emit,
+                             void *context);
+
 void render_queue_report_overflow(const render_queue_t *queue);
 
 uint16_t render_queue_count(const render_queue_t *queue);
 uint32_t render_queue_overflow_count(const render_queue_t *queue);
 bool render_queue_has_overflowed(const render_queue_t *queue);
+
+/* Returns the most recently submitted item without changing queue ownership. */
+const render_queue_item_t *render_queue_last_item(const render_queue_t *queue);
 
 #endif

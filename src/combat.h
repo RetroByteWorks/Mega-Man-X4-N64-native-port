@@ -30,6 +30,11 @@ typedef struct {
     combat_box_t local_box;
     int hp;
     int max_hp;
+    /* PS1 collision tables are owned by each target.  The entry at the
+     * weapon ID is the damage dealt to this target; an absent table falls
+     * back to combat_attack_t.damage for simple synthetic/future targets. */
+    const uint8_t *damage_by_weapon;
+    uint8_t damage_table_count;
     uint32_t last_hit_token;
     bool has_last_hit_token;
 } combat_hurtbox_t;
@@ -53,5 +58,10 @@ bool combat_attack_intersects(const combat_attack_t *attack,
 combat_hit_result_t combat_apply_hit(combat_hurtbox_t *target,
                                      const combat_attack_t *attack,
                                      int damage);
+
+int combat_target_damage(const combat_hurtbox_t *target,
+                         const combat_attack_t *attack);
+combat_hit_result_t combat_apply_target_hit(combat_hurtbox_t *target,
+                                            const combat_attack_t *attack);
 
 #endif

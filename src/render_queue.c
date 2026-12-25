@@ -176,9 +176,11 @@ bool render_queue_submit_cropped_sprite(render_queue_t *queue,
     return render_queue_submit(queue, order, &command);
 }
 
-void render_queue_flush(render_queue_t *queue,
-                        render_queue_emit_fn emit,
-                        void *context)
+void render_queue_flush_span(render_queue_t *queue,
+                             uint16_t start,
+                             uint16_t end,
+                             render_queue_emit_fn emit,
+                             void *context)
 {
     render_queue_item_t *ordered[RENDER_QUEUE_MAX_ITEMS];
     uint16_t count;
@@ -187,9 +189,19 @@ void render_queue_flush(render_queue_t *queue,
         return;
     }
 
-    count = queue->item_count;
+    if (start > queue->item_count) {
+        start = queue->item_count;
+    }
+    if (end > queue->item_count) {
+        end = queue->item_count;
+    }
+    if (end < start) {
+        end = start;
+    }
+
+    count = (uint16_t)(end - start);
     for (uint16_t i = 0; i < count; i++) {
-        ordered[i] = &queue->items[i];
+        ordered[i] = &queue->items[start + i];
     }
 
     /* Stable insertion sort keeps submission order for equal keys. */
@@ -213,6 +225,17 @@ void render_queue_flush(render_queue_t *queue,
         }
     }
 
+}
+
+void render_queue_flush(render_queue_t *queue,
+                        render_queue_emit_fn emit,
+                        void *context)
+{
+    if (!queue) {
+        return;
+    }
+
+    render_queue_flush_span(queue, 0, queue->item_count, emit, context);
     render_queue_report_overflow(queue);
 }
 
@@ -237,4 +260,12 @@ uint32_t render_queue_overflow_count(const render_queue_t *queue)
 bool render_queue_has_overflowed(const render_queue_t *queue)
 {
     return queue ? queue->overflowed : false;
+}
+
+const render_queue_item_t *render_queue_last_item(const render_queue_t *queue)
+{
+    if (!queue || queue->item_count == 0) {
+        return NULL;
+    }
+    return &queue->items[queue->item_count - 1u];
 }

@@ -25,6 +25,7 @@
 #include "player_simulation.h"
 #include "player_simulation_scheduler.h"
 #include "normal_x_shooting.h"
+#include "normal_x_presentation.h"
 #include "directional_input.h"
 #include "wall_animation_runtime.h"
 
@@ -81,6 +82,21 @@ static void stage_configure_st00_visual_layers(stage_renderer_config_t *config)
     stage_layer_transform_identity(&config->layer_transforms[2]);
     config->layer_transforms[2].x_scale_fp =
         STAGE_LAYER_TRANSFORM_FIXED_ONE / 2;
+}
+
+/*
+ * The PS1 puts the three searchlight lanes at OT slots 10, 9, and 3.  The
+ * terrain renderer owns the single ordered traversal, so it calls back only
+ * at the two pre-player lane boundaries.  The post-player slot-3 lane is
+ * submitted explicitly after that phase.  No searchlight state is changed by
+ * the callback; it is only a submission boundary adapter.
+ */
+static void stage_draw_st00_searchlight_lane(uint8_t ordering_lane,
+                                             void *context)
+{
+    stage_searchlight_draw_lane(
+        (const stage_searchlight_t *)context,
+        (stage_searchlight_ordering_lane_t)ordering_lane);
 }
 #endif
 
@@ -225,7 +241,6 @@ static const char *stage_camera_diagnostic_deadband_label(int status)
 #define NORMAL_X_WALK_SHOOT_FRAME_COUNT 16
 #define NORMAL_X_WALK_SHOOT_START_STEP_COUNT 3
 #define NORMAL_X_WALK_SHOOT_LOOP_STEP_COUNT 14
-#define NORMAL_X_WALK_SHOOT_GRACE_VBLANKS 30
 #define NORMAL_X_WALK_SHEET_WIDTH 214
 #define NORMAL_X_WALK_SHEET_HEIGHT 218
 #define NORMAL_X_WALK_CANVAS_SIZE 60
@@ -762,12 +777,55 @@ static const int dash_start_frames[] = { 0, 1, 1 };
 static const int dash_start_durations[] = { 2, 1, 1 };
 static const int dash_loop_frames[] = { 2, 4, 3 };
 static const int dash_loop_durations[] = { 1, 1, 1 };
+/* Direct dash atlas indices for the shared PS1 0x10/0x80 cursor. */
+static const int normal_x_dash_shared_frame_indices[] = {
+    0, 1, 1, 2, 2, 3, 4, 3, 2, 4, 3,
+};
 // PS1 animation 0x11 dash-end frames 77,79,81,83.
 static const int dash_end_frames[] = { 5, 6, 7, 8 };
 static const int dash_end_durations[] = { 3, 2, 7, 5 };
 #define DASH_START_LEN ((int)(sizeof(dash_start_frames) / sizeof(dash_start_frames[0])))
 #define DASH_LOOP_LEN ((int)(sizeof(dash_loop_frames) / sizeof(dash_loop_frames[0])))
 #define DASH_END_LEN ((int)(sizeof(dash_end_frames) / sizeof(dash_end_frames[0])))
+
+/* Normal X attack variants from the approved PS1-frame candidate manifest.
+ * These are full PNG canvases; transparent padding is retained and the
+ * player-relative origins below are derived from the approved 48x49 review
+ * box. They are provisional artwork origins, not claims of exact PS1 origin
+ * metadata. */
+static const int normal_x_attack_source_frame_ids[] = {
+    2, 4, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54,
+    68, 70, 72, 74, 76, 78, 80, 82, 84,
+};
+static const int normal_x_attack_frame_widths[] = {
+    56, 46, 48, 55, 56, 43, 47, 55, 56, 52, 54, 52, 53,
+    50, 58, 62, 76, 62, 50, 45, 56, 52,
+};
+static const int normal_x_attack_frame_heights[] = {
+    48, 48, 48, 64, 64, 64, 72, 64, 64, 55, 64, 48, 48,
+    48, 48, 32, 44, 32, 48, 48, 48, 48,
+};
+static const int normal_x_attack_frame_origins_x[] = {
+    22, 22, 31, 28, 30, 20, 25, 32, 29, 29, 29, 34, 34,
+    21, 23, 26, 25, 26, 25, 23, 30, 24,
+};
+static const int normal_x_attack_frame_origins_y[] = {
+    50, 50, 47, 49, 52, 52, 50, 48, 51, 52, 49, 49, 49,
+    48, 45, 44, 44, 44, 48, 48, 50, 51,
+};
+#define NORMAL_X_ATTACK_FRAME_COUNT \
+    ((int)(sizeof(normal_x_attack_source_frame_ids) / \
+           sizeof(normal_x_attack_source_frame_ids[0])))
+
+static int normal_x_attack_source_frame_index(int source_frame_id)
+{
+    for (int index = 0; index < NORMAL_X_ATTACK_FRAME_COUNT; index++) {
+        if (normal_x_attack_source_frame_ids[index] == source_frame_id) {
+            return index;
+        }
+    }
+    return -1;
+}
 
 static const int walk_frame_sequence[WALK_ANIMATION_STEP_COUNT] = {
     0, 1, 2, 3, 4, 5, 6, 7,
@@ -963,7 +1021,7 @@ static void zero_animation_sequence(int animation_id, const int **frames,
     }
 }
 
-#define ZERO_SABER_ANIMATION_COUNT 3
+#define ZERO_SABER_ANIMATION_COUNT 5
 #define ZERO_SABER_MAX_PLAYER_STEPS 19
 #define ZERO_SABER_MAX_WEAPON_STEPS 13
 #define ZERO_SABER_CANVAS_WIDTH 256
@@ -973,16 +1031,19 @@ static void zero_animation_sequence(int animation_id, const int **frames,
 #define ZERO_SABER_BASE_CANVAS_ORIGIN_X 24
 
 static const int zero_saber_animation_ids[ZERO_SABER_ANIMATION_COUNT] = {
-    0x58, 0x59, 0x5A,
+    0x58, 0x59, 0x5A, 0x5B, 0x5C,
 };
 static const int zero_saber_player_step_counts[ZERO_SABER_ANIMATION_COUNT] = {
-    18, 17, 19,
+    18, 17, 19, 10, 10,
 };
 static const int zero_saber_weapon_animation_ids[ZERO_SABER_ANIMATION_COUNT] = {
-    0x70, 0x71, 0x72,
+    0x70, 0x71, 0x72, 0x73, 0x74,
 };
 static const int zero_saber_weapon_step_counts[ZERO_SABER_ANIMATION_COUNT] = {
-    10, 12, 13,
+    10, 12, 13, 9, 9,
+};
+static const int zero_saber_player_canvas_heights[ZERO_SABER_ANIMATION_COUNT] = {
+    96, 96, 96, 128, 128,
 };
 
 // PL01 D_8011A898, D_8011A8E0, and D_8011A924.
@@ -1007,6 +1068,18 @@ static const uint8_t zero_saber_5a_events[19] = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x40, 0x40,
     0x40, 0x40, 0x40,
 };
+static const int zero_saber_5b_durations[10] = {
+    1, 1, 1, 1, 1, 1, 1, 2, 4, 96,
+};
+static const uint8_t zero_saber_5b_events[10] = {
+    0x80, 1, 2, 3, 4, 5, 6, 7, 72, 73,
+};
+static const int zero_saber_5c_durations[10] = {
+    1, 1, 1, 1, 1, 1, 1, 2, 4, 96,
+};
+static const uint8_t zero_saber_5c_events[10] = {
+    0x80, 1, 2, 3, 4, 5, 6, 7, 72, 73,
+};
 static const int zero_saber_weapon_70_durations[10] = {
     1, 1, 1, 1, 2, 2, 2, 3, 4, 96,
 };
@@ -1016,13 +1089,21 @@ static const int zero_saber_weapon_71_durations[12] = {
 static const int zero_saber_weapon_72_durations[13] = {
     1, 1, 1, 1, 2, 1, 1, 1, 2, 2, 3, 4, 96,
 };
+static const int zero_saber_weapon_73_durations[9] = {
+    1, 1, 1, 1, 1, 1, 1, 2, 96,
+};
+static const int zero_saber_weapon_74_durations[9] = {
+    1, 1, 1, 1, 1, 1, 1, 2, 96,
+};
 
 static void zero_saber_player_timing(int animation_index, const int **durations,
                                      const uint8_t **events, int *count) {
     switch (animation_index) {
         case 0: *durations = zero_saber_58_durations; *events = zero_saber_58_events; *count = 18; break;
         case 1: *durations = zero_saber_59_durations; *events = zero_saber_59_events; *count = 17; break;
-        default: *durations = zero_saber_5a_durations; *events = zero_saber_5a_events; *count = 19; break;
+        case 2: *durations = zero_saber_5a_durations; *events = zero_saber_5a_events; *count = 19; break;
+        case 3: *durations = zero_saber_5b_durations; *events = zero_saber_5b_events; *count = 10; break;
+        default: *durations = zero_saber_5c_durations; *events = zero_saber_5c_events; *count = 10; break;
     }
 }
 
@@ -1031,7 +1112,9 @@ static void zero_saber_weapon_timing(int animation_index, const int **durations,
     switch (animation_index) {
         case 0: *durations = zero_saber_weapon_70_durations; *count = 10; break;
         case 1: *durations = zero_saber_weapon_71_durations; *count = 12; break;
-        default: *durations = zero_saber_weapon_72_durations; *count = 13; break;
+        case 2: *durations = zero_saber_weapon_72_durations; *count = 13; break;
+        case 3: *durations = zero_saber_weapon_73_durations; *count = 9; break;
+        default: *durations = zero_saber_weapon_74_durations; *count = 9; break;
     }
 }
 
@@ -1676,7 +1759,9 @@ int main(void) {
      * and gameplay asset loading. The title state owns and releases its two
      * temporary sprites before this block begins. */
     uint32_t title_start_ticks = 0;
-    bool title_screen_completed = title_screen_run(&title_start_ticks);
+    Character selected_character = (Character)MMX4_STARTUP_CHARACTER;
+    bool title_screen_completed = title_screen_run(&title_start_ticks,
+                                                   &selected_character);
     if (title_screen_completed) {
         debugf("title: Start -> Sky Lagoon intro initialization\n");
     } else {
@@ -1684,7 +1769,6 @@ int main(void) {
     }
 
     uint32_t gameplay_init_start_ticks = TICKS_READ();
-    Character selected_character = (Character)MMX4_STARTUP_CHARACTER;
     startup_profile_phase_t stage_load_phase;
     startup_profile_phase_t stage_renderer_phase;
     startup_profile_phase_t normal_x_phase;
@@ -1720,7 +1804,7 @@ int main(void) {
     stage_renderer_t st00_renderer;
 #endif
 #if STAGE_SUBSTAGE == 0
-    stage_searchlight_t st00_searchlight;
+    stage_searchlight_t st00_searchlight = { 0 };
     stage_palette_animator_t st00_palette_animator;
     bool st00_palette_animator_ready = false;
 #endif
@@ -1808,6 +1892,9 @@ int main(void) {
     ] = { 0 };
     int normal_x_walk_shoot_loaded_count = 0;
     int normal_x_walk_shoot_available = 0;
+    sprite_t *normal_x_attack_frames[NORMAL_X_ATTACK_FRAME_COUNT] = { 0 };
+    int normal_x_attack_loaded_count = 0;
+    int normal_x_attack_available = 0;
     sprite_t *idle_master = NULL;
     int idle_loaded_count = 0;
     sprite_t *jump_fall_master = NULL;
@@ -1880,6 +1967,28 @@ int main(void) {
         normal_x_walk_shoot_available =
             normal_x_walk_shoot_loaded_count ==
                 NORMAL_X_WALK_SHOOT_FRAME_COUNT;
+
+        /* The attack variants use the complete approved PNG canvases. Their
+         * transparent padding is intentionally retained; the manifest-derived
+         * provisional origins below are applied at draw time. */
+        for (int i = 0; i < NORMAL_X_ATTACK_FRAME_COUNT; i++) {
+            char path[80];
+            snprintf(path, sizeof(path),
+                     "rom:/X/Normal X/attack_variants/frame_%03d.sprite",
+                     normal_x_attack_source_frame_ids[i]);
+            normal_x_attack_frames[i] = sprite_load(path);
+            if (!normal_x_attack_frames[i] ||
+                normal_x_attack_frames[i]->width !=
+                    normal_x_attack_frame_widths[i] ||
+                normal_x_attack_frames[i]->height !=
+                    normal_x_attack_frame_heights[i]) {
+                sprite_free_and_clear(&normal_x_attack_frames[i]);
+            } else {
+                normal_x_attack_loaded_count++;
+            }
+        }
+        normal_x_attack_available = normal_x_attack_loaded_count ==
+            NORMAL_X_ATTACK_FRAME_COUNT;
 
         idle_master = sprite_load("rom:/X/idle/idle-sheet.sprite");
         idle_loaded_count = idle_master ? IDLE_FRAME_COUNT : 0;
@@ -2045,7 +2154,6 @@ int main(void) {
             }
         }
     }
-
     startup_profile_end(&combat_effect_phase);
     hardware_budget_diagnostic_memory_snapshot("combat_effect_resources_loaded");
 
@@ -2211,7 +2319,7 @@ int main(void) {
                      zero_saber_animation_ids[animation], step);
             sprite_t *sprite = sprite_load(path);
             if (!sprite || sprite->width != ZERO_SABER_CANVAS_WIDTH ||
-                sprite->height != ZERO_SABER_CANVAS_HEIGHT) {
+                sprite->height != zero_saber_player_canvas_heights[animation]) {
                 sprite_free_and_clear(&sprite);
             }
             zero_saber_player_sprites[animation][step] = sprite;
@@ -2276,13 +2384,19 @@ int main(void) {
     }
 
     int idle_frame_index = 0;
-    int walk_frame_index = 0;
-    int walk_animation_step = 0;
-    int walk_animation_ticks = 0;
+    normal_x_presentation_state_t normal_x_presentation;
+    normal_x_presentation_init(&normal_x_presentation, display_vblank_count);
+#define walk_frame_index normal_x_presentation.walk_frame_index
+#define walk_animation_step normal_x_presentation.walk_animation_step
+#define walk_animation_ticks normal_x_presentation.walk_animation_ticks
+#define last_walk_vblank_count normal_x_presentation.last_walk_vblank_count
+#define was_walking_state normal_x_presentation.was_walking_state
+#define normal_x_attack_variant normal_x_presentation.attack_variant
+#define normal_x_attack_animation_step normal_x_presentation.attack_animation_step
+#define normal_x_attack_animation_ticks normal_x_presentation.attack_animation_ticks
+#define last_normal_x_attack_vblank_count normal_x_presentation.last_attack_vblank_count
     int animation_ticks = 0;
-    uint32_t last_walk_vblank_count = display_vblank_count;
     int was_moving = 0;
-    int was_walking_state = 0;
     normal_x_shooting_state_t normal_x_shooting;
     normal_x_shooting_init(&normal_x_shooting);
 #define normal_x_walk_shoot_active normal_x_shooting.walk_shoot_active
@@ -2290,7 +2404,6 @@ int main(void) {
 #define normal_x_walk_shoot_start_step normal_x_shooting.walk_shoot_start_step
 #define normal_x_walk_shoot_loop_step normal_x_shooting.walk_shoot_loop_step
 #define normal_x_walk_shoot_ticks normal_x_shooting.walk_shoot_ticks
-#define normal_x_walk_shoot_grace_vblanks normal_x_shooting.walk_shoot_grace_ticks
 #define shoot_active normal_x_shooting.shoot_active
 #define shoot_step normal_x_shooting.shoot_step
 #define shoot_ticks normal_x_shooting.shoot_ticks
@@ -2324,11 +2437,13 @@ int main(void) {
     int zero_dash_animation_just_started = 0;
     uint32_t last_zero_dash_vblank_count = display_vblank_count;
     int zero_was_grounded = 1;
+    int normal_x_was_grounded = 1;
     int wall_animation_id = 0;
     int wall_animation_step = 0;
     int wall_animation_ticks = 0;
     uint32_t last_wall_animation_vblank_count = display_vblank_count;
     int zero_saber_active = 0;
+    int zero_saber_airborne = 0;
     int zero_saber_animation_index = 0;
     int zero_saber_step = 0;
     int zero_saber_ticks = 0;
@@ -2340,6 +2455,7 @@ int main(void) {
     int zero_saber_weapon_ticks = 0;
     int zero_saber_weapon_just_started = 0;
     uint32_t last_zero_saber_weapon_vblank_count = display_vblank_count;
+    uint32_t zero_saber_slash_instance = 0;
 
     // Fourth Armor has independent Buster charge, cooldown, and pose state.
     int fourth_charging_buster = 0;
@@ -2388,6 +2504,7 @@ int main(void) {
     uint32_t ground_dash_dpad_activation_vblank_count = UINT32_MAX;
     int ground_dash_velocity_fp = 0;
     int ground_dash_ticks = 0;
+    int air_dash_momentum_direction = 0;
     int normal_x_dash_tap_direction = 0;
     int normal_x_dash_tap_ticks = 0;
     int normal_x_dash_tap_waiting_for_release = 0;
@@ -2432,6 +2549,10 @@ int main(void) {
         320 - player_width;
 #endif
     int player_y_fp = ground_y_fp;
+#if STAGE_LOADING_ENABLED
+    stage_camera_set_player_reference(&st00_camera,
+                                      player_y_fp / PHYSICS_ONE);
+#endif
     int vertical_velocity_fp = 0;
     int grounded = 1;
     WallMovementState wall_state = WALL_STATE_NONE;
@@ -2489,6 +2610,7 @@ int main(void) {
             &ground_dash_dpad_activation_vblank_count,
         .ground_dash_velocity_fp = &ground_dash_velocity_fp,
         .ground_dash_ticks = &ground_dash_ticks,
+        .air_dash_momentum_direction = &air_dash_momentum_direction,
         .jump_wall_check_grace_ticks = &jump_wall_check_grace_ticks,
         .wall_state = &wall_state,
         .wall_side = &wall_side,
@@ -2575,6 +2697,12 @@ int main(void) {
             stage_renderer_set_static_isolation_mode(ST00_RENDERER_HANDLE, mode);
             debugf("stage static isolation: mode=%c\n",
                    (char)('A' + (unsigned)mode));
+        }
+#endif
+#if STAGE_GLASS_BLEND_DIAGNOSTIC && STAGE_LOADING_ENABLED && \
+    STAGE_SUBSTAGE == 0
+        if (st00_renderer_ready) {
+            stage_glass_blend_diagnostic_poll(ST00_RENDERER_HANDLE, pressed);
         }
 #endif
         uint32_t b_event_overflow_count =
@@ -2885,6 +3013,7 @@ int main(void) {
                 animation_ticks = 0;
                 was_moving = 0;
                 was_walking_state = 0;
+                normal_x_was_grounded = grounded;
                 last_walk_vblank_count = display_vblank_count;
             } else {
                 fourth_animation = FOURTH_ANIMATION_IDLE;
@@ -3032,6 +3161,7 @@ int main(void) {
         if (selected_character == CHARACTER_ZERO && zero_saber_active && grounded &&
             (pressed.a || pressed.z)) {
             zero_saber_active = 0;
+            zero_saber_airborne = 0;
             zero_saber_weapon_active = 0;
             zero_animation_id = 0;
             zero_animation_step = 0;
@@ -3040,7 +3170,9 @@ int main(void) {
         }
         if (selected_character == CHARACTER_ZERO && pressed.b && grounded &&
             !ground_dash_active && !pressed.a && !pressed.z && !zero_saber_active) {
+            zero_saber_slash_instance++;
             zero_saber_active = 1;
+            zero_saber_airborne = 0;
             zero_saber_animation_index = 0;
             zero_saber_step = 0;
             zero_saber_ticks = 0;
@@ -3085,12 +3217,13 @@ int main(void) {
 #if STAGE_CAMERA_RUNTIME_DIAGNOSTICS
             int16_t camera_before_tick_min_x = st00_camera.min_x;
             int16_t camera_before_tick_max_x = st00_camera.max_x;
-            int16_t camera_before_tick_min_y = st00_camera.min_y;
-            int16_t camera_before_tick_max_y = st00_camera.max_y;
+            int16_t camera_before_tick_min_y = st00_camera.active_min_y;
+            int16_t camera_before_tick_max_y = st00_camera.active_max_y;
             int camera_diagnostic_player_before_x =
                 player_x_fp / PHYSICS_ONE;
             int camera_diagnostic_player_before_y =
-                player_y_fp / PHYSICS_ONE;
+                stage_camera_player_origin_y(
+                    &st00_camera, player_y_fp / PHYSICS_ONE);
             int camera_diagnostic_deadband_delta =
                 camera_diagnostic_player_before_y - camera_before_tick_y;
             int camera_diagnostic_deadband =
@@ -3107,6 +3240,7 @@ int main(void) {
                 .selected_character = selected_character,
                 .facing_left = facing_left,
                 .zero_saber_active = zero_saber_active,
+                .zero_saber_airborne = zero_saber_airborne,
                 .move_left = move_left,
                 .move_right = move_right,
                 .moving = moving,
@@ -3134,6 +3268,50 @@ int main(void) {
                 .collision_ready = 0,
 #endif
             };
+            /* PS1 player_dash_move checks ordinary Zero saber input before
+             * player_dash_should_end.  Consume that edge here, before the
+             * simulation tick can terminate the dash, and leave the grounded
+             * saber on its normal movement-lock path. */
+            if (selected_character == CHARACTER_ZERO && grounded &&
+                ground_dash_active && !zero_saber_active &&
+                simulation_input.pressed.b && !simulation_input.pressed.a &&
+                !simulation_input.pressed.z) {
+                zero_saber_slash_instance++;
+                zero_saber_active = 1;
+                zero_saber_airborne = 0;
+                zero_saber_animation_index = 0;
+                zero_saber_step = 0;
+                zero_saber_ticks = 0;
+                zero_saber_just_started = 1;
+                last_zero_saber_vblank_count = display_vblank_count;
+                ground_dash_active = 0;
+                ground_dash_velocity_fp = 0;
+                ground_dash_ticks = 0;
+                dash_animation_state = DASH_ANIMATION_NONE;
+                dash_animation_step = 0;
+                dash_animation_ticks = 0;
+                dash_animation_just_started = 0;
+                simulation_input.zero_saber_active = 1;
+                simulation_input.zero_saber_airborne = 0;
+            }
+            /* player_jump/player_fall test Zero's slash edge before ordinary
+             * air movement.  Airborne saber keeps steering and gravity, so it
+             * is deliberately distinct from the grounded movement lock. */
+            if (selected_character == CHARACTER_ZERO && !grounded &&
+                wall_state == WALL_STATE_NONE &&
+                air_animation != AIR_ANIMATION_NONE && !zero_saber_active &&
+                simulation_input.pressed.b) {
+                zero_saber_slash_instance++;
+                zero_saber_active = 1;
+                zero_saber_airborne = 1;
+                zero_saber_animation_index = 3;
+                zero_saber_step = 0;
+                zero_saber_ticks = 0;
+                zero_saber_just_started = 1;
+                last_zero_saber_vblank_count = display_vblank_count;
+                simulation_input.zero_saber_active = 1;
+                simulation_input.zero_saber_airborne = 1;
+            }
 #if NORMAL_X_DASH_INPUT_DIAGNOSTICS
             int diagnostic_dash_active_before = ground_dash_active;
             if (selected_character == CHARACTER_NORMAL_X &&
@@ -3152,13 +3330,63 @@ int main(void) {
                        ground_dash_active);
             }
 #endif
+            int zero_ground_dash_active_before_tick = ground_dash_active;
+            int zero_grounded_before_tick = grounded;
             player_simulation_tick_result_t tick_result =
                 player_simulation_tick(&simulation_state, &simulation_config,
                                        &simulation_input);
+            /* player_enter_jump leaves the ground-dash state and selects the
+             * airborne animation in the same authoritative transition.  Zero
+             * keeps a separate presentation cursor for 0x10/0x11, so retire
+             * that cursor here when this tick transfers an active ground dash
+             * into airborne movement.  Do not touch air momentum or any
+             * simulation-owned dash fields.  The before/after ownership check
+             * makes this a one-tick transition even during catch-up. */
+            if (selected_character == CHARACTER_ZERO &&
+                zero_grounded_before_tick &&
+                zero_ground_dash_active_before_tick && !grounded &&
+                zero_dash_animation_id != 0) {
+                zero_dash_animation_id = 0;
+                zero_dash_animation_step = 0;
+                zero_dash_animation_ticks = 0;
+                zero_dash_animation_just_started = 0;
+                last_zero_dash_vblank_count = display_vblank_count;
+            }
+            if (selected_character == CHARACTER_ZERO && zero_saber_active &&
+                zero_saber_airborne && tick_result.landed) {
+                const uint8_t landing_event = zero_saber_5b_events[
+                    zero_saber_step < 10 ? zero_saber_step : 9];
+                zero_saber_airborne = 0;
+                zero_saber_animation_index = 4;
+                zero_saber_step = (landing_event & 0x1F) < 10
+                    ? (landing_event & 0x1F) : 9;
+                /* Preserve the PS1 fall-slash duration while changing the
+                 * player frame table, then spawn the distinct landing saber
+                 * effect (weapon 0x1C). */
+                zero_saber_weapon_active = 1;
+                zero_saber_weapon_animation_index = 4;
+                zero_saber_weapon_step = 0;
+                zero_saber_weapon_ticks = 0;
+                zero_saber_weapon_just_started = 1;
+                zero_saber_slash_instance++;
+            }
 #if STAGE_LOADING_ENABLED
+            if (st00_collision_ready && selected_character == CHARACTER_ZERO &&
+                zero_saber_weapon_active) {
+                (void)stage_objects_apply_zero_saber_attack(
+                    &st00_objects, &st00_stage,
+                    player_x_fp / PHYSICS_ONE, player_y_fp / PHYSICS_ONE,
+                    facing_left != 0, zero_saber_weapon_animation_index,
+                    zero_saber_weapon_step, zero_saber_slash_instance);
+            }
             if (st00_collision_ready) {
                 stage_objects_simulation_tick(&st00_objects);
             }
+#if STAGE_SUBSTAGE == 0
+            stage_searchlight_simulation_tick(&st00_searchlight,
+                                              st00_camera.world_x,
+                                              st00_camera.world_y);
+#endif
 #endif
             if (selected_character == CHARACTER_NORMAL_X) {
                 player_simulation_b_input_t b_input =
@@ -3185,7 +3413,8 @@ int main(void) {
             int camera_diagnostic_player_after_x =
                 player_x_fp / PHYSICS_ONE;
             int camera_diagnostic_player_after_y =
-                player_y_fp / PHYSICS_ONE;
+                stage_camera_player_origin_y(
+                    &st00_camera, player_y_fp / PHYSICS_ONE);
             int camera_diagnostic_delta_x =
                 (int)st00_camera.world_x - (int)camera_before_tick_x;
             int camera_diagnostic_delta_y =
@@ -3223,8 +3452,8 @@ int main(void) {
                        (int)camera_before_tick_max_y,
                        (int)st00_camera.min_x,
                        (int)st00_camera.max_x,
-                       (int)st00_camera.min_y,
-                       (int)st00_camera.max_y);
+                       (int)st00_camera.active_min_y,
+                       (int)st00_camera.active_max_y);
                 camera_diagnostic_frame_event = 1;
             }
             camera_diagnostic_last_deadband = camera_diagnostic_deadband;
@@ -3500,15 +3729,15 @@ int main(void) {
         int camera_world_x = 0;
         int camera_world_y = 0;
 #endif
-        int previous_player_world_x = frame_start_player_x_fp / PHYSICS_ONE;
         int player_x;
 #if STAGE_LOADING_ENABLED
         player_x = player_world_x - camera_world_x;
 #else
         player_x = player_world_x;
 #endif
-        int horizontal_position_changed = batch_horizontal_position_changed ||
-            player_world_x != previous_player_world_x;
+        int horizontal_position_moved = simulation_ticks != 0 &&
+            (batch_horizontal_position_changed ||
+             player_x_fp != frame_start_player_x_fp);
         int dash_animation = dash_animation_state != DASH_ANIMATION_NONE ||
                              ground_dash_active || batch_dash_stepped;
         int animation_moving = moving || dash_animation;
@@ -3675,6 +3904,7 @@ int main(void) {
                             zero_saber_step++;
                             if (zero_saber_step >= sequence_count - 1) {
                                 zero_saber_active = 0;
+                                zero_saber_airborne = 0;
                                 zero_saber_weapon_active = 0;
                                 zero_animation_id = moving && !dash_animation ? 0x07 : 0;
                                 zero_animation_step = 0;
@@ -3695,14 +3925,15 @@ int main(void) {
                                              &events, &sequence_count);
                     if ((events[zero_saber_step] & 0x80) && !zero_saber_weapon_active) {
                         zero_saber_weapon_active = 1;
-                        zero_saber_weapon_animation_index = 0;
+                        zero_saber_weapon_animation_index = zero_saber_animation_index;
                         zero_saber_weapon_step = 0;
                         zero_saber_weapon_ticks = 0;
                         zero_saber_weapon_just_started = 1;
                         last_zero_saber_weapon_vblank_count = vblank_count;
                     }
                     if (pressed.b && (events[zero_saber_step] & 0x20) &&
-                        zero_saber_animation_index < ZERO_SABER_ANIMATION_COUNT - 1) {
+                        zero_saber_animation_index < 2) {
+                        zero_saber_slash_instance++;
                         zero_saber_animation_index++;
                         zero_saber_step = 0;
                         zero_saber_ticks = 0;
@@ -3897,18 +4128,22 @@ int main(void) {
             zero_was_grounded = grounded;
         }
 
-        int walking_state = grounded && moving && horizontal_position_changed &&
-                            !dash_animation;
-        int entering_walking_state = walking_state && !was_walking_state;
-        if (entering_walking_state) {
-            walk_animation_step = 0;
-            walk_frame_index = walk_frame_sequence[0];
-            walk_animation_ticks = 0;
-        }
+        int normal_x_just_landed = normal_x_was_grounded == 0 && grounded;
+        normal_x_was_grounded = grounded;
 
-        was_walking_state = walking_state;
+        normal_x_presentation_begin_frame(
+            &normal_x_presentation, grounded, moving,
+            horizontal_position_moved, simulation_ticks,
+            dash_animation, ground_dash_active,
+            dash_animation_state == DASH_ANIMATION_END,
+            batch_dash_stepped, selected_character == CHARACTER_NORMAL_X,
+            shoot_active, normal_x_walk_shoot_active, shoot_just_started,
+            air_animation == AIR_ANIMATION_JUMP ? 1 : 0,
+            normal_x_just_landed, display_vblank_count);
+        int walking_state = normal_x_presentation.walking_state;
 
-        if (dash_animation_state != DASH_ANIMATION_NONE) {
+        if (dash_animation_state != DASH_ANIMATION_NONE &&
+            selected_character != CHARACTER_NORMAL_X) {
             uint32_t vblank_count = display_vblank_count;
             if (dash_animation_just_started) {
                 last_dash_vblank_count = vblank_count;
@@ -4158,31 +4393,6 @@ int main(void) {
             fourth_buster_shoot_ticks = 0;
             fourth_buster_shoot_pose_ticks = 0;
         }
-#if STAGE_LOADING_ENABLED
-        if (st00_collision_ready && selected_character == CHARACTER_ZERO &&
-            zero_saber_weapon_active) {
-            bool saber_hitbox_active;
-            combat_box_t saber_box = stage_zero_saber_hitbox(
-                zero_saber_weapon_animation_index, zero_saber_weapon_step,
-                &saber_hitbox_active);
-            if (saber_hitbox_active) {
-                combat_attack_t attack = {
-                    .x = player_x_fp / PHYSICS_ONE,
-                    .y = player_y_fp / PHYSICS_ONE,
-                    .local_box = saber_box,
-                    .facing_left = facing_left != 0,
-                    .token = 0x100000u +
-                        (uint32_t)zero_saber_weapon_animation_index * 0x100u +
-                        (uint32_t)zero_saber_weapon_step,
-                    .weapon_id = (uint8_t)(0x18 +
-                        zero_saber_weapon_animation_index),
-                    .consumes_on_hit = false,
-                };
-                (void)stage_objects_apply_attack(&st00_objects,
-                                                 &st00_stage, &attack);
-            }
-        }
-#endif
  #if STAGE_LOADING_ENABLED && STAGE_RENDERER_FRAME_PROFILING
         uint32_t framebuffer_acquisition_start_ticks = TICKS_READ();
  #endif
@@ -4199,53 +4409,13 @@ int main(void) {
             display_get_delta_time() * 1000000.0f + 0.5f);
 #endif
 
-        // Normal X walking animation: 2 startup poses, then 14-pose loop.
-        // The dedicated moving-shot state owns its own timing below.
-        if (walking_state && !normal_x_walk_shoot_active) {
-            uint32_t vblank_count = display_vblank_count;
-
-            if (entering_walking_state) {
-                last_walk_vblank_count = vblank_count;
-            } else {
-                uint32_t elapsed_vblanks =
-                    vblank_count - last_walk_vblank_count;
-
-                if (elapsed_vblanks > 0) {
-                    last_walk_vblank_count = vblank_count;
-
-                    while (elapsed_vblanks-- > 0) {
-                        walk_animation_ticks++;
-
-                        if (walk_animation_ticks >=
-                            walk_frame_durations[walk_animation_step]) {
-
-                            walk_animation_ticks = 0;
-
-                            if (walk_animation_step <
-                                WALK_START_STEP_COUNT) {
-                                walk_animation_step++;
-                            } else {
-                                walk_animation_step =
-                                    WALK_START_STEP_COUNT +
-                                    ((walk_animation_step -
-                                      WALK_START_STEP_COUNT + 1) %
-                                     WALK_LOOP_STEP_COUNT);
-                            }
-
-                            walk_frame_index =
-                                walk_frame_sequence[walk_animation_step];
-                        }
-                    }
-                }
-            }
-        } else if (!normal_x_walk_shoot_active) {
-            last_walk_vblank_count = display_vblank_count;
-        }
+        normal_x_presentation_advance_walking(
+            &normal_x_presentation, normal_x_walk_shoot_active,
+            walk_frame_sequence, walk_frame_durations, display_vblank_count);
 
         if (normal_x_walk_shoot_active &&
             (selected_character != CHARACTER_NORMAL_X || !grounded ||
-             !moving || normal_x_walk_shoot_grace_vblanks <= 0 ||
-             ground_dash_active)) {
+             !moving || !shoot_active || ground_dash_active)) {
             /* The fixed-tick owner advances this pose. This boundary only
              * maps its final phase back to ordinary walking before exit. */
             if (normal_x_walk_shoot_starting) {
@@ -4263,7 +4433,6 @@ int main(void) {
             normal_x_walk_shoot_start_step = 0;
             normal_x_walk_shoot_loop_step = 0;
             normal_x_walk_shoot_ticks = 0;
-            normal_x_walk_shoot_grace_vblanks = 0;
         }
 
         rdpq_attach(disp, NULL);
@@ -4289,19 +4458,6 @@ int main(void) {
         }
 #endif
 
-#if STAGE_GLASS_BLEND_DIAGNOSTIC && STAGE_LOADING_ENABLED && \
-    STAGE_SUBSTAGE == 0
-        if (st00_renderer_ready) {
-            stage_glass_blend_diagnostic_run(ST00_RENDERER_HANDLE, disp);
-            /* The isolated diagnostic fully detaches and synchronizes each
-             * test target before returning.  There is no active attachment
-             * left for rdpq_detach_show(); schedule the completed display
-             * surface directly. */
-            display_show(disp);
-            continue;
-        }
-#endif
-
 #if STAGE_LOADING_ENABLED
         if (st00_renderer_ready) {
 #if STAGE_SUBSTAGE == 0
@@ -4309,15 +4465,13 @@ int main(void) {
 #endif
 #if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING || \
     STAGE_RENDERER_DIAGNOSTIC_PATH
-            stage_renderer_draw_phase_diagnostic(
+            stage_renderer_draw_phase_diagnostic_with_lane_boundaries(
                 ST00_RENDERER_HANDLE, STAGE_RENDER_PHASE_PRE_PLAYER,
-                0);
+                0, stage_draw_st00_searchlight_lane, &st00_searchlight);
 #else
-            stage_renderer_draw_phase(
-                ST00_RENDERER_HANDLE, STAGE_RENDER_PHASE_PRE_PLAYER);
-#endif
-#if STAGE_SUBSTAGE == 0
-            stage_searchlight_draw(&st00_searchlight);
+            stage_renderer_draw_phase_with_lane_boundaries(
+                ST00_RENDERER_HANDLE, STAGE_RENDER_PHASE_PRE_PLAYER,
+                stage_draw_st00_searchlight_lane, &st00_searchlight);
 #endif
         }
 #endif
@@ -4371,6 +4525,9 @@ int main(void) {
         FourthBusterFrame *fourth_buster_active_frame = NULL;
         int src_y_offset = 0;
         sprite_t *fallback_single_frame = NULL;
+        int normal_x_attack_rendering = 0;
+        int normal_x_attack_origin_x = 0;
+        int normal_x_attack_origin_y = 0;
         sprite_t *zero_saber_weapon_sprite = NULL;
         int zero_saber_rendering = selected_character == CHARACTER_ZERO && zero_saber_active;
         int zero_dash_rendering = selected_character == CHARACTER_ZERO &&
@@ -4438,13 +4595,45 @@ int main(void) {
             if (fourth_frame_index >= 0 && fourth_frame_index < 88) {
                 fourth_active_frame = &fourth_armor_atlas_frames[fourth_frame_index];
             }
+        } else if (selected_character == CHARACTER_NORMAL_X &&
+                   normal_x_attack_available &&
+                   normal_x_attack_variant !=
+                       NORMAL_X_ATTACK_VARIANT_NONE) {
+            const int *variant_frames;
+            const int *variant_durations;
+            int variant_frame_count;
+            normal_x_presentation_attack_variant_sequence(
+                normal_x_attack_variant, &variant_frames,
+                &variant_durations, &variant_frame_count);
+            (void)variant_durations;
+            int animation_step =
+                normal_x_attack_variant == NORMAL_X_ATTACK_VARIANT_DASH ||
+                normal_x_attack_variant == NORMAL_X_ATTACK_VARIANT_DASH_END
+                    ? dash_animation_step : normal_x_attack_animation_step;
+            if (animation_step >= 0 &&
+                animation_step < variant_frame_count) {
+                int source_frame_id =
+                    variant_frames[animation_step];
+                int frame_index = normal_x_attack_source_frame_index(
+                    source_frame_id);
+                if (frame_index >= 0 &&
+                    normal_x_attack_frames[frame_index]) {
+                    fallback_single_frame =
+                        normal_x_attack_frames[frame_index];
+                    normal_x_attack_origin_x =
+                        normal_x_attack_frame_origins_x[frame_index];
+                    normal_x_attack_origin_y =
+                        normal_x_attack_frame_origins_y[frame_index];
+                    normal_x_attack_rendering = 1;
+                }
+            }
         } else if (grounded && dash_animation && dash_master &&
                    dash_animation_state != DASH_ANIMATION_NONE) {
             int dash_frame = -1;
-            if (dash_animation_state == DASH_ANIMATION_START) {
-                dash_frame = dash_start_frames[dash_animation_step];
-            } else if (dash_animation_state == DASH_ANIMATION_LOOP) {
-                dash_frame = dash_loop_frames[dash_animation_step];
+            if (dash_animation_state == DASH_ANIMATION_START ||
+                dash_animation_state == DASH_ANIMATION_LOOP) {
+                dash_frame = normal_x_dash_shared_frame_indices[
+                    dash_animation_step];
             } else if (dash_animation_state == DASH_ANIMATION_END) {
                 dash_frame = dash_end_frames[dash_animation_step];
             }
@@ -4821,7 +5010,15 @@ int main(void) {
             int walk_shoot_visible = selected_character == CHARACTER_NORMAL_X &&
                 normal_x_walk_shoot_active && normal_x_walk_shoot_available;
             const SpriteRect *walk_shoot_rect = NULL;
-            if (wall_rendering && wall_zero_frame) {
+            if (normal_x_attack_rendering) {
+                int origin_x = normal_x_attack_origin_x;
+                if (flip_x) {
+                    origin_x = fallback_single_frame->width - origin_x;
+                }
+                draw_x = player_x + player_width / 2 - origin_x;
+                draw_y = player_y + player_height -
+                    normal_x_attack_origin_y;
+            } else if (wall_rendering && wall_zero_frame) {
                 int origin_x = flip_x
                     ? wall_zero_frame->width - wall_zero_frame->anchor_x
                     : wall_zero_frame->anchor_x;
@@ -4851,7 +5048,8 @@ int main(void) {
             } else if (zero_saber_rendering) {
                 draw_x = player_x + (player_width - 64) / 2 + ZERO_SABER_BASE_CANVAS_ORIGIN_X
                          - ZERO_SABER_CANVAS_ORIGIN_X;
-                draw_y = player_y + player_height - 64;
+                draw_y = player_y + player_height -
+                    (zero_saber_animation_index >= 3 ? 88 : 64);
             } else {
                 draw_x = player_x + (player_width - fallback_single_frame->width) / 2;
                 draw_y = player_y + player_height - fallback_single_frame->height;
@@ -4868,6 +5066,10 @@ int main(void) {
             }
             if (wall_rendering && wall_zero_frame) {
                 queue_zero_sprite_full(
+                    &player_render_queue, fallback_single_frame,
+                    draw_x, draw_y, flip_x);
+            } else if (normal_x_attack_rendering) {
+                queue_normal_x_sprite_full(
                     &player_render_queue, fallback_single_frame,
                     draw_x, draw_y, flip_x);
             } else if (walk_shoot_visible) {
@@ -5014,6 +5216,10 @@ int main(void) {
 
 #if STAGE_LOADING_ENABLED
         if (st00_renderer_ready) {
+#if STAGE_SUBSTAGE == 0
+            stage_searchlight_draw_lane(
+                &st00_searchlight, STAGE_SEARCHLIGHT_ORDERING_SLOT_3);
+#endif
             /* The stage post-player phase can contain opaque/dynamic tiles
              * covering the destroyed core region.  Submit combat feedback
              * after that phase and after the character queue so effects cannot
@@ -5024,6 +5230,12 @@ int main(void) {
                                       camera_world_x, camera_world_y);
 #if STAGE_CORE_PALETTE_SILHOUETTE_ENABLED
             draw_stage_core_damage_flash(&st00_objects, ST00_RENDERER_HANDLE);
+#endif
+#if STAGE_SEARCHLIGHT_RECORD_ID_DIAGNOSTIC && STAGE_SUBSTAGE == 0
+            stage_searchlight_draw_record_id_diagnostic(&st00_searchlight);
+#endif
+#if STAGE_GLASS_BLEND_DIAGNOSTIC && STAGE_SUBSTAGE == 0
+            stage_glass_blend_diagnostic_draw_overlay(ST00_RENDERER_HANDLE);
 #endif
         }
 #endif

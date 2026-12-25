@@ -220,6 +220,11 @@ static void advance_pose(normal_x_shooting_state_t *state)
         state->shoot_ticks = 0;
         state->shoot_pose_ticks = 0;
         state->shoot_charge_ticks = 0;
+        state->walk_shoot_active = 0;
+        state->walk_shoot_starting = 0;
+        state->walk_shoot_start_step = 0;
+        state->walk_shoot_loop_step = 0;
+        state->walk_shoot_ticks = 0;
         return;
     }
     state->shoot_ticks++;
@@ -245,11 +250,8 @@ static void advance_walk_pose(normal_x_shooting_state_t *state,
                               int available)
 {
     if (!state->walk_shoot_active) return;
-    if (state->b_held && grounded && moving && !dash && available)
-        state->walk_shoot_grace_ticks = NORMAL_X_WALK_SHOOT_GRACE_TICKS;
-    else if (state->walk_shoot_grace_ticks > 0)
-        state->walk_shoot_grace_ticks--;
-    if (!grounded || !moving || dash || !available) return;
+    if (!state->shoot_active || !grounded || !moving || dash || !available)
+        return;
 
     const int *durations = state->walk_shoot_starting
         ? (const int[]){3, 3, 96} : (const int[]){2,2,2,3,2,2,3,2,2,2,3,2,2,2};
@@ -269,14 +271,14 @@ static void advance_walk_pose(normal_x_shooting_state_t *state,
 
 static int try_fire(normal_x_shooting_state_t *state, int charge_ticks,
                     int player_x_fp, int player_y_fp, int facing_left,
-                    int moving, int grounded, int dash)
+                    int moving)
 {
-    if (!grounded || dash || state->shoot_cooldown_ticks != 0) return 0;
+    if (state->shoot_cooldown_ticks != 0) return 0;
     NormalXBusterEffect effect = effect_for_charge(charge_ticks);
     if (!spawn(state, player_x_fp, player_y_fp, state->shoot_step,
                facing_left, moving, charge_ticks)) return 0;
     state->shoot_cooldown_ticks = effect == NORMAL_X_BUSTER_EFFECT_LOW ? 6 : 15;
-    if (!moving) start_pose(state, charge_ticks);
+    start_pose(state, charge_ticks);
     return 1;
 }
 
@@ -294,6 +296,10 @@ void normal_x_shooting_tick(
     stage_objects_t *objects, stage_asset_t *stage, bool collision_ready,
     int camera_world_x)
 {
+    /* A newly fired pose remains marked only for its firing simulation tick.
+     * The animation owner consumes this to preserve the PS1 ordering where
+     * player_check_shoot() returns before func_80038568() switches tables. */
+    state->shoot_just_started = 0;
     if (state->shoot_cooldown_ticks > 0) state->shoot_cooldown_ticks--;
     advance_projectiles(state, player_x_fp, player_y_fp, camera_world_x,
                         objects, stage, collision_ready);
@@ -320,7 +326,7 @@ void normal_x_shooting_tick(
                 state->charge_ticks = 0;
             }
             (void)try_fire(state, 0, player_x_fp, player_y_fp, facing_left,
-                           moving, grounded, ground_dash_active);
+                           moving);
             break;
         case PLAYER_SIM_B_EVENT_RELEASE:
             state->b_held = 0;
@@ -330,8 +336,7 @@ void normal_x_shooting_tick(
                 state->charge_ticks = 0;
                 if (charge >= NORMAL_X_BUSTER_CHARGE_PARTIAL_TICKS) {
                     if (!try_fire(state, charge, player_x_fp, player_y_fp,
-                                  facing_left, moving, grounded,
-                                  ground_dash_active)) {
+                                  facing_left, moving)) {
                         state->shoot_release_pending = 1;
                         state->pending_shot_charge_ticks = charge;
                     }
@@ -347,14 +352,15 @@ void normal_x_shooting_tick(
 
     if (state->shoot_release_pending && !state->b_held) {
         if (try_fire(state, state->pending_shot_charge_ticks,
-                     player_x_fp, player_y_fp, facing_left, moving, grounded,
-                     ground_dash_active)) {
+                     player_x_fp, player_y_fp, facing_left, moving)) {
             state->shoot_release_pending = 0;
             state->pending_shot_charge_ticks = 0;
         }
     }
 
-    if (state->b_held && grounded && moving && !ground_dash_active &&
+    /* The walk-shoot animation is a presentation of the successful-shot
+     * attack timer, never of the held or charging state. */
+    if (state->shoot_active && grounded && moving && !ground_dash_active &&
         walk_shoot_available) {
         if (!state->walk_shoot_active) {
             state->walk_shoot_active = 1;
@@ -363,6 +369,5 @@ void normal_x_shooting_tick(
             state->walk_shoot_loop_step = 0;
             state->walk_shoot_ticks = 0;
         }
-        state->walk_shoot_grace_ticks = NORMAL_X_WALK_SHOOT_GRACE_TICKS;
     }
 }

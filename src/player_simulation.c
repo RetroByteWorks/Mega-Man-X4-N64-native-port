@@ -6,6 +6,53 @@
 #define JUMP_FRAME_COUNT 4
 #define FALL_FRAME_COUNT 4
 
+/* D_801197A4 / D_80119764 shared cursor timing. */
+static const int normal_x_dash_cursor_durations[] = {
+    1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1,
+};
+static const int normal_x_dash_end_cursor_durations[] = {
+    3, 2, 7, 5,
+};
+
+static void advance_normal_x_dash_cursor(
+    DashAnimationState *animation_state, int *animation_step,
+    int *animation_ticks)
+{
+    if (*animation_state == DASH_ANIMATION_START ||
+        *animation_state == DASH_ANIMATION_LOOP) {
+        (*animation_ticks)++;
+        if (*animation_ticks < normal_x_dash_cursor_durations[
+                *animation_step]) {
+            return;
+        }
+        *animation_ticks = 0;
+        (*animation_step)++;
+        if (*animation_step >= 11) {
+            /* D_801197A4 step 10 has relative_step -2: loop steps 8..10. */
+            *animation_step = 8;
+            *animation_state = DASH_ANIMATION_LOOP;
+        } else if (*animation_step >= 3) {
+            *animation_state = DASH_ANIMATION_LOOP;
+        }
+        return;
+    }
+
+    if (*animation_state == DASH_ANIMATION_END) {
+        (*animation_ticks)++;
+        if (*animation_ticks < normal_x_dash_end_cursor_durations[
+                *animation_step]) {
+            return;
+        }
+        *animation_ticks = 0;
+        (*animation_step)++;
+        /* D_801197D0 step 4 is a negative relative-step sentinel. */
+        if (*animation_step >= 4) {
+            *animation_state = DASH_ANIMATION_NONE;
+            *animation_step = 0;
+        }
+    }
+}
+
 static const int jump_frame_durations[] = { 2, 4, 6, 96 };
 static const int fall_frame_durations[] = { 4, 4, 4, 96 };
 
@@ -124,11 +171,12 @@ player_simulation_tick_result_t player_simulation_tick(
     const player_simulation_config_t *config,
     const player_simulation_input_t *input)
 {
-    player_simulation_tick_result_t result = { 0, 0 };
+    player_simulation_tick_result_t result = { 0, 0, 0 };
     const int previous_player_x_fp = *state->player_x_fp;
     const int previous_player_y_fp = *state->player_y_fp;
     const int zero_saber_movement_locked =
-        input->selected_character == CHARACTER_ZERO && input->zero_saber_active;
+        input->selected_character == CHARACTER_ZERO && input->zero_saber_active &&
+        !input->zero_saber_airborne;
     const int player_world_min_x = input->camera ? input->camera->min_x : 0;
     player_wall_contact_t contact_before = player_wall_contact(
         input, config, *state->player_x_fp, *state->player_y_fp);
@@ -137,6 +185,8 @@ player_simulation_tick_result_t player_simulation_tick(
     int wall_release_finished = 0;
     int landed = 0;
     int jump_started_this_tick = 0;
+    int dash_started_this_tick = 0;
+    int dash_ended_this_tick = 0;
     int jump_wall_check_grace_active = 0;
     int pending_wall_jump_side = 0;
     int pending_wall_cling_side = 0;
@@ -156,6 +206,26 @@ player_simulation_tick_result_t player_simulation_tick(
      * consuming the first ground-jump press. */
     if (player_wall_ground_jump_priority(*state->grounded, input->pressed.a)) {
         jump_started_this_tick = 1;
+        if ((input->selected_character == CHARACTER_NORMAL_X ||
+             input->selected_character == CHARACTER_ZERO) &&
+            *state->ground_dash_active) {
+            /* player_dash_move calls player_enter_jump and leaves the dash
+             * state. Preserve the dash-momentum mode for air steering, but do
+             * not let ground-dash physics continue underneath jump. */
+            if (state->air_dash_momentum_direction) {
+                *state->air_dash_momentum_direction =
+                    *state->ground_dash_direction;
+            }
+            *state->ground_dash_active = 0;
+            *state->ground_dash_velocity_fp = 0;
+            *state->ground_dash_ticks = 0;
+            *state->dash_animation_state = DASH_ANIMATION_NONE;
+            *state->dash_animation_step = 0;
+            *state->dash_animation_ticks = 0;
+            *state->dash_animation_just_started = 0;
+        } else if (state->air_dash_momentum_direction) {
+            *state->air_dash_momentum_direction = 0;
+        }
         *state->wall_state = WALL_STATE_NONE;
         *state->wall_side = 0;
         *state->wall_timer = 0;
@@ -188,6 +258,10 @@ player_simulation_tick_result_t player_simulation_tick(
             *state->ground_dash_dpad_activation_vblank_count =
                 input->dpad_dash_requested
                     ? input->vblank_count : UINT32_MAX;
+            if (state->air_dash_momentum_direction) {
+                *state->air_dash_momentum_direction = 0;
+            }
+            dash_started_this_tick = 1;
         }
     } else {
         int wall_side = *state->wall_side;
@@ -349,14 +423,28 @@ player_simulation_tick_result_t player_simulation_tick(
             *state->dash_animation_just_started = 1;
             *state->last_dash_vblank_count = input->vblank_count;
             *state->ground_dash_dpad_activation_vblank_count = UINT32_MAX;
+            dash_ended_this_tick = 1;
         }
     } else if (*state->wall_state == WALL_STATE_NONE &&
                !zero_saber_movement_locked) {
-        if (input->move_left) {
-            *state->player_x_fp -= config->movement_speed * PHYSICS_ONE;
-        }
-        if (input->move_right) {
-            *state->player_x_fp += config->movement_speed * PHYSICS_ONE;
+        if (!*state->grounded && state->air_dash_momentum_direction &&
+            *state->air_dash_momentum_direction != 0) {
+            /* player_enter_jump zeroes x_vel, then player_air_steer restores
+             * dash-momentum speed only when a direction is held. */
+            if (input->move_left) {
+                *state->player_x_fp -= config->ground_dash_min_velocity_fp;
+                *state->facing_left = 1;
+            } else if (input->move_right) {
+                *state->player_x_fp += config->ground_dash_min_velocity_fp;
+                *state->facing_left = 0;
+            }
+        } else {
+            if (input->move_left) {
+                *state->player_x_fp -= config->movement_speed * PHYSICS_ONE;
+            }
+            if (input->move_right) {
+                *state->player_x_fp += config->movement_speed * PHYSICS_ONE;
+            }
         }
 
         if (*state->player_x_fp < player_world_min_x * PHYSICS_ONE) {
@@ -455,15 +543,6 @@ player_simulation_tick_result_t player_simulation_tick(
         }
     }
 
-    /* Preserve the original order: camera progression occurs after horizontal
-     * movement/collision and before vertical integration. */
-    if (input->camera) {
-        int player_world_x = *state->player_x_fp / PHYSICS_ONE;
-        stage_camera_update(input->camera,
-                            player_world_x + config->player_width / 2,
-                            *state->player_y_fp / PHYSICS_ONE);
-    }
-
     if (!*state->grounded) {
         *state->player_y_fp += *state->vertical_velocity_fp;
         if (wall_vertical_integrate) {
@@ -473,7 +552,15 @@ player_simulation_tick_result_t player_simulation_tick(
         } else {
             if ((!input->held.a || input->released.a) &&
                 *state->vertical_velocity_fp < 0) {
-                *state->vertical_velocity_fp += config->jump_cut_strength_fp;
+                if (input->selected_character == CHARACTER_ZERO &&
+                    input->zero_saber_airborne) {
+                    /* player_zero_jump_slash/player_zero_fall_slash clear
+                     * y velocity when the jump button is released; the
+                     * ordinary controller's partial jump-cut is separate. */
+                    *state->vertical_velocity_fp = 0;
+                } else {
+                    *state->vertical_velocity_fp += config->jump_cut_strength_fp;
+                }
             }
             *state->vertical_velocity_fp += config->gravity_fp;
         }
@@ -620,6 +707,27 @@ player_simulation_tick_result_t player_simulation_tick(
         }
     }
 
+    /* Match the PS1 order: camera progression follows horizontal movement,
+     * vertical integration and all vertical collision resolution. */
+    if (input->camera) {
+        int player_world_x = *state->player_x_fp / PHYSICS_ONE;
+        stage_camera_update(input->camera,
+                            player_world_x + config->player_width / 2,
+                            *state->player_y_fp / PHYSICS_ONE);
+    }
+
+    if (state->air_dash_momentum_direction &&
+        (*state->grounded || *state->air_animation == AIR_ANIMATION_FALL)) {
+        *state->air_dash_momentum_direction = 0;
+    }
+
+    if (input->selected_character == CHARACTER_NORMAL_X &&
+        !dash_started_this_tick && !dash_ended_this_tick) {
+        advance_normal_x_dash_cursor(
+            state->dash_animation_state, state->dash_animation_step,
+            state->dash_animation_ticks);
+    }
+
     if (!*state->grounded && *state->air_animation != AIR_ANIMATION_NONE) {
         const int *durations = *state->air_animation == AIR_ANIMATION_JUMP
             ? jump_frame_durations : fall_frame_durations;
@@ -638,6 +746,7 @@ player_simulation_tick_result_t player_simulation_tick(
     result.horizontal_position_changed =
         *state->player_x_fp / PHYSICS_ONE !=
         previous_player_x_fp / PHYSICS_ONE;
+    result.landed = landed;
     return result;
 }
 

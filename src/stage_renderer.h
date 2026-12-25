@@ -82,6 +82,19 @@
 #define STAGE_RENDERER_INTEGRITY_DIAGNOSTIC 0
 #endif
 
+#ifndef STAGE_GLASS_BLEND_DIAGNOSTIC
+#define STAGE_GLASS_BLEND_DIAGNOSTIC 0
+#endif
+
+#ifndef STAGE_GLASS_BLEND_DIAGNOSTIC_INITIAL_HALF
+#define STAGE_GLASS_BLEND_DIAGNOSTIC_INITIAL_HALF 0
+#endif
+
+/* Baseline glass selection is independent of the optional diagnostic overlay. */
+#ifndef STAGE_GLASS_BLEND_HALF_STRENGTH
+#define STAGE_GLASS_BLEND_HALF_STRENGTH 0
+#endif
+
 typedef enum {
     STAGE_RENDERER_STATIC_ISOLATION_MODE_A = 0,
     STAGE_RENDERER_STATIC_ISOLATION_MODE_B,
@@ -126,6 +139,11 @@ typedef enum {
     STAGE_RENDER_PHASE_PRE_PLAYER = 0,
     STAGE_RENDER_PHASE_POST_PLAYER = 1,
 } stage_render_phase_t;
+
+/* A bounded hook at an already ordered OT-lane boundary.  It is called at
+ * most once per requested lane, never once per tile. */
+typedef void (*stage_renderer_lane_boundary_callback_t)(
+    uint8_t ordering_lane, void *context);
 
 /* A visible indexed object region to be redrawn as a silhouette.  The region
  * is clipped to the object's artwork bounds; palette index zero remains
@@ -287,6 +305,9 @@ typedef struct {
     uint16_t semitransparent_tile_count;
     uint16_t used_palette_count;
     uint16_t invalid_reference_count;
+    /* Diagnostic-only glass source attenuation.  The production default is
+     * false, so ordinary terrain retains the existing full-strength path. */
+    bool glass_blend_half_strength;
 #if STAGE_RENDERER_FRAME_PROFILING
     /* Collect both stage phases into one display-frame summary. */
     stage_renderer_profile_frame_t profile_pending;
@@ -442,11 +463,18 @@ bool stage_renderer_prepare_bank120_animation(
 void stage_renderer_draw_phase(stage_renderer_t *renderer,
                                stage_render_phase_t phase);
 
+/* Draw one phase with optional callbacks at descending ordering-lane
+ * boundaries.  The static terrain traversal remains one pass; the callback
+ * is not a per-tile submission hook. */
+void stage_renderer_draw_phase_with_lane_boundaries(
+    stage_renderer_t *renderer, stage_render_phase_t phase,
+    stage_renderer_lane_boundary_callback_t callback, void *context);
+
 /* Redraw one indexed object's visible pixels as a solid white silhouette.
  * This is intentionally separate from stage_renderer_draw_phase(): it does
  * not rebuild cached metadata, mutate the stage palette, or redraw the stage.
  * The target bounds are caller-supplied so the same pass can be reused for
- * future enemy sprites. */
+ * future stage targets. */
 void stage_renderer_draw_silhouette_target(
     stage_renderer_t *renderer, const stage_flash_target_t *target);
 
@@ -464,10 +492,24 @@ void stage_renderer_draw_diagnostic(stage_renderer_t *renderer,
 void stage_renderer_draw_phase_diagnostic(stage_renderer_t *renderer,
                                           stage_render_phase_t phase,
                                           uint32_t frame_duration_us);
+
+void stage_renderer_draw_phase_diagnostic_with_lane_boundaries(
+    stage_renderer_t *renderer, stage_render_phase_t phase,
+    uint32_t frame_duration_us,
+    stage_renderer_lane_boundary_callback_t callback, void *context);
 #endif
 
 /* Release cached background metadata and clear the renderer handle. */
 void stage_renderer_shutdown(stage_renderer_t *renderer);
+
+/* Select the diagnostic glass source scale.  This only affects verified
+ * semitransparent tile descriptors; ordinary terrain remains unchanged. */
+void stage_renderer_set_glass_blend_half_strength(stage_renderer_t *renderer,
+                                                   bool half_strength);
+bool stage_renderer_get_glass_blend_half_strength(
+    const stage_renderer_t *renderer);
+const char *stage_renderer_glass_blend_variant_name(
+    const stage_renderer_t *renderer);
 
 #if STAGE_RENDERER_FRAME_PROFILING
 /* Complete the current frame after rdpq_detach_show().  The processing

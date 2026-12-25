@@ -53,6 +53,8 @@ typedef struct {
     uint32_t *ground_dash_dpad_activation_vblank_count;
     int *ground_dash_velocity_fp;
     int *ground_dash_ticks;
+    /* Optional Normal X dash-jump momentum ownership. */
+    int *air_dash_momentum_direction;
     int *jump_wall_check_grace_ticks;
     WallMovementState *wall_state;
     int *wall_side;
@@ -79,6 +81,7 @@ typedef struct {
     Character selected_character;
     int facing_left;
     int zero_saber_active;
+    int zero_saber_airborne;
     int move_left;
     int move_right;
     int moving;
@@ -99,6 +102,7 @@ typedef struct {
 typedef struct {
     int horizontal_position_changed;
     int dash_stepped;
+    int landed;
 } player_simulation_tick_result_t;
 
 typedef struct {

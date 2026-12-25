@@ -1,0 +1,9 @@
+/build/
+__pycache__/
+*.pyc
+*.d
+*.elf
+*.dfs
+*.map
+*.sym
+*.z64

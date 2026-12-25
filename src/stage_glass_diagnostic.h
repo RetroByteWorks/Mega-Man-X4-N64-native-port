@@ -14,10 +14,12 @@
 #endif
 
 #if STAGE_GLASS_BLEND_DIAGNOSTIC
-/* Render the isolated ST00_00 glass blend test. The function returns with no
- * RDP attachment active; the caller owns display_show(). */
-void stage_glass_blend_diagnostic_run(stage_renderer_t *renderer,
-                                      surface_t *display);
+/* Diagnostic-only gameplay controls and overlay. Both operate on the
+ * already-attached frame and never detach, wait, read back, allocate, or
+ * upload texture/TLUT data. */
+void stage_glass_blend_diagnostic_poll(stage_renderer_t *renderer,
+                                       joypad_buttons_t pressed);
+void stage_glass_blend_diagnostic_draw_overlay(stage_renderer_t *renderer);
 #endif
 
 #endif
