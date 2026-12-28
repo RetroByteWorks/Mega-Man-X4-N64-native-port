@@ -34,7 +34,7 @@ typedef enum {
     NORMAL_X_BUSTER_EFFECT_FULL,
 } NormalXBusterEffect;
 
-typedef struct {
+typedef struct NormalXBusterProjectile {
     int active;
     int launched;
     int launch_ticks;
@@ -80,6 +80,12 @@ typedef struct {
 } normal_x_shooting_state_t;
 
 void normal_x_shooting_init(normal_x_shooting_state_t *state);
+
+/* Build the same world-space attack descriptor used by stage-object collision
+ * for one launched projectile.  Enemy collision consumes the projectile only
+ * after this descriptor is accepted by a target. */
+bool normal_x_shooting_projectile_attack(
+    const NormalXBusterProjectile *projectile, combat_attack_t *attack);
 
 /* One and only one Normal X shooting update. Existing projectiles advance and
  * collide first; B events are then consumed in FIFO order and newly-created

@@ -95,6 +95,32 @@ static uint8_t weapon_id(NormalXBusterEffect effect)
     }
 }
 
+bool normal_x_shooting_projectile_attack(
+    const NormalXBusterProjectile *projectile, combat_attack_t *attack)
+{
+    int origin_x;
+    int origin_y;
+
+    if (!projectile || !attack || !projectile->active ||
+        !projectile->launched) {
+        return false;
+    }
+    origin_x = projectile->x_fp / PHYSICS_ONE +
+        (projectile->effect == NORMAL_X_BUSTER_EFFECT_FULL ? 32 : 16);
+    origin_y = projectile->y_fp / PHYSICS_ONE +
+        (projectile->effect == NORMAL_X_BUSTER_EFFECT_FULL ? 16 : 19);
+    *attack = (combat_attack_t){
+        .x = origin_x,
+        .y = origin_y,
+        .local_box = combat_box(projectile->effect),
+        .facing_left = projectile->facing_left != 0,
+        .token = projectile->combat_token,
+        .weapon_id = weapon_id(projectile->effect),
+        .consumes_on_hit = true,
+    };
+    return true;
+}
+
 static int spawn(normal_x_shooting_state_t *state,
                  int player_x_fp, int player_y_fp, int shoot_step,
                  int facing_left, int walking, int charge_ticks)
@@ -172,18 +198,10 @@ static void advance_projectiles(normal_x_shooting_state_t *state,
         projectile->x_fp += projectile->velocity_x_fp;
 
         if (collision_ready && objects && stage) {
-            int origin_x = projectile->x_fp / PHYSICS_ONE +
-                (projectile->effect == NORMAL_X_BUSTER_EFFECT_FULL ? 32 : 16);
-            int origin_y = projectile->y_fp / PHYSICS_ONE +
-                (projectile->effect == NORMAL_X_BUSTER_EFFECT_FULL ? 16 : 19);
             combat_attack_t attack = {
-                .x = origin_x, .y = origin_y,
-                .local_box = combat_box(projectile->effect),
-                .facing_left = projectile->facing_left != 0,
-                .token = projectile->combat_token,
-                .weapon_id = weapon_id(projectile->effect),
-                .consumes_on_hit = true,
+                0
             };
+            (void)normal_x_shooting_projectile_attack(projectile, &attack);
             if (stage_objects_apply_attack(objects, stage, &attack)) {
                 projectile->active = 0;
                 continue;

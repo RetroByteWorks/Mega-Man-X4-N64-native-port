@@ -133,6 +133,14 @@ bool stage_zero_saber_attack_for_step(
     int animation_index, int weapon_step, uint32_t slash_instance,
     stage_zero_saber_attack_t *attack);
 
+/* Build the shared combat descriptor once at the Zero Saber boundary.  The
+ * player-facing bool uses Zero's true-left convention; the generic combat
+ * helper retains its existing convention for X and other callers. */
+bool stage_zero_saber_build_combat_attack(
+    int player_x, int player_y, bool facing_left,
+    int animation_index, int weapon_step, uint32_t slash_instance,
+    combat_attack_t *attack);
+
 /* Build and submit one PS1-authentic ground/air-saber attack.  The caller owns
  * slash_instance and increments it only when a new saber object/slash starts;
  * the event value remains the PS1 per-window repeat-hit key. */

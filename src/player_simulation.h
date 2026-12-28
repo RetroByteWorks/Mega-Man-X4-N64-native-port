@@ -117,4 +117,17 @@ player_simulation_tick_result_t player_simulation_tick(
     const player_simulation_config_t *config,
     const player_simulation_input_t *input);
 
+/* Advance the source-equivalent damage slide using the same terrain probes as
+ * ordinary player simulation.  It intentionally owns no input edges, dash,
+ * wall, or attack transitions; the caller has already cancelled those states
+ * at the accepted-damage boundary. */
+player_simulation_tick_result_t player_damage_simulation_tick(
+    player_simulation_state_t *state,
+    const player_simulation_config_t *config,
+    const player_simulation_input_t *input,
+    int *horizontal_velocity_fp,
+    int horizontal_deceleration_fp,
+    int *damage_vertical_velocity_fp,
+    int damage_gravity_fp);
+
 #endif

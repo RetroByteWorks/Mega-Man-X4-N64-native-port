@@ -31,13 +31,14 @@ static const uint8_t rubble_animation_frames[14] = {
     4, 5, 6, 7, 14, 15, 16, 17, 12, 13, 8, 9, 10, 11,
 };
 
-/* D_80108504's per-target weapon damage entries.  In particular, the four
- * saber IDs remain invalid for the existing Sky Lagoon destructible cores;
- * this is intentional PS1 target immunity, not a global saber rule. */
+/* D_80108504's per-target weapon damage entries.  Saber IDs 0x18-0x1B are
+ * immune to the existing Sky Lagoon destructible cores; landing Saber 0x1C
+ * retains the PS1 damage value of three. */
 static const uint8_t core_damage_by_weapon[32] = {
     [0x00] = 3,
     [0x09] = 15,
     [0x12] = 8,
+    [0x1C] = 3,
 };
 
 static uint32_t stage_effect_random(stage_objects_t *objects)
@@ -411,6 +412,32 @@ bool stage_zero_saber_attack_for_step(
     return true;
 }
 
+bool stage_zero_saber_build_combat_attack(
+    int player_x, int player_y, bool facing_left,
+    int animation_index, int weapon_step, uint32_t slash_instance,
+    combat_attack_t *attack)
+{
+    stage_zero_saber_attack_t saber;
+
+    if (!attack || !stage_zero_saber_attack_for_step(
+            animation_index, weapon_step, slash_instance, &saber)) {
+        return false;
+    }
+    *attack = (combat_attack_t){
+        .x = player_x,
+        .y = player_y,
+        .local_box = saber.local_box,
+        /* combat_box_at's existing convention is retained for X; normalize
+         * Zero's true-left state exactly once at this boundary. */
+        .facing_left = !facing_left,
+        .token = saber.token,
+        .weapon_id = saber.weapon_id,
+        .damage = 0,
+        .consumes_on_hit = false,
+    };
+    return true;
+}
+
 combat_box_t stage_zero_saber_hitbox(int animation_index, int weapon_step,
                                      bool *active)
 {
@@ -432,23 +459,12 @@ bool stage_objects_apply_zero_saber_attack(
     int player_x, int player_y, bool facing_left,
     int animation_index, int weapon_step, uint32_t slash_instance)
 {
-    stage_zero_saber_attack_t saber;
     combat_attack_t attack;
 
-    if (!stage_zero_saber_attack_for_step(
-            animation_index, weapon_step, slash_instance,
-            &saber)) {
+    if (!stage_zero_saber_build_combat_attack(
+            player_x, player_y, facing_left, animation_index, weapon_step,
+            slash_instance, &attack)) {
         return false;
     }
-    attack = (combat_attack_t){
-        .x = player_x,
-        .y = player_y,
-        .local_box = saber.local_box,
-        .facing_left = facing_left,
-        .token = saber.token,
-        .weapon_id = saber.weapon_id,
-        .damage = 0,
-        .consumes_on_hit = false,
-    };
     return stage_objects_apply_attack(objects, stage, &attack);
 }

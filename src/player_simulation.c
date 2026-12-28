@@ -750,3 +750,147 @@ player_simulation_tick_result_t player_simulation_tick(
     return result;
 }
 
+player_simulation_tick_result_t player_damage_simulation_tick(
+    player_simulation_state_t *state,
+    const player_simulation_config_t *config,
+    const player_simulation_input_t *input,
+    int *horizontal_velocity_fp,
+    int horizontal_deceleration_fp,
+    int *damage_vertical_velocity_fp,
+    int damage_gravity_fp)
+{
+    player_simulation_tick_result_t result = { 0, 0, 0 };
+    int previous_player_x_fp;
+    int previous_player_y_fp;
+
+    if (!state || !config || !input || !horizontal_velocity_fp ||
+        !damage_vertical_velocity_fp) {
+        return result;
+    }
+    previous_player_x_fp = *state->player_x_fp;
+    previous_player_y_fp = *state->player_y_fp;
+
+    *state->ground_dash_active = 0;
+    *state->ground_dash_velocity_fp = 0;
+    *state->ground_dash_ticks = 0;
+    *state->dash_animation_state = DASH_ANIMATION_NONE;
+    *state->dash_animation_step = 0;
+    *state->dash_animation_ticks = 0;
+    *state->dash_animation_just_started = 0;
+    *state->wall_state = WALL_STATE_NONE;
+    *state->wall_side = 0;
+    *state->wall_timer = 0;
+
+    *state->player_x_fp += *horizontal_velocity_fp;
+    if (*horizontal_velocity_fp > 0) {
+        *horizontal_velocity_fp -= horizontal_deceleration_fp;
+        if (*horizontal_velocity_fp < 0) {
+            *horizontal_velocity_fp = 0;
+        }
+    } else if (*horizontal_velocity_fp < 0) {
+        *horizontal_velocity_fp += horizontal_deceleration_fp;
+        if (*horizontal_velocity_fp > 0) {
+            *horizontal_velocity_fp = 0;
+        }
+    }
+
+    int player_world_min_x = input->camera ? input->camera->min_x : 0;
+    if (*state->player_x_fp < player_world_min_x * PHYSICS_ONE) {
+        *state->player_x_fp = player_world_min_x * PHYSICS_ONE;
+        *horizontal_velocity_fp = 0;
+    } else if (*state->player_x_fp > config->player_world_max_x * PHYSICS_ONE) {
+        *state->player_x_fp = config->player_world_max_x * PHYSICS_ONE;
+        *horizontal_velocity_fp = 0;
+    }
+
+    if (input->collision_ready && input->stage && input->collision_bounds) {
+        int player_left = *state->player_x_fp / PHYSICS_ONE;
+        int horizontal_delta = *state->player_x_fp / PHYSICS_ONE -
+                               previous_player_x_fp / PHYSICS_ONE;
+        uint8_t flags = stage_collision_resolve_horizontal(
+            input->stage, &player_left, *state->player_y_fp / PHYSICS_ONE,
+            config->player_width, config->player_height,
+            input->collision_bounds, horizontal_delta);
+        if (flags & (STAGE_COLLISION_LEFT_WALL | STAGE_COLLISION_RIGHT_WALL)) {
+            *state->player_x_fp = player_left * PHYSICS_ONE;
+            *horizontal_velocity_fp = 0;
+        }
+    }
+
+    if (!*state->grounded) {
+        *state->player_y_fp += *damage_vertical_velocity_fp;
+        *damage_vertical_velocity_fp += damage_gravity_fp;
+        if (*damage_vertical_velocity_fp > config->max_fall_velocity_fp) {
+            *damage_vertical_velocity_fp = config->max_fall_velocity_fp;
+        }
+
+        if (input->collision_ready && input->stage && input->collision_bounds &&
+            *damage_vertical_velocity_fp < 0) {
+            int player_top = *state->player_y_fp / PHYSICS_ONE;
+            int player_left = *state->player_x_fp / PHYSICS_ONE;
+            if (stage_collision_resolve_ceiling(
+                    input->stage, &player_top, player_left,
+                    config->player_width, config->player_height,
+                    input->collision_bounds, player_top -
+                        previous_player_y_fp / PHYSICS_ONE) &
+                STAGE_COLLISION_CEILING) {
+                *state->player_y_fp = player_top * PHYSICS_ONE;
+                *damage_vertical_velocity_fp = 0;
+            }
+        }
+
+        if (input->collision_ready && input->stage && input->collision_bounds &&
+            *damage_vertical_velocity_fp >= 0) {
+            int surface_y;
+            uint8_t surface_attribute;
+            if (stage_collision_find_ground(
+                    input->stage, *state->player_x_fp / PHYSICS_ONE,
+                    previous_player_y_fp / PHYSICS_ONE,
+                    *state->player_y_fp / PHYSICS_ONE,
+                    config->player_width, config->player_height,
+                    input->collision_bounds, true, &surface_y,
+                    &surface_attribute)) {
+                *state->player_y_fp =
+                    (surface_y + STAGE_COLLISION_VISUAL_FOOT_OFFSET -
+                     config->player_height) * PHYSICS_ONE;
+                *damage_vertical_velocity_fp = 0;
+                *state->grounded = 1;
+                result.landed = 1;
+                (void)surface_attribute;
+            }
+        }
+        if (!result.landed && !input->collision_ready &&
+            *state->player_y_fp >= config->ground_y_fp) {
+            *state->player_y_fp = config->ground_y_fp;
+            *damage_vertical_velocity_fp = 0;
+            *state->grounded = 1;
+            result.landed = 1;
+        }
+    } else if (input->collision_ready && input->stage && input->collision_bounds) {
+        int surface_y;
+        uint8_t surface_attribute;
+        if (stage_collision_find_ground(
+                input->stage, *state->player_x_fp / PHYSICS_ONE,
+                *state->player_y_fp / PHYSICS_ONE,
+                *state->player_y_fp / PHYSICS_ONE,
+                config->player_width, config->player_height,
+                input->collision_bounds, false, &surface_y,
+                &surface_attribute)) {
+            *state->player_y_fp =
+                (surface_y + STAGE_COLLISION_VISUAL_FOOT_OFFSET -
+                 config->player_height) * PHYSICS_ONE;
+            (void)surface_attribute;
+        }
+    }
+
+    if (input->camera) {
+        stage_camera_update(
+            input->camera, *state->player_x_fp / PHYSICS_ONE +
+                config->player_width / 2,
+            *state->player_y_fp / PHYSICS_ONE);
+    }
+    result.horizontal_position_changed =
+        *state->player_x_fp / PHYSICS_ONE != previous_player_x_fp / PHYSICS_ONE;
+    return result;
+}
+

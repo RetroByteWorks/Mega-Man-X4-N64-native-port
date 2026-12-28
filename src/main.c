@@ -12,8 +12,16 @@
 #include "stage_loader.h"
 #include "combat.h"
 #include "combat_effects.h"
+#include "player_health.h"
+#include "player_health_hud.h"
+#include "player_damage_reaction.h"
+#include "player_death_sequence.h"
 #include "gameplay_clock_trace.h"
 #include "stage_objects.h"
+#include "stage_enemy_static.h"
+#if STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
+#include "stage_enemy_framebuffer_diagnostic.h"
+#endif
 #include "stage_renderer.h"
 #include "stage_renderer_benchmark.h"
 #include "hardware_budget_diagnostic.h"
@@ -24,6 +32,8 @@
 #include "player_wall_logic.h"
 #include "player_simulation.h"
 #include "player_simulation_scheduler.h"
+#include "zero_dash_saber_transition.h"
+#include "zero_saber.h"
 #include "normal_x_shooting.h"
 #include "normal_x_presentation.h"
 #include "directional_input.h"
@@ -32,6 +42,10 @@
 /* Keep stage loading compiled but inactive until runtime rendering is ready. */
 #ifndef STAGE_LOADING_ENABLED
 #define STAGE_LOADING_ENABLED 0
+#endif
+
+#ifndef STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
+#define STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC 0
 #endif
 
 /* The immutable palette path is the active validation mechanism.  Keep the
@@ -69,6 +83,182 @@ static void stage_draw_st00_sky(void)
     rdpq_mode_pop();
 }
 #endif
+
+static uint8_t player_health_character_for_selection(Character character)
+{
+    return character == CHARACTER_ZERO
+        ? PLAYER_HEALTH_CHARACTER_ZERO
+        : PLAYER_HEALTH_CHARACTER_NORMAL_X;
+}
+
+static color_t player_health_hud_color(
+    player_health_hud_color_t color)
+{
+    switch (color) {
+    case PLAYER_HEALTH_HUD_COLOR_LOW:
+        /* PS1 D_800F312C[1] = 0x33BF, expanded from RGB555. */
+        return RGBA32(255, 235, 99, 255);
+    case PLAYER_HEALTH_HUD_COLOR_DRAIN:
+        /* PS1 D_800F312C[2] = 0x0898, expanded from RGB555. */
+        return RGBA32(197, 33, 16, 255);
+    case PLAYER_HEALTH_HUD_COLOR_NORMAL:
+    default:
+        /* PS1 D_800F312C[0] = 0x2341, expanded from RGB555. */
+        return RGBA32(8, 212, 66, 255);
+    }
+}
+
+static sprite_t *player_health_hud_frame_sprites[PLAYER_HEALTH_HUD_FRAME_COUNT];
+
+static void draw_player_health_hud(const player_health_state_t *health)
+{
+    player_health_hud_geometry_t geometry;
+    uint8_t frame_index;
+    int frame_x;
+    int frame_y;
+    int frame_width;
+    int frame_height;
+
+    if (!player_health_hud_geometry(health, &geometry)) {
+        return;
+    }
+
+    /* The composed CI4 sprite has the descriptor bounds cropped out, so its
+     * draw origin is the exact source screen-space bounds.  This candidate
+     * submits the frame before the existing solid meter fill below. */
+    if (player_health_hud_frame_index(geometry.max_hp, &frame_index) &&
+        player_health_hud_frame_geometry(frame_index, &frame_x, &frame_y,
+                                         &frame_width, &frame_height) &&
+        player_health_hud_frame_sprites[frame_index] &&
+        player_health_hud_frame_sprites[frame_index]->width == frame_width &&
+        player_health_hud_frame_sprites[frame_index]->height == frame_height) {
+        rdpq_set_mode_standard();
+        rdpq_mode_tlut(TLUT_RGBA16);
+        rdpq_mode_alphacompare(1);
+        rdpq_sprite_blit(player_health_hud_frame_sprites[frame_index],
+                         frame_x, frame_y, NULL);
+    }
+
+    /* Keep the existing solid, screen-space fill geometry and color selection,
+     * but submit it after the frame so the meter interior remains a solid bar
+     * without changing its HP-driven bounds. */
+    if (geometry.filled_height != 0) {
+        rdpq_set_mode_fill(player_health_hud_color(geometry.fill_color));
+        rdpq_fill_rectangle(geometry.x0, geometry.filled_top,
+                            geometry.x1, geometry.bottom);
+    }
+    rdpq_set_mode_standard();
+}
+
+#if G6_PLAYER_DAMAGE_DIAGNOSTICS
+static void g6_damage_log_contact(
+    uint8_t character_id, uint32_t enemy_index, const combat_box_t *hurtbox,
+    const combat_attack_t *attack, bool intersects, const char *reason,
+    const player_health_state_t *health);
+#endif
+
+static bool stage_apply_train_soldier_contact_damage(
+    const stage_enemy_static_pool_t *pool, int player_x, int player_y,
+    bool player_facing_left, uint8_t player_character,
+    player_health_state_t *health, bool *hit_facing_out)
+{
+    const combat_box_t *local_box;
+    combat_box_t player_world_box;
+    combat_hurtbox_t player_hurtbox;
+    int combat_origin_offset_x;
+    int combat_origin_offset_y;
+
+    if (hit_facing_out) {
+        *hit_facing_out = false;
+    }
+    if (!pool || !health || player_health_current(health) == 0) {
+#if G6_PLAYER_DAMAGE_DIAGNOSTICS
+        debugf("g6-damage-contact: character=%u enemy=%u intersection=0 "
+               "reason=hp_zero_or_invalid hp=%u immunity=%u\n",
+               (unsigned)player_character, 0u,
+               (unsigned)player_health_current(health),
+               (unsigned)player_health_immunity_ticks(health));
+#endif
+        return false;
+    }
+    /* player_x/player_y are the top-left of the runtime canvas.  The PS1
+     * hurtbox descriptors use the player object origin; Zero's source canvas
+     * origin is (24,40), while Normal X retains the existing (0,0) contract.
+     */
+    player_health_combat_origin_offset(
+        player_character, &combat_origin_offset_x, &combat_origin_offset_y);
+    player_x += combat_origin_offset_x;
+    player_y += combat_origin_offset_y;
+    local_box = player_health_default_hurtbox(player_character);
+    if (!local_box || !player_health_world_hurtbox(
+            player_character, PLAYER_HURTBOX_DESCRIPTOR_1,
+            player_x, player_y, player_facing_left, &player_world_box)) {
+#if G6_PLAYER_DAMAGE_DIAGNOSTICS
+        debugf("g6-damage-contact: character=%u enemy=%u intersection=0 "
+               "reason=hurtbox_unavailable player_origin=(%d,%d)\n",
+               (unsigned)player_character, 0u, player_x, player_y);
+#endif
+        return false;
+    }
+    player_hurtbox = (combat_hurtbox_t){
+        .x = player_world_box.x,
+        .y = player_world_box.y,
+        .local_box = { 0, 0, player_world_box.width,
+                       player_world_box.height },
+        .hp = player_health_current(health),
+        .max_hp = player_health_max(health),
+    };
+    for (uint32_t index = 0;
+         index < STAGE_TRAIN_SOLDIER_PLACEMENT_COUNT; index++) {
+        combat_attack_t contact_attack;
+        player_health_damage_result_t result;
+        uint8_t previous_hp;
+
+        bool has_contact_attack =
+            stage_enemy_static_pool_contact_attack_at(
+                pool, index, &contact_attack);
+        if (!has_contact_attack ||
+            !combat_attack_intersects(&contact_attack, &player_hurtbox)) {
+#if G6_PLAYER_DAMAGE_DIAGNOSTICS
+            if (has_contact_attack) {
+                g6_damage_log_contact(player_character, index, &player_world_box,
+                                      &contact_attack, false,
+                                      "geometry_no_intersection", health);
+            }
+#endif
+            continue;
+        }
+#if G6_PLAYER_DAMAGE_DIAGNOSTICS
+        g6_damage_log_contact(player_character, index, &player_world_box,
+                              &contact_attack, true, "intersection", health);
+#endif
+        previous_hp = player_health_current(health);
+        result = player_health_apply_contact_damage(
+            health, STAGE_TRAIN_SOLDIER_CONTACT_DAMAGE);
+        if (result == PLAYER_HEALTH_DAMAGE_APPLIED ||
+            result == PLAYER_HEALTH_DAMAGE_DEPLETED) {
+            if (hit_facing_out) {
+                *hit_facing_out = contact_attack.facing_left;
+            }
+            debugf("player-contact-damage: enemy=%u previous_hp=%u damage=%u "
+                   "remaining_hp=%u immunity_ticks=%u\n",
+                   (unsigned)index, (unsigned)previous_hp,
+                   (unsigned)STAGE_TRAIN_SOLDIER_CONTACT_DAMAGE,
+                   (unsigned)player_health_current(health),
+                   (unsigned)player_health_immunity_ticks(health));
+            player_hurtbox.hp = player_health_current(health);
+            return true;
+        }
+#if G6_PLAYER_DAMAGE_DIAGNOSTICS
+        g6_damage_log_contact(player_character, index, &player_world_box,
+                              &contact_attack, true,
+                              result == PLAYER_HEALTH_DAMAGE_IMMUNE
+                                  ? "immunity_rejected" : "damage_rejected",
+                              health);
+#endif
+    }
+    return false;
+}
 
 #if STAGE_LOADING_ENABLED && STAGE_SUBSTAGE == 0
 static void stage_configure_st00_visual_layers(stage_renderer_config_t *config)
@@ -181,6 +371,291 @@ static void stage_draw_st00_searchlight_lane(uint8_t ordering_lane,
  * double-tap dash path.  This observes the path without changing it. */
 #ifndef NORMAL_X_DASH_INPUT_DIAGNOSTICS
 #define NORMAL_X_DASH_INPUT_DIAGNOSTICS 0
+#endif
+
+/* Set to 1 for bounded ISViewer tracing of the G6 player-damage production
+ * path.  This observes state/resource selection and contact rejection without
+ * changing simulation, collision, health, or rendering decisions. */
+#ifndef G6_PLAYER_DAMAGE_DIAGNOSTICS
+#define G6_PLAYER_DAMAGE_DIAGNOSTICS 0
+#endif
+
+#if G6_PLAYER_DAMAGE_DIAGNOSTICS
+static sprite_t *g6_hurt_trace_sprite;
+static uint8_t g6_hurt_trace_character;
+static uint8_t g6_hurt_trace_hurt_type;
+static uint8_t g6_hurt_trace_step;
+static uint8_t g6_hurt_trace_frame;
+static bool g6_hurt_trace_active;
+static uint32_t g6_hurt_trace_submission_count;
+static bool g6_hurt_trace_last_report_valid;
+static uint8_t g6_hurt_trace_last_character;
+static uint8_t g6_hurt_trace_last_hurt_type;
+static uint8_t g6_hurt_trace_last_step;
+static uint8_t g6_hurt_trace_last_frame;
+static sprite_t *g6_hurt_trace_last_sprite;
+
+static void g6_damage_asset_path(char *path, size_t path_size,
+                                 uint8_t character, uint8_t hurt_type,
+                                 uint8_t step)
+{
+    const char *root = character == PLAYER_HEALTH_CHARACTER_ZERO
+        ? "Zero" : "X/Normal X";
+    snprintf(path, path_size,
+             "rom:/%s/damage/animation_%02x/step_%02u.sprite",
+             root, (unsigned)(0x20u + hurt_type), (unsigned)step);
+}
+
+static bool g6_damage_trace_key_is_new(void)
+{
+    return !g6_hurt_trace_last_report_valid ||
+           g6_hurt_trace_last_character != g6_hurt_trace_character ||
+           g6_hurt_trace_last_hurt_type != g6_hurt_trace_hurt_type ||
+           g6_hurt_trace_last_step != g6_hurt_trace_step ||
+           g6_hurt_trace_last_frame != g6_hurt_trace_frame ||
+           g6_hurt_trace_last_sprite != g6_hurt_trace_sprite;
+}
+
+static void g6_damage_trace_mark_reported(void)
+{
+    g6_hurt_trace_last_report_valid = true;
+    g6_hurt_trace_last_character = g6_hurt_trace_character;
+    g6_hurt_trace_last_hurt_type = g6_hurt_trace_hurt_type;
+    g6_hurt_trace_last_step = g6_hurt_trace_step;
+    g6_hurt_trace_last_frame = g6_hurt_trace_frame;
+    g6_hurt_trace_last_sprite = g6_hurt_trace_sprite;
+}
+
+static void g6_damage_log_hurt_transition(
+    Character selected_character, const player_damage_reaction_state_t *reaction,
+    bool death_active)
+{
+    static bool valid;
+    static bool last_active;
+    static uint8_t last_selected;
+    bool active = reaction && reaction->active;
+
+    if (valid && last_active == active &&
+        last_selected == (uint8_t)selected_character) {
+        return;
+    }
+    valid = true;
+    last_active = active;
+    last_selected = (uint8_t)selected_character;
+    debugf("g6-hurt-transition: selected=%u player_state=%s "
+           "reaction_character=%u hurt_animation=0x%02X "
+           "frame_index=%u resolved_frame=0x%02X "
+           "ps1_reference_animation=0x21 ps1_reference_frame=0x6A "
+           "death_active=%u\n",
+           (unsigned)selected_character,
+           active ? "hurt" : (death_active ? "death" : "normal"),
+           reaction ? (unsigned)reaction->character_id : 0xFFu,
+           active ? (unsigned)(0x20u + reaction->hurt_type) : 0u,
+           active ? (unsigned)reaction->animation_step : 0xFFu,
+           active ? (unsigned)player_damage_reaction_frame_id(reaction) : 0xFFu,
+           death_active ? 1u : 0u);
+}
+
+static void g6_damage_trace_prepare(
+    Character selected_character, const player_damage_reaction_state_t *reaction,
+    sprite_t *sprite)
+{
+    g6_hurt_trace_active = reaction && reaction->active &&
+        selected_character == CHARACTER_NORMAL_X;
+    g6_hurt_trace_sprite = g6_hurt_trace_active ? sprite : NULL;
+    g6_hurt_trace_character = reaction ? reaction->character_id : 0xFFu;
+    g6_hurt_trace_hurt_type = reaction ? reaction->hurt_type : 0u;
+    g6_hurt_trace_step = reaction ? reaction->animation_step : 0xFFu;
+    g6_hurt_trace_frame = g6_hurt_trace_active
+        ? player_damage_reaction_frame_id(reaction) : 0xFFu;
+    g6_hurt_trace_submission_count = 0;
+}
+
+static void g6_damage_log_hurt_submission(
+    sprite_t *sprite, const char *renderer, const char *command,
+    bool fallback)
+{
+    char path[112];
+    tex_format_t format;
+    bool new_key;
+
+    if (!g6_hurt_trace_active || !sprite || sprite != g6_hurt_trace_sprite) {
+        return;
+    }
+    new_key = g6_damage_trace_key_is_new();
+    g6_hurt_trace_submission_count++;
+    if (!new_key && g6_hurt_trace_submission_count == 1) {
+        return;
+    }
+    g6_damage_asset_path(path, sizeof(path), g6_hurt_trace_character,
+                         g6_hurt_trace_hurt_type, g6_hurt_trace_step);
+    format = sprite_get_format(sprite);
+    debugf("g6-hurt-submit: selected=%u reaction_character=%u "
+           "hurt_animation=0x%02X frame_index=%u resolved_frame=0x%02X "
+           "asset_path=%s sprite=%p dimensions=%ux%u format=%s "
+           "palette_colors=%d palette_index=%u tlut=%s renderer=%s "
+           "command=%s fallback=%u duplicate=%u\n",
+           (unsigned)CHARACTER_NORMAL_X,
+           (unsigned)g6_hurt_trace_character,
+           (unsigned)(0x20u + g6_hurt_trace_hurt_type),
+           (unsigned)g6_hurt_trace_step, (unsigned)g6_hurt_trace_frame,
+           path, (void *)sprite, (unsigned)sprite->width,
+           (unsigned)sprite->height, tex_format_name(format),
+           sprite_get_palette_used_colors(sprite), 0u,
+           (format == FMT_CI4 || format == FMT_CI8) ? "auto_sprite_blit" : "none",
+           renderer ? renderer : "unknown", command ? command : "unknown",
+           fallback ? 1u : 0u,
+           g6_hurt_trace_submission_count > 1 ? 1u : 0u);
+    g6_damage_trace_mark_reported();
+}
+
+static void g6_damage_log_hurt_no_submission(void)
+{
+    if (!g6_hurt_trace_active || !g6_hurt_trace_sprite ||
+        !g6_damage_trace_key_is_new()) {
+        return;
+    }
+    debugf("g6-hurt-submit: selected=%u reaction_character=%u "
+           "hurt_animation=0x%02X frame_index=%u resolved_frame=0x%02X "
+           "asset_path=unsubmitted sprite=%p renderer=none command=none "
+           "fallback=0 duplicate=0\n",
+           (unsigned)CHARACTER_NORMAL_X, (unsigned)g6_hurt_trace_character,
+           (unsigned)(0x20u + g6_hurt_trace_hurt_type),
+           (unsigned)g6_hurt_trace_step, (unsigned)g6_hurt_trace_frame,
+           (void *)g6_hurt_trace_sprite);
+    g6_damage_trace_mark_reported();
+}
+
+static void g6_damage_log_presentation(
+    Character selected_character, const player_damage_reaction_state_t *reaction,
+    bool death_active, bool death_rendering, uint8_t frame_id,
+    uint8_t hurt_type, uint8_t step, const char *branch, sprite_t *sprite)
+{
+    static bool valid;
+    static uint8_t last_selected;
+    static uint8_t last_reaction_character;
+    static uint8_t last_hurt_type;
+    static uint8_t last_step;
+    static uint8_t last_frame;
+    static uint8_t last_branch;
+    static uint16_t last_width;
+    static uint16_t last_height;
+    uint8_t branch_id = branch && branch[0] == 'd' && branch[1] == 'e' ? 1u :
+                        branch && branch[0] == 'd' && branch[1] == 'a' ? 2u :
+                        branch && branch[0] == 'h' ? 3u : 0u;
+    uint8_t reaction_character = reaction ? reaction->character_id : 0xFFu;
+    uint16_t width = sprite ? sprite->width : 0u;
+    uint16_t height = sprite ? sprite->height : 0u;
+    if (valid && last_selected == (uint8_t)selected_character &&
+        last_reaction_character == reaction_character &&
+        last_hurt_type == hurt_type && last_step == step &&
+        last_frame == frame_id && last_branch == branch_id &&
+        last_width == width && last_height == height) {
+        return;
+    }
+    valid = true;
+    last_selected = (uint8_t)selected_character;
+    last_reaction_character = reaction_character;
+    last_hurt_type = hurt_type;
+    last_step = step;
+    last_frame = frame_id;
+    last_branch = branch_id;
+    last_width = width;
+    last_height = height;
+    if (reaction_character == PLAYER_HEALTH_CHARACTER_ZERO) {
+        const char *root = "Zero";
+        debugf("g6-damage-present: selected=%u reaction_character=%u "
+               "hurt_animation=0x%02X step=%u frame=0x%02X "
+               "sprite=rom:/%s/damage/animation_%02x/step_%02u.sprite "
+               "dimensions=%ux%u branch=%s death_active=%u visible=%u\n",
+               (unsigned)selected_character, (unsigned)reaction_character,
+               (unsigned)(0x20u + hurt_type), (unsigned)step,
+               (unsigned)frame_id, root, (unsigned)(0x20u + hurt_type),
+               (unsigned)step, (unsigned)width, (unsigned)height,
+               branch ? branch : "none", death_active ? 1u : 0u,
+               death_rendering ? 1u : 0u);
+    } else {
+        const char *root = "X/Normal X";
+        debugf("g6-damage-present: selected=%u reaction_character=%u "
+               "hurt_animation=0x%02X step=%u frame=0x%02X "
+               "sprite=rom:/%s/damage/animation_%02x/step_%02u.sprite "
+               "dimensions=%ux%u branch=%s death_active=%u visible=%u\n",
+               (unsigned)selected_character, (unsigned)reaction_character,
+               (unsigned)(0x20u + hurt_type), (unsigned)step,
+               (unsigned)frame_id, root, (unsigned)(0x20u + hurt_type),
+               (unsigned)step, (unsigned)width, (unsigned)height,
+               branch ? branch : "none", death_active ? 1u : 0u,
+               death_rendering ? 1u : 0u);
+    }
+}
+
+static void g6_damage_log_contact(
+    uint8_t character_id, uint32_t enemy_index, const combat_box_t *hurtbox,
+    const combat_attack_t *attack, bool intersects, const char *reason,
+    const player_health_state_t *health)
+{
+    static bool valid;
+    static uint8_t last_character;
+    static uint32_t last_enemy;
+    static uint8_t last_intersects;
+    static uint8_t last_reason;
+    uint8_t reason_id = reason && reason[0] == 'g' ? 1u :
+                        reason && reason[0] == 'i' ? 2u :
+                        reason && reason[0] == 'h' ? 3u : 4u;
+    if (valid && last_character == character_id && last_enemy == enemy_index &&
+        last_intersects == (uint8_t)intersects && last_reason == reason_id) {
+        return;
+    }
+    valid = true;
+    last_character = character_id;
+    last_enemy = enemy_index;
+    last_intersects = (uint8_t)intersects;
+    last_reason = reason_id;
+    debugf("g6-damage-contact: character=%u enemy=%u intersection=%u "
+           "reason=%s hp=%u immunity=%u hurtbox=(%d,%d,%u,%u) "
+           "attack=(%d,%d,%d,%d)\n",
+           (unsigned)character_id, (unsigned)enemy_index,
+           intersects ? 1u : 0u, reason ? reason : "unknown",
+           (unsigned)player_health_current(health),
+           (unsigned)player_health_immunity_ticks(health),
+           hurtbox ? hurtbox->x : 0, hurtbox ? hurtbox->y : 0,
+           hurtbox ? (unsigned)hurtbox->width : 0u,
+           hurtbox ? (unsigned)hurtbox->height : 0u,
+           attack ? attack->x : 0, attack ? attack->y : 0,
+           attack ? attack->local_box.x : 0,
+           attack ? attack->local_box.width : 0);
+}
+
+static void g6_damage_log_runtime_state(
+    Character selected_character, const player_health_state_t *health,
+    const player_damage_reaction_state_t *reaction,
+    const player_death_sequence_state_t *death)
+{
+    static bool valid;
+    static uint8_t last_selected;
+    static uint8_t last_hp;
+    static uint8_t last_hurt_active;
+    static uint8_t last_death_active;
+    uint8_t hp = player_health_current(health);
+    uint8_t immunity = player_health_immunity_ticks(health);
+    uint8_t hurt_active = reaction && reaction->active ? 1u : 0u;
+    uint8_t death_active = player_death_sequence_is_active(death) ? 1u : 0u;
+    if (valid && last_selected == (uint8_t)selected_character &&
+        last_hp == hp &&
+        last_hurt_active == hurt_active && last_death_active == death_active) {
+        return;
+    }
+    valid = true;
+    last_selected = (uint8_t)selected_character;
+    last_hp = hp;
+    last_hurt_active = hurt_active;
+    last_death_active = death_active;
+    debugf("g6-damage-state: selected=%u initial_or_transition=1 hp=%u/%u "
+           "death_active=%u hurt_active=%u immunity=%u\n",
+           (unsigned)selected_character, (unsigned)hp,
+           (unsigned)player_health_max(health), (unsigned)death_active,
+           (unsigned)hurt_active, (unsigned)immunity);
+}
 #endif
 
 /* Set to 1 for event-based ISViewer tracing of simultaneous camera movement,
@@ -478,6 +953,70 @@ static sprite_t *startup_profile_sprite_load(const char *path)
  * profiler to observe every sprite load from this translation unit. */
 #define sprite_load(path) startup_profile_sprite_load(path)
 
+static void load_player_damage_sprites(
+    sprite_t *sprites[PLAYER_DAMAGE_REACTION_HURT_TYPE_COUNT]
+                       [PLAYER_DAMAGE_REACTION_MAX_STEPS],
+    uint8_t character_id)
+{
+    const char *root = character_id == PLAYER_HEALTH_CHARACTER_ZERO
+        ? "Zero" : "X/Normal X";
+    for (uint8_t hurt_type = 1;
+         hurt_type <= PLAYER_DAMAGE_REACTION_HURT_TYPE_COUNT; hurt_type++) {
+        uint8_t step_count = player_damage_reaction_step_count(
+            character_id, hurt_type);
+        for (uint8_t step = 0; step < step_count; step++) {
+            char path[112];
+            snprintf(path, sizeof(path),
+                     "rom:/%s/damage/animation_%02x/step_%02u.sprite",
+                     root, 0x20u + hurt_type, (unsigned)step);
+            sprites[hurt_type - 1u][step] = sprite_load(path);
+            if (!sprites[hurt_type - 1u][step]) {
+                debugf("player-damage: asset-load-failure character=%u "
+                       "hurt_type=%u step=%u asset=%s\n",
+                       (unsigned)character_id, (unsigned)hurt_type,
+                       (unsigned)step, path);
+#if G6_PLAYER_DAMAGE_DIAGNOSTICS
+            } else if (character_id == PLAYER_HEALTH_CHARACTER_NORMAL_X) {
+                sprite_t *sprite = sprites[hurt_type - 1u][step];
+                tex_format_t format = sprite_get_format(sprite);
+                debugf("g6-hurt-asset-load: character=%u hurt_animation=0x%02X "
+                       "frame_index=%u asset_path=%s sprite=%p "
+                       "dimensions=%ux%u format=%s palette_colors=%d "
+                       "palette_index=%u tlut=%s\n",
+                       (unsigned)character_id, (unsigned)(0x20u + hurt_type),
+                       (unsigned)step, path, (void *)sprite,
+                       (unsigned)sprite->width, (unsigned)sprite->height,
+                       tex_format_name(format),
+                       sprite_get_palette_used_colors(sprite), 0u,
+                       (format == FMT_CI4 || format == FMT_CI8)
+                           ? "auto_sprite_blit" : "none");
+#endif
+            }
+        }
+    }
+}
+
+static void load_player_death_orb_sprites(
+    sprite_t *sprites[PLAYER_DEATH_ORB_FRAME_LAST -
+                      PLAYER_DEATH_ORB_FRAME_FIRST + 1],
+    uint8_t character_id)
+{
+    const char *root = character_id == PLAYER_HEALTH_CHARACTER_ZERO
+        ? "Zero" : "X";
+    for (uint8_t frame_id = PLAYER_DEATH_ORB_FRAME_FIRST;
+         frame_id <= PLAYER_DEATH_ORB_FRAME_LAST; frame_id++) {
+        char path[80];
+        snprintf(path, sizeof(path), "rom:/%s/death_orb/frame_%02X.sprite",
+                 root, frame_id);
+        sprites[frame_id - PLAYER_DEATH_ORB_FRAME_FIRST] = sprite_load(path);
+        if (!sprites[frame_id - PLAYER_DEATH_ORB_FRAME_FIRST]) {
+            debugf("player-death: orb asset-load-failure character=%u "
+                   "frame=0x%02X asset=%s\n", (unsigned)character_id,
+                   (unsigned)frame_id, path);
+        }
+    }
+}
+
 static void count_display_vblank(void) {
     display_vblank_count++;
     display_last_vblank_ticks = TICKS_READ();
@@ -698,6 +1237,40 @@ static void draw_stage_combat_effects(
                camera_world_x, camera_world_y);
     }
 #endif
+}
+
+static void draw_player_death_orbs(
+    const player_death_sequence_state_t *death,
+    sprite_t *const *sprites, int character_id,
+    int camera_world_x, int camera_world_y)
+{
+    player_death_orb_draw_item_t items[PLAYER_DEATH_ORB_CAPACITY];
+    size_t count;
+
+    if (!death || !sprites || character_id < 0 || character_id > 1) {
+        return;
+    }
+    count = player_death_sequence_build_render_list(
+        death, items, PLAYER_DEATH_ORB_CAPACITY);
+    if (count == 0) {
+        return;
+    }
+    rdpq_mode_push();
+    rdpq_set_mode_standard();
+    rdpq_mode_tlut(TLUT_RGBA16);
+    rdpq_mode_alphacompare(1);
+    for (size_t index = 0; index < count; index++) {
+        const player_death_orb_draw_item_t *item = &items[index];
+        sprite_t *sprite = sprites[item->frame_id -
+                                   PLAYER_DEATH_ORB_FRAME_FIRST];
+        int origin = item->frame_id == PLAYER_DEATH_ORB_FRAME_LAST ? 8 : 16;
+        if (sprite) {
+            rdpq_sprite_blit(sprite,
+                             item->world_x - camera_world_x - origin,
+                             item->world_y - camera_world_y - origin, NULL);
+        }
+    }
+    rdpq_mode_pop();
 }
 
 #if !STAGE_CORE_PALETTE_SILHOUETTE_ENABLED
@@ -1021,102 +1594,15 @@ static void zero_animation_sequence(int animation_id, const int **frames,
     }
 }
 
-#define ZERO_SABER_ANIMATION_COUNT 5
-#define ZERO_SABER_MAX_PLAYER_STEPS 19
-#define ZERO_SABER_MAX_WEAPON_STEPS 13
 #define ZERO_SABER_CANVAS_WIDTH 256
 #define ZERO_SABER_CANVAS_HEIGHT 96
 #define ZERO_SABER_CANVAS_ORIGIN_X 128
 #define ZERO_SABER_CANVAS_ORIGIN_Y 40
 #define ZERO_SABER_BASE_CANVAS_ORIGIN_X 24
 
-static const int zero_saber_animation_ids[ZERO_SABER_ANIMATION_COUNT] = {
-    0x58, 0x59, 0x5A, 0x5B, 0x5C,
-};
-static const int zero_saber_player_step_counts[ZERO_SABER_ANIMATION_COUNT] = {
-    18, 17, 19, 10, 10,
-};
-static const int zero_saber_weapon_animation_ids[ZERO_SABER_ANIMATION_COUNT] = {
-    0x70, 0x71, 0x72, 0x73, 0x74,
-};
-static const int zero_saber_weapon_step_counts[ZERO_SABER_ANIMATION_COUNT] = {
-    10, 12, 13, 9, 9,
-};
 static const int zero_saber_player_canvas_heights[ZERO_SABER_ANIMATION_COUNT] = {
     96, 96, 96, 128, 128,
 };
-
-// PL01 D_8011A898, D_8011A8E0, and D_8011A924.
-static const int zero_saber_58_durations[18] = {
-    1, 1, 1, 1, 1, 1, 2, 2, 2, 3, 4, 2, 2, 2, 4, 6, 4, 96,
-};
-static const uint8_t zero_saber_58_events[18] = {
-    0, 0, 0x80, 0, 0, 0, 0, 0x20, 0x20, 0x20, 0x20, 0,
-    0x40, 0x40, 0x40, 0x40, 0x40, 0x40,
-};
-static const int zero_saber_59_durations[17] = {
-    2, 1, 2, 2, 1, 2, 2, 2, 2, 3, 4, 2, 2, 4, 6, 4, 96,
-};
-static const uint8_t zero_saber_59_events[17] = {
-    0, 0, 0, 0, 0, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0,
-    0x40, 0x40, 0x40, 0x40, 0x40,
-};
-static const int zero_saber_5a_durations[19] = {
-    1, 1, 1, 1, 2, 1, 1, 1, 2, 2, 3, 4, 6, 4, 2, 4, 6, 4, 96,
-};
-static const uint8_t zero_saber_5a_events[19] = {
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x40, 0x40,
-    0x40, 0x40, 0x40,
-};
-static const int zero_saber_5b_durations[10] = {
-    1, 1, 1, 1, 1, 1, 1, 2, 4, 96,
-};
-static const uint8_t zero_saber_5b_events[10] = {
-    0x80, 1, 2, 3, 4, 5, 6, 7, 72, 73,
-};
-static const int zero_saber_5c_durations[10] = {
-    1, 1, 1, 1, 1, 1, 1, 2, 4, 96,
-};
-static const uint8_t zero_saber_5c_events[10] = {
-    0x80, 1, 2, 3, 4, 5, 6, 7, 72, 73,
-};
-static const int zero_saber_weapon_70_durations[10] = {
-    1, 1, 1, 1, 2, 2, 2, 3, 4, 96,
-};
-static const int zero_saber_weapon_71_durations[12] = {
-    2, 1, 2, 2, 1, 2, 2, 2, 2, 3, 4, 96,
-};
-static const int zero_saber_weapon_72_durations[13] = {
-    1, 1, 1, 1, 2, 1, 1, 1, 2, 2, 3, 4, 96,
-};
-static const int zero_saber_weapon_73_durations[9] = {
-    1, 1, 1, 1, 1, 1, 1, 2, 96,
-};
-static const int zero_saber_weapon_74_durations[9] = {
-    1, 1, 1, 1, 1, 1, 1, 2, 96,
-};
-
-static void zero_saber_player_timing(int animation_index, const int **durations,
-                                     const uint8_t **events, int *count) {
-    switch (animation_index) {
-        case 0: *durations = zero_saber_58_durations; *events = zero_saber_58_events; *count = 18; break;
-        case 1: *durations = zero_saber_59_durations; *events = zero_saber_59_events; *count = 17; break;
-        case 2: *durations = zero_saber_5a_durations; *events = zero_saber_5a_events; *count = 19; break;
-        case 3: *durations = zero_saber_5b_durations; *events = zero_saber_5b_events; *count = 10; break;
-        default: *durations = zero_saber_5c_durations; *events = zero_saber_5c_events; *count = 10; break;
-    }
-}
-
-static void zero_saber_weapon_timing(int animation_index, const int **durations,
-                                     int *count) {
-    switch (animation_index) {
-        case 0: *durations = zero_saber_weapon_70_durations; *count = 10; break;
-        case 1: *durations = zero_saber_weapon_71_durations; *count = 12; break;
-        case 2: *durations = zero_saber_weapon_72_durations; *count = 13; break;
-        case 3: *durations = zero_saber_weapon_73_durations; *count = 9; break;
-        default: *durations = zero_saber_weapon_74_durations; *count = 9; break;
-    }
-}
 
 
 // Fourth Armor frame indices and durations come from the generated atlas manifest.
@@ -1424,10 +1910,21 @@ static void emit_player_render_item(const render_queue_item_t *item,
         }
         rdpq_set_mode_standard();
         rdpq_mode_alphacompare(1);
+#if G6_PLAYER_DAMAGE_DIAGNOSTICS
+        g6_damage_log_hurt_submission(
+            command->sprite, "emit_player_render_item:rdpq_sprite_blit",
+            "full_sprite", false);
+#endif
         rdpq_sprite_blit(command->sprite, command->x, command->y,
                          &(rdpq_blitparms_t){
                              .flip_x = command->flip_x,
                          });
+#if STAGE_LOADING_ENABLED && STAGE_SUBSTAGE == 0 && \
+    STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
+        if (item->order.object_id == STAGE_TRAIN_SOLDIER_OBJECT_ID) {
+            stage_enemy_framebuffer_diagnostic_enemy_emitted(item);
+        }
+#endif
         return;
     }
 
@@ -1440,6 +1937,11 @@ static void emit_player_render_item(const render_queue_item_t *item,
             command->source.width,
             command->source.height,
         };
+#if G6_PLAYER_DAMAGE_DIAGNOSTICS
+        g6_damage_log_hurt_submission(
+            command->sprite, "emit_player_render_item:rdpq_sprite_blit",
+            "cropped_sprite", false);
+#endif
         blit_sprite_crop(command->sprite, &source, 0, command->x, command->y,
                          command->flip_x);
     }
@@ -1494,6 +1996,11 @@ static bool submit_player_sprite_full_with_order(
         if (sprite) {
             rdpq_set_mode_standard();
             rdpq_mode_alphacompare(1);
+#if G6_PLAYER_DAMAGE_DIAGNOSTICS
+            g6_damage_log_hurt_submission(
+                sprite, "submit_player_sprite_full_with_order:rdpq_sprite_blit",
+                "full_sprite", true);
+#endif
             rdpq_sprite_blit(sprite, draw_x, draw_y, &(rdpq_blitparms_t){
                 .flip_x = flip_x,
             });
@@ -1767,6 +2274,50 @@ int main(void) {
     } else {
         debugf("title: ERROR title initialization failed; proceeding to gameplay initialization\n");
     }
+    player_health_state_t player_health;
+    player_health_init(
+        &player_health, player_health_character_for_selection(selected_character));
+    const char *player_health_hud_root =
+        player_health_character(&player_health) == PLAYER_HEALTH_CHARACTER_ZERO
+        ? "rom:/hud/player_health/zero"
+        : "rom:/hud/player_health";
+    for (uint8_t frame_index = 0;
+         frame_index < PLAYER_HEALTH_HUD_FRAME_COUNT; frame_index++) {
+        char path[64];
+        int frame_x;
+        int frame_y;
+        int frame_width;
+        int frame_height;
+
+        snprintf(path, sizeof(path), "%s/frame_%02X.sprite",
+                 player_health_hud_root,
+                 0x45u + frame_index);
+        player_health_hud_frame_sprites[frame_index] = sprite_load(path);
+        if (!player_health_hud_frame_geometry(
+                frame_index, &frame_x, &frame_y, &frame_width, &frame_height) ||
+            !player_health_hud_frame_sprites[frame_index] ||
+            player_health_hud_frame_sprites[frame_index]->width != frame_width ||
+            player_health_hud_frame_sprites[frame_index]->height != frame_height) {
+            sprite_free_and_clear(&player_health_hud_frame_sprites[frame_index]);
+        }
+        (void)frame_x;
+        (void)frame_y;
+    }
+    player_damage_reaction_state_t player_damage_reaction;
+    player_damage_reaction_init(&player_damage_reaction);
+    player_death_sequence_state_t player_death_sequence;
+    player_death_sequence_init(&player_death_sequence);
+#if G6_PLAYER_DAMAGE_DIAGNOSTICS
+    debugf("g6-damage-init: selected=%u health_character=%u hp=%u/%u "
+           "death_active=%u hurt_active=%u immunity=%u\n",
+           (unsigned)selected_character,
+           (unsigned)player_health_character(&player_health),
+           (unsigned)player_health_current(&player_health),
+           (unsigned)player_health_max(&player_health),
+           player_death_sequence_is_active(&player_death_sequence) ? 1u : 0u,
+           player_damage_reaction.active ? 1u : 0u,
+           (unsigned)player_health_immunity_ticks(&player_health));
+#endif
 
     uint32_t gameplay_init_start_ticks = TICKS_READ();
     startup_profile_phase_t stage_load_phase;
@@ -1787,6 +2338,11 @@ int main(void) {
     stage_camera_init(&st00_camera, STAGE_SUBSTAGE);
     stage_asset_t st00_stage;
     stage_objects_t st00_objects;
+#if STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
+    stage_enemy_static_t st00_train_soldier;
+#else
+    stage_enemy_static_pool_t st00_train_soldiers;
+#endif
 #if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
     stage_renderer_integrity_storage_t st00_renderer_storage;
     stage_renderer_t *st00_renderer = &st00_renderer_storage.renderer;
@@ -1811,6 +2367,11 @@ int main(void) {
     bool st00_renderer_ready = false;
     bool st00_collision_ready = false;
     stage_objects_init(&st00_objects, 0);
+#if STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
+    stage_enemy_static_init(&st00_train_soldier);
+#else
+    stage_enemy_static_pool_init(&st00_train_soldiers);
+#endif
     stage_asset_init(&st00_stage);
     startup_profile_begin(&stage_load_phase, "stage_load_parse");
     bool stage_asset_ready = stage_asset_load(&st00_stage);
@@ -1825,6 +2386,15 @@ int main(void) {
         stage_load_phase.loaded_count = 1;
         hardware_budget_diagnostic_memory_snapshot("stage_asset_loaded");
         st00_collision_ready = true;
+#if STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
+        (void)stage_enemy_static_load(&st00_train_soldier);
+#else
+        if (stage_enemy_static_pool_load(&st00_train_soldiers)) {
+            stage_enemy_static_pool_activate_initial(
+                &st00_train_soldiers, st00_camera.world_x,
+                st00_camera.world_y, st00_camera.checkpoint);
+        }
+#endif
         stage_renderer_config_t stage_config;
         stage_renderer_config_default(&stage_config);
         stage_config.world_x = st00_camera.world_x;
@@ -1922,6 +2492,12 @@ int main(void) {
         [ZERO_SABER_MAX_PLAYER_STEPS] = { 0 };
     sprite_t *zero_saber_weapon_sprites[ZERO_SABER_ANIMATION_COUNT]
         [ZERO_SABER_MAX_WEAPON_STEPS] = { 0 };
+    sprite_t *player_damage_sprites[2]
+        [PLAYER_DAMAGE_REACTION_HURT_TYPE_COUNT][PLAYER_DAMAGE_REACTION_MAX_STEPS]
+        = { 0 };
+    sprite_t *player_death_orb_sprites[2]
+        [PLAYER_DEATH_ORB_FRAME_LAST - PLAYER_DEATH_ORB_FRAME_FIRST + 1]
+        = { 0 };
 
     const bool normal_x_selected =
         !MMX4_CHARACTER_SCOPED_INIT || selected_character == CHARACTER_NORMAL_X;
@@ -2091,6 +2667,10 @@ int main(void) {
         }
     }
     if (normal_x_selected) {
+        load_player_damage_sprites(
+            player_damage_sprites[0], PLAYER_HEALTH_CHARACTER_NORMAL_X);
+        load_player_death_orb_sprites(
+            player_death_orb_sprites[0], PLAYER_HEALTH_CHARACTER_NORMAL_X);
         startup_profile_end(&normal_x_phase);
         hardware_budget_diagnostic_memory_snapshot("normal_x_resources_loaded");
     } else {
@@ -2336,6 +2916,10 @@ int main(void) {
             zero_saber_weapon_sprites[animation][step] = sprite;
         }
     }
+    load_player_damage_sprites(
+        player_damage_sprites[1], PLAYER_HEALTH_CHARACTER_ZERO);
+    load_player_death_orb_sprites(
+        player_death_orb_sprites[1], PLAYER_HEALTH_CHARACTER_ZERO);
     startup_profile_end(&zero_phase);
     } else {
         startup_profile_report_skipped("zero_resources");
@@ -2442,21 +3026,8 @@ int main(void) {
     int wall_animation_step = 0;
     int wall_animation_ticks = 0;
     uint32_t last_wall_animation_vblank_count = display_vblank_count;
-    int zero_saber_active = 0;
-    int zero_saber_airborne = 0;
-    int zero_saber_animation_index = 0;
-    int zero_saber_step = 0;
-    int zero_saber_ticks = 0;
-    int zero_saber_just_started = 0;
-    uint32_t last_zero_saber_vblank_count = display_vblank_count;
-    int zero_saber_weapon_active = 0;
-    int zero_saber_weapon_animation_index = 0;
-    int zero_saber_weapon_step = 0;
-    int zero_saber_weapon_ticks = 0;
-    int zero_saber_weapon_just_started = 0;
-    uint32_t last_zero_saber_weapon_vblank_count = display_vblank_count;
-    uint32_t zero_saber_slash_instance = 0;
-
+    zero_saber_state_t zero_saber_state;
+    zero_saber_state_init(&zero_saber_state, display_vblank_count);
     // Fourth Armor has independent Buster charge, cooldown, and pose state.
     int fourth_charging_buster = 0;
     int fourth_charge_ticks = 0;
@@ -2616,6 +3187,27 @@ int main(void) {
         .wall_side = &wall_side,
         .wall_timer = &wall_timer,
     };
+    zero_dash_saber_state_t zero_dash_saber_state = {
+        .zero_saber_active = &zero_saber_state.active,
+        .zero_saber_airborne = &zero_saber_state.airborne,
+        .ground_dash_active = &ground_dash_active,
+        .ground_dash_started_with_direction =
+            &ground_dash_started_with_direction,
+        .ground_dash_velocity_fp = &ground_dash_velocity_fp,
+        .ground_dash_ticks = &ground_dash_ticks,
+        .dash_animation_state = &dash_animation_state,
+        .dash_animation_step = &dash_animation_step,
+        .dash_animation_ticks = &dash_animation_ticks,
+        .dash_animation_just_started = &dash_animation_just_started,
+        .last_dash_vblank_count = &last_dash_vblank_count,
+        .ground_dash_dpad_activation_vblank_count =
+            &ground_dash_dpad_activation_vblank_count,
+        .zero_dash_animation_id = &zero_dash_animation_id,
+        .zero_dash_animation_step = &zero_dash_animation_step,
+        .zero_dash_animation_ticks = &zero_dash_animation_ticks,
+        .zero_dash_animation_just_started = &zero_dash_animation_just_started,
+        .last_zero_dash_vblank_count = &last_zero_dash_vblank_count,
+    };
     uint32_t last_simulation_vblank_ticks = display_last_vblank_ticks;
     player_simulation_scheduler_t simulation_scheduler;
     player_simulation_scheduler_init(&simulation_scheduler,
@@ -2689,6 +3281,14 @@ int main(void) {
                                                simulation_vblank_count);
         player_simulation_scheduler_capture_with_held_b(
             &simulation_scheduler, pressed, released, buttons.b);
+#if STAGE_LOADING_ENABLED && STAGE_SUBSTAGE == 0 && \
+    STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
+        stage_enemy_framebuffer_diagnostic_freeze_scene(
+            &st00_camera, &player_x_fp, &player_y_fp,
+            &previous_simulation_camera_x, &previous_simulation_camera_y,
+            &current_simulation_camera_x, &current_simulation_camera_y,
+            &camera_interpolation_valid);
+#endif
 #if STAGE_RENDERER_STATIC_ISOLATION_DIAGNOSTIC && STAGE_LOADING_ENABLED
         if (st00_renderer_ready && pressed.start) {
             stage_renderer_static_isolation_mode_t mode =
@@ -2968,6 +3568,11 @@ int main(void) {
         }
 
         if (character_selection_changed) {
+            player_health_init(
+                &player_health,
+                player_health_character_for_selection(selected_character));
+            player_damage_reaction_init(&player_damage_reaction);
+            player_death_sequence_init(&player_death_sequence);
             if (selected_character != CHARACTER_NORMAL_X && normal_x_wall_atlas) {
                 sprite_free(normal_x_wall_atlas);
                 normal_x_wall_atlas = NULL;
@@ -3158,28 +3763,6 @@ int main(void) {
             fourth_shoot_release_pending = 0;
         }
 
-        if (selected_character == CHARACTER_ZERO && zero_saber_active && grounded &&
-            (pressed.a || pressed.z)) {
-            zero_saber_active = 0;
-            zero_saber_airborne = 0;
-            zero_saber_weapon_active = 0;
-            zero_animation_id = 0;
-            zero_animation_step = 0;
-            zero_animation_ticks = 0;
-            last_zero_idle_vblank_count = display_vblank_count;
-        }
-        if (selected_character == CHARACTER_ZERO && pressed.b && grounded &&
-            !ground_dash_active && !pressed.a && !pressed.z && !zero_saber_active) {
-            zero_saber_slash_instance++;
-            zero_saber_active = 1;
-            zero_saber_airborne = 0;
-            zero_saber_animation_index = 0;
-            zero_saber_step = 0;
-            zero_saber_ticks = 0;
-            zero_saber_just_started = 1;
-            last_zero_saber_vblank_count = display_vblank_count;
-        }
-
 #if GAMEPLAY_CLOCK_TRACE
         gameplay_clock_trace_frame(gameplay_clock_frame,
                                    simulation_vblank_count,
@@ -3210,6 +3793,31 @@ int main(void) {
                                               &collision_bounds);
         for (uint32_t simulation_tick = 0;
              simulation_tick < simulation_ticks; simulation_tick++) {
+            player_health_simulation_tick(&player_health);
+#if G6_PLAYER_DAMAGE_DIAGNOSTICS
+            g6_damage_log_runtime_state(
+                selected_character, &player_health,
+                &player_damage_reaction, &player_death_sequence);
+            static bool death_contact_block_logged;
+            if (!player_death_sequence_is_active(&player_death_sequence)) {
+                death_contact_block_logged = false;
+            }
+#endif
+            if (player_death_sequence_is_active(&player_death_sequence)) {
+#if G6_PLAYER_DAMAGE_DIAGNOSTICS
+                if (!death_contact_block_logged) {
+                    debugf("g6-damage-contact: character=%u intersection=0 "
+                           "reason=death_active damage_submission_skipped=1\n",
+                           (unsigned)player_health_character(&player_health));
+                    death_contact_block_logged = true;
+                }
+#endif
+                /* PS1 gameplay_locked gives the death state priority over
+                 * movement, attacks, contact scans and stage-object updates.
+                 * The bounded orb pool remains simulation-owned here. */
+                player_death_sequence_tick(&player_death_sequence);
+                continue;
+            }
 #if STAGE_LOADING_ENABLED
             int16_t camera_before_tick_x = st00_camera.world_x;
             int16_t camera_before_tick_y = st00_camera.world_y;
@@ -3239,8 +3847,8 @@ int main(void) {
             player_simulation_input_t simulation_input = {
                 .selected_character = selected_character,
                 .facing_left = facing_left,
-                .zero_saber_active = zero_saber_active,
-                .zero_saber_airborne = zero_saber_airborne,
+                .zero_saber_active = zero_saber_state.active,
+                .zero_saber_airborne = zero_saber_state.airborne,
                 .move_left = move_left,
                 .move_right = move_right,
                 .moving = moving,
@@ -3268,29 +3876,41 @@ int main(void) {
                 .collision_ready = 0,
 #endif
             };
+            int zero_saber_pressed_b = simulation_input.pressed.b;
+            if (selected_character == CHARACTER_ZERO &&
+                !player_damage_reaction.active && zero_saber_state.active && grounded &&
+                (simulation_input.pressed.a || simulation_input.pressed.z)) {
+                zero_saber_cancel_grounded(&zero_saber_state);
+                zero_animation_id = 0;
+                zero_animation_step = 0;
+                zero_animation_ticks = 0;
+                last_zero_idle_vblank_count = display_vblank_count;
+            }
+            if (selected_character == CHARACTER_ZERO && grounded &&
+                !player_damage_reaction.active &&
+                zero_saber_pressed_b && !ground_dash_active &&
+                !simulation_input.pressed.a && !simulation_input.pressed.z &&
+                !zero_saber_state.active) {
+                zero_saber_begin_grounded(
+                    &zero_saber_state, simulation_vblank_count);
+            }
+            simulation_input.zero_saber_active = zero_saber_state.active;
+            simulation_input.zero_saber_airborne = zero_saber_state.airborne;
             /* PS1 player_dash_move checks ordinary Zero saber input before
              * player_dash_should_end.  Consume that edge here, before the
              * simulation tick can terminate the dash, and leave the grounded
              * saber on its normal movement-lock path. */
             if (selected_character == CHARACTER_ZERO && grounded &&
-                ground_dash_active && !zero_saber_active &&
-                simulation_input.pressed.b && !simulation_input.pressed.a &&
+                !player_damage_reaction.active &&
+                (ground_dash_active ||
+                 dash_animation_state != DASH_ANIMATION_NONE) &&
+                !zero_saber_state.active &&
+                zero_saber_pressed_b && !simulation_input.pressed.a &&
                 !simulation_input.pressed.z) {
-                zero_saber_slash_instance++;
-                zero_saber_active = 1;
-                zero_saber_airborne = 0;
-                zero_saber_animation_index = 0;
-                zero_saber_step = 0;
-                zero_saber_ticks = 0;
-                zero_saber_just_started = 1;
-                last_zero_saber_vblank_count = display_vblank_count;
-                ground_dash_active = 0;
-                ground_dash_velocity_fp = 0;
-                ground_dash_ticks = 0;
-                dash_animation_state = DASH_ANIMATION_NONE;
-                dash_animation_step = 0;
-                dash_animation_ticks = 0;
-                dash_animation_just_started = 0;
+                zero_saber_begin_grounded(
+                    &zero_saber_state, simulation_vblank_count);
+                zero_dash_saber_cancel_ground_dash(
+                    &zero_dash_saber_state, display_vblank_count);
                 simulation_input.zero_saber_active = 1;
                 simulation_input.zero_saber_airborne = 0;
             }
@@ -3298,17 +3918,12 @@ int main(void) {
              * air movement.  Airborne saber keeps steering and gravity, so it
              * is deliberately distinct from the grounded movement lock. */
             if (selected_character == CHARACTER_ZERO && !grounded &&
+                !player_damage_reaction.active &&
                 wall_state == WALL_STATE_NONE &&
-                air_animation != AIR_ANIMATION_NONE && !zero_saber_active &&
-                simulation_input.pressed.b) {
-                zero_saber_slash_instance++;
-                zero_saber_active = 1;
-                zero_saber_airborne = 1;
-                zero_saber_animation_index = 3;
-                zero_saber_step = 0;
-                zero_saber_ticks = 0;
-                zero_saber_just_started = 1;
-                last_zero_saber_vblank_count = display_vblank_count;
+                air_animation != AIR_ANIMATION_NONE && !zero_saber_state.active &&
+                zero_saber_pressed_b) {
+                zero_saber_begin_airborne(
+                    &zero_saber_state, simulation_vblank_count);
                 simulation_input.zero_saber_active = 1;
                 simulation_input.zero_saber_airborne = 1;
             }
@@ -3333,8 +3948,23 @@ int main(void) {
             int zero_ground_dash_active_before_tick = ground_dash_active;
             int zero_grounded_before_tick = grounded;
             player_simulation_tick_result_t tick_result =
-                player_simulation_tick(&simulation_state, &simulation_config,
-                                       &simulation_input);
+                player_damage_reaction.active
+                    ? player_damage_simulation_tick(
+                        &simulation_state, &simulation_config, &simulation_input,
+                        &player_damage_reaction.x_velocity_fp,
+                        player_damage_reaction.x_acceleration_fp,
+                        &player_damage_reaction.y_velocity_fp,
+                        player_damage_reaction.gravity_fp)
+                    : player_simulation_tick(&simulation_state,
+                                             &simulation_config,
+                                             &simulation_input);
+            if (player_damage_reaction.active) {
+                player_damage_reaction_animation_tick(&player_damage_reaction);
+                if (player_damage_reaction.elapsed_ticks >=
+                    PLAYER_DAMAGE_REACTION_RECOVERY_TICKS) {
+                    player_damage_reaction_complete(&player_damage_reaction);
+                }
+            }
             /* player_enter_jump leaves the ground-dash state and selects the
              * airborne animation in the same authoritative transition.  Zero
              * keeps a separate presentation cursor for 0x10/0x11, so retire
@@ -3352,43 +3982,115 @@ int main(void) {
                 zero_dash_animation_just_started = 0;
                 last_zero_dash_vblank_count = display_vblank_count;
             }
-            if (selected_character == CHARACTER_ZERO && zero_saber_active &&
-                zero_saber_airborne && tick_result.landed) {
-                const uint8_t landing_event = zero_saber_5b_events[
-                    zero_saber_step < 10 ? zero_saber_step : 9];
-                zero_saber_airborne = 0;
-                zero_saber_animation_index = 4;
-                zero_saber_step = (landing_event & 0x1F) < 10
-                    ? (landing_event & 0x1F) : 9;
+            if (selected_character == CHARACTER_ZERO && zero_saber_state.active &&
+                zero_saber_state.airborne && tick_result.landed) {
                 /* Preserve the PS1 fall-slash duration while changing the
                  * player frame table, then spawn the distinct landing saber
                  * effect (weapon 0x1C). */
-                zero_saber_weapon_active = 1;
-                zero_saber_weapon_animation_index = 4;
-                zero_saber_weapon_step = 0;
-                zero_saber_weapon_ticks = 0;
-                zero_saber_weapon_just_started = 1;
-                zero_saber_slash_instance++;
+                zero_saber_begin_landing(&zero_saber_state);
             }
 #if STAGE_LOADING_ENABLED
             if (st00_collision_ready && selected_character == CHARACTER_ZERO &&
-                zero_saber_weapon_active) {
+                zero_saber_weapon_is_active(&zero_saber_state)) {
+                int weapon_animation_index =
+                    zero_saber_attack_weapon_animation_index(&zero_saber_state);
+                int weapon_step = zero_saber_attack_weapon_step(&zero_saber_state);
+                uint32_t slash_instance =
+                    zero_saber_attack_slash_instance(&zero_saber_state);
                 (void)stage_objects_apply_zero_saber_attack(
                     &st00_objects, &st00_stage,
                     player_x_fp / PHYSICS_ONE, player_y_fp / PHYSICS_ONE,
-                    facing_left != 0, zero_saber_weapon_animation_index,
-                    zero_saber_weapon_step, zero_saber_slash_instance);
+                    facing_left != 0, weapon_animation_index, weapon_step,
+                    slash_instance);
+                combat_attack_t enemy_attack;
+                if (stage_zero_saber_build_combat_attack(
+                        player_x_fp / PHYSICS_ONE, player_y_fp / PHYSICS_ONE,
+                        facing_left != 0, weapon_animation_index, weapon_step,
+                        slash_instance, &enemy_attack)) {
+                    (void)stage_enemy_static_pool_apply_attack(
+                        &st00_train_soldiers, &combat_effects, &enemy_attack);
+                }
             }
             if (st00_collision_ready) {
                 stage_objects_simulation_tick(&st00_objects);
             }
 #if STAGE_SUBSTAGE == 0
+#if STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
+            stage_enemy_static_simulation_tick(&st00_train_soldier);
+#else
+            stage_enemy_static_pool_simulation_tick(
+                &st00_train_soldiers, &st00_stage,
+                player_x_fp / PHYSICS_ONE, player_y_fp / PHYSICS_ONE);
+            stage_enemy_static_pool_update_camera(
+                &st00_train_soldiers, camera_before_tick_x,
+                camera_before_tick_y, st00_camera.world_x,
+                st00_camera.world_y, st00_camera.checkpoint);
+            bool contact_damage_hit_facing = false;
+            if (stage_apply_train_soldier_contact_damage(
+                    &st00_train_soldiers, player_x_fp / PHYSICS_ONE,
+                    player_y_fp / PHYSICS_ONE, facing_left != 0,
+                    player_health_character_for_selection(selected_character),
+                    &player_health, &contact_damage_hit_facing)) {
+                if (player_health_current(&player_health) == 0) {
+                    player_damage_reaction_complete(&player_damage_reaction);
+                    (void)player_death_sequence_begin(
+                        &player_death_sequence,
+                        player_health_character_for_selection(selected_character),
+                        player_x_fp / PHYSICS_ONE + player_width / 2,
+                        player_y_fp / PHYSICS_ONE + player_height);
+                } else {
+                    player_damage_reaction_begin(
+                        &player_damage_reaction,
+                        player_health_character_for_selection(selected_character),
+                        1, contact_damage_hit_facing, !grounded);
+                }
+                zero_saber_state.active = 0;
+                zero_saber_state.airborne = 0;
+                zero_saber_state.weapon_active = 0;
+                zero_saber_state.weapon_step = 0;
+                ground_dash_active = 0;
+                ground_dash_velocity_fp = 0;
+                ground_dash_ticks = 0;
+                dash_animation_state = DASH_ANIMATION_NONE;
+                dash_animation_step = 0;
+                dash_animation_ticks = 0;
+                dash_animation_just_started = 0;
+                wall_state = WALL_STATE_NONE;
+                wall_side = 0;
+                wall_timer = 0;
+                normal_x_walk_shoot_active = 0;
+                normal_x_walk_shoot_starting = 0;
+                normal_x_walk_shoot_start_step = 0;
+                normal_x_walk_shoot_loop_step = 0;
+                normal_x_walk_shoot_ticks = 0;
+                shoot_active = 0;
+                shoot_step = 0;
+                shoot_ticks = 0;
+                shoot_pose_ticks = 0;
+                shoot_just_started = 0;
+                charging_buster = 0;
+                charge_ticks = 0;
+                shoot_release_pending = 0;
+                pending_shot_charge_ticks = 0;
+                shoot_charge_ticks = 0;
+            }
+#endif
+#if STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
+            if (!stage_enemy_framebuffer_diagnostic_freeze_environment()) {
+#endif
             stage_searchlight_simulation_tick(&st00_searchlight,
                                               st00_camera.world_x,
                                               st00_camera.world_y);
+#if STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
+            }
 #endif
 #endif
-            if (selected_character == CHARACTER_NORMAL_X) {
+#endif
+            if (player_death_sequence_is_active(&player_death_sequence)) {
+                continue;
+            }
+            if (!player_damage_reaction.active &&
+                selected_character == CHARACTER_NORMAL_X) {
                 player_simulation_b_input_t b_input =
                     player_simulation_scheduler_b_input_for_tick(
                         &simulation_scheduler, simulation_tick);
@@ -3408,6 +4110,46 @@ int main(void) {
                     normal_x_walk_shoot_available,
                     NULL, NULL, false, 0);
 #endif
+                if (st00_collision_ready) {
+                    for (uint32_t projectile_index = 0;
+                         projectile_index < NORMAL_X_PROJECTILE_COUNT;
+                         projectile_index++) {
+                        NormalXBusterProjectile *projectile =
+                            &normal_x_shooting.projectiles[projectile_index];
+                        combat_attack_t attack;
+                        if (!normal_x_shooting_projectile_attack(
+                                projectile, &attack)) {
+                            continue;
+                        }
+                        if (stage_enemy_static_pool_apply_attack(
+                                &st00_train_soldiers, &combat_effects,
+                                &attack) != 0) {
+                            projectile->active = 0;
+                        }
+                    }
+                }
+            }
+            if (!player_damage_reaction.active &&
+                selected_character == CHARACTER_ZERO &&
+                zero_saber_state.active) {
+                int saber_tick_dash_animation =
+                    dash_animation_state != DASH_ANIMATION_NONE ||
+                    ground_dash_active || tick_result.dash_stepped;
+                zero_saber_cursor_result_t cursor_result =
+                    zero_saber_advance_simulation_tick(
+                        &zero_saber_state, zero_saber_pressed_b, moving,
+                        saber_tick_dash_animation);
+                if (cursor_result.completed) {
+                    zero_animation_id = cursor_result.recovery_animation_id;
+                    zero_animation_step = cursor_result.recovery_animation_step;
+                    zero_animation_ticks = cursor_result.recovery_animation_ticks;
+                    zero_idle_step = cursor_result.recovery_idle_step;
+                    zero_idle_ticks = cursor_result.recovery_idle_ticks;
+                    /* The Saber timeline is simulation-owned, but the
+                     * ordinary recovery renderer still measures presentation
+                     * VBlanks.  Rebase that separate presentation clock here. */
+                    last_zero_idle_vblank_count = display_vblank_count;
+                }
             }
 #if STAGE_LOADING_ENABLED && STAGE_CAMERA_RUNTIME_DIAGNOSTICS
             int camera_diagnostic_player_after_x =
@@ -3516,7 +4258,11 @@ int main(void) {
             simulation_camera_substage = st00_camera.substage;
             camera_interpolation_valid = true;
 #if STAGE_SUBSTAGE == 0
-            if (st00_palette_animator_ready) {
+            if (st00_palette_animator_ready
+#if STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
+                && !stage_enemy_framebuffer_diagnostic_freeze_environment()
+#endif
+                ) {
 #if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
                 stage_renderer_integrity_checkpoint(
                     st00_renderer,
@@ -3587,6 +4333,13 @@ int main(void) {
         }
 
 #if STAGE_LOADING_ENABLED
+#if STAGE_SUBSTAGE == 0 && STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
+        stage_enemy_framebuffer_diagnostic_freeze_scene(
+            &st00_camera, &player_x_fp, &player_y_fp,
+            &previous_simulation_camera_x, &previous_simulation_camera_y,
+            &current_simulation_camera_x, &current_simulation_camera_y,
+            &camera_interpolation_valid);
+#endif
         int player_world_x = player_x_fp / PHYSICS_ONE;
         if (camera_interpolation_valid &&
             (simulation_camera_substage != st00_camera.substage ||
@@ -3753,8 +4506,19 @@ int main(void) {
         /* Advance existing effects before consuming this frame's destruction
          * events.  Newly spawned PS1 explosions therefore retain their full
          * first-frame duration. */
+#if STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
+        if (!stage_enemy_framebuffer_diagnostic_freeze_environment() &&
+            !player_death_sequence_is_active(&player_death_sequence)) {
+            combat_effects_update(&combat_effects);
+        }
+        if (st00_collision_ready &&
+            !stage_enemy_framebuffer_diagnostic_freeze_environment() &&
+            !player_death_sequence_is_active(&player_death_sequence)) {
+#else
         combat_effects_update(&combat_effects);
-        if (st00_collision_ready) {
+        if (st00_collision_ready &&
+            !player_death_sequence_is_active(&player_death_sequence)) {
+#endif
             stage_objects_update(&st00_objects, &st00_stage);
 #if GAMEPLAY_CLOCK_TRACE
             for (uint32_t core_index = 0;
@@ -3885,92 +4649,6 @@ int main(void) {
         }
         if (selected_character == CHARACTER_ZERO) {
             uint32_t vblank_count = display_vblank_count;
-            if (zero_saber_active) {
-                const int *durations;
-                const uint8_t *events;
-                int sequence_count;
-                if (zero_saber_just_started) {
-                    last_zero_saber_vblank_count = vblank_count;
-                    zero_saber_just_started = 0;
-                } else {
-                    uint32_t elapsed_vblanks = vblank_count - last_zero_saber_vblank_count;
-                    last_zero_saber_vblank_count = vblank_count;
-                    zero_saber_player_timing(zero_saber_animation_index, &durations,
-                                             &events, &sequence_count);
-                    while (elapsed_vblanks-- > 0 && zero_saber_active) {
-                        zero_saber_ticks++;
-                        if (zero_saber_ticks >= durations[zero_saber_step]) {
-                            zero_saber_ticks = 0;
-                            zero_saber_step++;
-                            if (zero_saber_step >= sequence_count - 1) {
-                                zero_saber_active = 0;
-                                zero_saber_airborne = 0;
-                                zero_saber_weapon_active = 0;
-                                zero_animation_id = moving && !dash_animation ? 0x07 : 0;
-                                zero_animation_step = 0;
-                                zero_animation_ticks = 0;
-                                zero_idle_step = 0;
-                                zero_idle_ticks = 0;
-                                last_zero_idle_vblank_count = vblank_count;
-                                if (zero_animation_id == 0x07) {
-                                    zero_frame_id = zero_walk_start_frames[0];
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (zero_saber_active) {
-                    zero_saber_player_timing(zero_saber_animation_index, &durations,
-                                             &events, &sequence_count);
-                    if ((events[zero_saber_step] & 0x80) && !zero_saber_weapon_active) {
-                        zero_saber_weapon_active = 1;
-                        zero_saber_weapon_animation_index = zero_saber_animation_index;
-                        zero_saber_weapon_step = 0;
-                        zero_saber_weapon_ticks = 0;
-                        zero_saber_weapon_just_started = 1;
-                        last_zero_saber_weapon_vblank_count = vblank_count;
-                    }
-                    if (pressed.b && (events[zero_saber_step] & 0x20) &&
-                        zero_saber_animation_index < 2) {
-                        zero_saber_slash_instance++;
-                        zero_saber_animation_index++;
-                        zero_saber_step = 0;
-                        zero_saber_ticks = 0;
-                        zero_saber_just_started = 1;
-                        last_zero_saber_vblank_count = vblank_count;
-                        zero_saber_weapon_active = 1;
-                        zero_saber_weapon_animation_index = zero_saber_animation_index;
-                        zero_saber_weapon_step = 0;
-                        zero_saber_weapon_ticks = 0;
-                        zero_saber_weapon_just_started = 1;
-                        last_zero_saber_weapon_vblank_count = vblank_count;
-                    }
-                }
-                if (zero_saber_weapon_active) {
-                    const int *weapon_durations;
-                    int weapon_count;
-                    if (zero_saber_weapon_just_started) {
-                        last_zero_saber_weapon_vblank_count = vblank_count;
-                        zero_saber_weapon_just_started = 0;
-                    } else {
-                        uint32_t elapsed_vblanks = vblank_count - last_zero_saber_weapon_vblank_count;
-                        last_zero_saber_weapon_vblank_count = vblank_count;
-                        zero_saber_weapon_timing(zero_saber_weapon_animation_index,
-                                                 &weapon_durations, &weapon_count);
-                        while (elapsed_vblanks-- > 0 && zero_saber_weapon_active) {
-                            zero_saber_weapon_ticks++;
-                            if (zero_saber_weapon_ticks >= weapon_durations[zero_saber_weapon_step]) {
-                                zero_saber_weapon_ticks = 0;
-                                zero_saber_weapon_step++;
-                                if (zero_saber_weapon_step >= weapon_count - 1) {
-                                    zero_saber_weapon_active = 0;
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
         if (!grounded) {
             int wanted_animation = air_animation == AIR_ANIMATION_FALL ? 0x0B : 0x0A;
             if (zero_animation_id != wanted_animation) {
@@ -4063,7 +4741,6 @@ int main(void) {
                 zero_frame_id = sequence_frames[zero_animation_step];
             }
         }
-            }
             if (ground_dash_active && zero_dash_animation_id != 0x10) {
                 zero_dash_animation_id = 0x10;
                 zero_dash_animation_step = 0;
@@ -4397,6 +5074,12 @@ int main(void) {
         uint32_t framebuffer_acquisition_start_ticks = TICKS_READ();
  #endif
         surface_t *disp = display_get();
+#if STAGE_LOADING_ENABLED && STAGE_SUBSTAGE == 0 && \
+    STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
+        stage_enemy_framebuffer_diagnostic_begin_frame(
+            disp, &st00_train_soldier, render_camera_world_x,
+            render_camera_world_y);
+#endif
 #if STAGE_LOADING_ENABLED && STAGE_RENDERER_FRAME_PROFILING
         uint32_t framebuffer_acquisition_us = TICKS_TO_US(
             TICKS_DISTANCE(framebuffer_acquisition_start_ticks, TICKS_READ()));
@@ -4477,6 +5160,20 @@ int main(void) {
 #endif
         render_queue_reset(&player_render_queue);
 
+#if STAGE_LOADING_ENABLED && STAGE_SUBSTAGE == 0
+        if (st00_collision_ready) {
+#if STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
+            (void)stage_enemy_static_submit(
+                &st00_train_soldier, &player_render_queue,
+                render_camera_world_x, render_camera_world_y);
+#else
+            (void)stage_enemy_static_pool_submit(
+                &st00_train_soldiers, &player_render_queue,
+                render_camera_world_x, render_camera_world_y);
+#endif
+        }
+#endif
+
 #if FOURTH_ARMOR_COMPONENT_DIAGNOSTIC_MODE
         fourth_component_diagnostic_active =
             selected_character == CHARACTER_FOURTH_ARMOR;
@@ -4529,13 +5226,56 @@ int main(void) {
         int normal_x_attack_origin_x = 0;
         int normal_x_attack_origin_y = 0;
         sprite_t *zero_saber_weapon_sprite = NULL;
-        int zero_saber_rendering = selected_character == CHARACTER_ZERO && zero_saber_active;
+        int damage_rendering = player_damage_reaction.active;
+        sprite_t *damage_sprite = NULL;
+        if (damage_rendering &&
+            !player_damage_reaction_is_flashing(&player_damage_reaction)) {
+            uint8_t character_id = player_damage_reaction.character_id;
+            uint8_t hurt_type = player_damage_reaction.hurt_type;
+            uint8_t step = player_damage_reaction.animation_step;
+            if (hurt_type >= 1 &&
+                hurt_type <= PLAYER_DAMAGE_REACTION_HURT_TYPE_COUNT &&
+                step < PLAYER_DAMAGE_REACTION_MAX_STEPS) {
+                damage_sprite = player_damage_sprites[
+                    character_id == PLAYER_HEALTH_CHARACTER_ZERO ? 1 : 0]
+                    [hurt_type - 1][step];
+            }
+        }
+        int zero_saber_rendering =
+            selected_character == CHARACTER_ZERO && zero_saber_state.active;
         int zero_dash_rendering = selected_character == CHARACTER_ZERO &&
                                   !zero_saber_rendering && zero_frame_id >= 44 &&
                                   zero_frame_id <= 52;
         int charged_shot_origin_active = 0;
         int charged_shot_origin_x = 0;
         int charged_shot_origin_y = 0;
+        int death_rendering = player_death_sequence_player_visible(
+            &player_death_sequence);
+        int death_active = player_death_sequence_is_active(
+            &player_death_sequence);
+        sprite_t *death_sprite = NULL;
+#if G6_PLAYER_DAMAGE_DIAGNOSTICS
+        g6_damage_log_hurt_transition(
+            selected_character, &player_damage_reaction, death_active);
+        g6_damage_trace_prepare(
+            selected_character, &player_damage_reaction, damage_sprite);
+#endif
+        if (death_rendering) {
+            uint8_t frame_id = player_death_sequence_player_frame_id(
+                &player_death_sequence);
+            uint8_t character_id = player_health_character(&player_health);
+            uint8_t step_count = player_damage_reaction_step_count(
+                character_id, 1);
+            for (uint8_t step = 0; step < step_count; step++) {
+                if (player_damage_reaction_frame_id_at(
+                        character_id, 1, step) == frame_id) {
+                    death_sprite = player_damage_sprites[
+                        character_id == PLAYER_HEALTH_CHARACTER_ZERO ? 1 : 0]
+                        [0][step];
+                    break;
+                }
+            }
+        }
 
         // Prepare the wall frame separately from the ordinary pose selection.
         // If a wall asset is absent or has failed its load validation, fall
@@ -4571,17 +5311,22 @@ int main(void) {
         // Choose the ordinary pose only when the validated wall pose is not
         // available. This keeps a missing/invalid wall sprite distinguishable
         // from a bad state transition while preserving a visible fallback.
-        if (wall_x_rendering) {
+        if (death_active) {
+            fallback_single_frame = death_rendering ? death_sprite : NULL;
+        } else if (damage_rendering) {
+            fallback_single_frame = damage_sprite;
+        } else if (wall_x_rendering) {
             /* The wall X crop is selected below. */
         } else if (wall_rendering && wall_zero_frame) {
             /* The Zero wall sprite is selected below. */
         } else if (selected_character == CHARACTER_ZERO) {
             if (zero_saber_rendering) {
                 fallback_single_frame = zero_saber_player_sprites
-                    [zero_saber_animation_index][zero_saber_step];
-                if (zero_saber_weapon_active) {
+                    [zero_saber_state.animation_index][zero_saber_state.step];
+                if (zero_saber_state.weapon_active) {
                     zero_saber_weapon_sprite = zero_saber_weapon_sprites
-                        [zero_saber_weapon_animation_index][zero_saber_weapon_step];
+                        [zero_saber_state.weapon_animation_index]
+                        [zero_saber_state.weapon_step];
                 }
             } else if (zero_dash_rendering) {
                 fallback_single_frame = zero_dash_frames
@@ -4766,6 +5511,50 @@ int main(void) {
                 fourth_supplied_shooting_frame->width &&
             fourth_supplied_shooting_sprite->height ==
                 fourth_supplied_shooting_frame->height;
+
+        if (death_active) {
+            /* The PS1 death state takes the player draw path exclusively;
+             * do not let a stale wall, attack, or armor pose reappear after
+             * the player has been hidden. */
+            wall_x_rendering = 0;
+            wall_rendering = 0;
+            wall_x_frame = NULL;
+            wall_zero_frame = NULL;
+            base_sheet = NULL;
+            active_rect = NULL;
+            normal_x_attack_rendering = 0;
+            fourth_active_frame = NULL;
+            fourth_buster_active_layers = NULL;
+            fourth_buster_active_frame = NULL;
+            fourth_supplied_shooting_sprite = NULL;
+            fourth_supplied_shooting_frame = NULL;
+            fourth_full_frame = NULL;
+            fourth_full_frame_sprite = NULL;
+            fourth_pl00_idle_pose = NULL;
+        }
+
+#if G6_PLAYER_DAMAGE_DIAGNOSTICS
+        if (death_active || damage_rendering) {
+            const bool death_pose = death_rendering;
+            const uint8_t presentation_hurt_type = death_pose
+                ? 1u : player_damage_reaction.hurt_type;
+            const uint8_t presentation_step = death_pose
+                ? player_death_sequence.player_animation_step
+                : player_damage_reaction.animation_step;
+            const uint8_t presentation_frame = death_pose
+                ? player_death_sequence_player_frame_id(&player_death_sequence)
+                : player_damage_reaction_frame_id(&player_damage_reaction);
+            g6_damage_log_presentation(
+                selected_character, &player_damage_reaction, death_active,
+                death_pose, presentation_frame, presentation_hurt_type,
+                presentation_step,
+                death_pose ? (fallback_single_frame ? "death_fallback"
+                                                    : "death_hidden")
+                           : (fallback_single_frame ? "damage_fallback"
+                                                    : "damage_flash_or_missing"),
+                fallback_single_frame);
+        }
+#endif
 
 #if FOURTH_ARMOR_SHOOTING_DIAGNOSTIC
         if (selected_character == CHARACTER_FOURTH_ARMOR &&
@@ -5010,7 +5799,11 @@ int main(void) {
             int walk_shoot_visible = selected_character == CHARACTER_NORMAL_X &&
                 normal_x_walk_shoot_active && normal_x_walk_shoot_available;
             const SpriteRect *walk_shoot_rect = NULL;
-            if (normal_x_attack_rendering) {
+            if (damage_rendering || death_rendering) {
+                draw_x = player_x +
+                    (player_width - fallback_single_frame->width) / 2;
+                draw_y = player_y + player_height - fallback_single_frame->height;
+            } else if (normal_x_attack_rendering) {
                 int origin_x = normal_x_attack_origin_x;
                 if (flip_x) {
                     origin_x = fallback_single_frame->width - origin_x;
@@ -5049,7 +5842,7 @@ int main(void) {
                 draw_x = player_x + (player_width - 64) / 2 + ZERO_SABER_BASE_CANVAS_ORIGIN_X
                          - ZERO_SABER_CANVAS_ORIGIN_X;
                 draw_y = player_y + player_height -
-                    (zero_saber_animation_index >= 3 ? 88 : 64);
+                    (zero_saber_state.animation_index >= 3 ? 88 : 64);
             } else {
                 draw_x = player_x + (player_width - fallback_single_frame->width) / 2;
                 draw_y = player_y + player_height - fallback_single_frame->height;
@@ -5195,9 +5988,17 @@ int main(void) {
         }
 
         render_queue_flush(&player_render_queue, emit_player_render_item, NULL);
+#if G6_PLAYER_DAMAGE_DIAGNOSTICS
+        g6_damage_log_hurt_no_submission();
+#endif
 
 #if STAGE_LOADING_ENABLED
+#if STAGE_SUBSTAGE == 0 && STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
+        if (st00_renderer_ready &&
+            !stage_enemy_framebuffer_diagnostic_skip_post_player()) {
+#else
         if (st00_renderer_ready) {
+#endif
 #if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING || \
     STAGE_RENDERER_DIAGNOSTIC_PATH
             stage_renderer_draw_phase_diagnostic(
@@ -5228,6 +6029,14 @@ int main(void) {
                                       stage_core_blast_frames,
                                       stage_core_smoke_frames,
                                       camera_world_x, camera_world_y);
+            draw_player_death_orbs(
+                &player_death_sequence,
+                player_death_orb_sprites[
+                    player_health_character(&player_health) ==
+                        PLAYER_HEALTH_CHARACTER_ZERO ? 1 : 0],
+                player_health_character(&player_health) ==
+                    PLAYER_HEALTH_CHARACTER_ZERO ? 1 : 0,
+                camera_world_x, camera_world_y);
 #if STAGE_CORE_PALETTE_SILHOUETTE_ENABLED
             draw_stage_core_damage_flash(&st00_objects, ST00_RENDERER_HANDLE);
 #endif
@@ -5252,7 +6061,13 @@ int main(void) {
         }
 #endif
 
+        draw_player_health_hud(&player_health);
+
         rdpq_detach_show();
+#if STAGE_LOADING_ENABLED && STAGE_SUBSTAGE == 0 && \
+    STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
+        stage_enemy_framebuffer_diagnostic_end_frame();
+#endif
 #if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
         if (st00_renderer_ready) {
             stage_renderer_integrity_report_deferred();
