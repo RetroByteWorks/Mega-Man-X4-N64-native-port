@@ -11,10 +11,11 @@
 This project brings *Mega Man X4* (originally released on PlayStation) to the **Nintendo 64** through a native C/C++ implementation rather than emulation. The goal is to recreate the game's core gameplay, physics, and presentation while adapting its rendering, memory streaming, and asset pipelines specifically for N64 hardware using **libdragon** and **RDPQ**.
 
 ### Engineering Overview
-I built the initial playable prototype in 30 days using an iterative, clean-room engineering pipeline:
+I built the initial playable AI assisted prototype in 30 days using an iterative, clean-room engineering pipeline:
 1. **Core Physics & State Machines:** Started with a primitive physics box and N64 controller polling, then implemented X and Zero's movement, dash-jump state machines, and buster/saber charge-shot hitboxes using decoupled test sprites.
 2. **Retail Disc Asset Extraction:** Reverse-engineered Capcom's PS1 disc layout, dynamic VRAM sprite-streaming behavior, and `.ARC`/FMV structures to build automated extraction utilities that pull poses, palettes, and stage geometry directly from legal retail media.
 3. **Hardware-Isolated Debugging:** Built custom frame-stepping animation debuggers and standalone RDP diagnostic ROMs to isolate transparency compositing, attachment stacks, and fillrate performance for validation on real N64 hardware.
+4. This is partially vibe coded, AI assisted with tons of research done on the sozud decomilation of Mega Man X4 based on the Sony Playstation and Sega Saturn ports, tons of trial and error and a lot has been figured out how to render the game on actual N64 silicon
 
 ---
 
@@ -31,7 +32,7 @@ I built the initial playable prototype in 30 days using an iterative, clean-room
 
 **Early Development – Active Hardware Validation Phase**
 
-* **Implemented in Prototype:** Title screen sequence, Intro Stage (Sky Lagoon) scrolling and collision, X & Zero movement/combat state machines, hit detection, and destructible barriers.
+* **Implemented in Prototype:** Title screen sequence, Intro Stage (Sky Lagoon) scrolling and collision, X & Zero movement/combat state machines, hit detection, and destructible barriers, damage HUD, character select.
 * **Current Focus:** Real-silicon RDP validation via **SummerCart64** to resolve hardware-specific transparency compositing, object-local palette flashes, and title transition timing.
 * **Note:** This project is experimental and is not yet a completed or publicly playable release.
 
