@@ -1,157 +1,153 @@
 # Mega Man X4 – Nintendo 64 Native Port
 
-**An independent clean-room homebrew & systems engineering project**
+**An independent, AI-assisted homebrew and systems engineering project**
 
-> **Legal & Clean-Room Notice:** This repository contains **zero copyrighted Capcom assets, ROMs, ISOs, or original source code**. Building this project requires supplying your own legally obtained retail PlayStation copy of *Mega Man X4*, which is verified and unpacked locally at build time.
+> **Asset and Legal Notice:** This project is designed to require a legally obtained retail PlayStation copy of *Mega Man X4*. Original game assets are extracted and converted locally rather than distributed with the project.
 
 ---
 
 ## About the Project
 
-This project brings *Mega Man X4* (originally released on PlayStation) to the **Nintendo 64** through a native C/C++ implementation rather than emulation. The goal is to recreate the game's core gameplay, physics, and presentation while adapting its rendering, memory streaming, and asset pipelines specifically for N64 hardware using **libdragon** and **RDPQ**.
+This project aims to bring *Mega Man X4*, originally released on PlayStation and Sega Saturn, to the Nintendo 64 through a native implementation rather than emulation.
+
+The goal is to recreate the original gameplay, physics, animation and presentation while adapting the rendering, memory management and asset pipelines specifically for Nintendo 64 hardware using **libdragon** and **RDPQ**.
 
 ### Engineering Overview
-I built the initial playable AI assisted prototype in 30 days using an iterative, clean-room engineering pipeline:
-1. **Core Physics & State Machines:** Started with a primitive physics box and N64 controller polling, then implemented X and Zero's movement, dash-jump state machines, and buster/saber charge-shot hitboxes using decoupled test sprites.
-2. **Retail Disc Asset Extraction:** Reverse-engineered Capcom's PS1 disc layout, dynamic VRAM sprite-streaming behavior, and `.ARC`/FMV structures to build automated extraction utilities that pull poses, palettes, and stage geometry directly from legal retail media.
-3. **Hardware-Isolated Debugging:** Built custom frame-stepping animation debuggers and standalone RDP diagnostic ROMs to isolate transparency compositing, attachment stacks, and fillrate performance for validation on real N64 hardware.
-4. This is partially vibe coded, AI assisted with tons of research done on the sozud decomilation of Mega Man X4 based on the Sony Playstation and Sega Saturn ports, tons of trial and error and a lot has been figured out how to render the game on actual N64 silicon
+
+The initial playable, AI-assisted prototype was developed in approximately 30 days through iterative research, implementation and testing.
+
+- **Physics and State Machines:** Development began with a primitive physics box and N64 controller polling, progressing to character movement, dash-jumping, collision and combat.
+- **Retail Disc Asset Extraction:** Research into PlayStation disc structures, `.ARC` archives, dynamic VRAM uploads and CLUT palettes enabled automated extraction and conversion of game resources.
+- **Reverse Engineering:** Development references existing Mega Man X4 decompilation research, including the Sozu project, alongside independent technical investigations.
+- **Hardware-Isolated Debugging:** Custom animation debuggers and diagnostic ROMs isolate rendering, transparency, sprite composition and performance issues.
+- **AI-Assisted Development:** AI coding tools assist with implementation, debugging, research and code review, supported by manual gameplay verification and original hardware testing.
 
 ---
 
-## Target Platform & Tech Stack
+## Target Platform and Technology
 
-- **Platform:** Nintendo 64 (Native Execution)
-- **SDK / Graphics:** `libdragon` & `RDPQ`
-- **Asset Tooling:** Custom Python extractors & converters (`.ARC`, VRAM/CLUT, STR/XA FMV)
-- **Target Milestone:** 2027
+| Component | Technology |
+|---|---|
+| Platform | Nintendo 64 — native execution |
+| Memory | 8 MB Expansion Pak required |
+| SDK | libdragon |
+| Graphics | RDPQ |
+| Runtime | C/C++ |
+| Asset tooling | Python |
+| Hardware testing | Original N64 with SummerCart64 |
+| Target milestone | 2027 |
 
 ---
 
 ## Development Status
 
-**Early Development – Active Hardware Validation Phase**
+**Early development — playable prototype and active hardware validation**
 
-* **Implemented in Prototype:** Title screen sequence, Intro Stage (Sky Lagoon) scrolling and collision, X & Zero movement/combat state machines, hit detection, and destructible barriers, damage HUD, character select.
-* **Current Focus:** Real-silicon RDP validation via **SummerCart64** to resolve hardware-specific transparency compositing, object-local palette flashes, and title transition timing.
-* **Note:** This project is experimental and is not yet a completed or publicly playable release.
+Last updated: December 28, 2026.
+
+The project currently supports a playable portion of Sky Lagoon, including character selection, movement, combat, stage collision, environmental effects and initial enemy behavior.
+
+This is an experimental development project, not a completed or publicly playable release.
+
+### Implemented Gameplay Features
+
+- Native title screen sequence and character selection.
+- Normal X, Fourth Armor X and Zero, with Fourth Armor requiring additional development.
+- Independent 60 Hz gameplay simulation.
+- Walking, jumping, dashing and dash-jumping.
+- Wall sliding and wall jumping.
+- Terrain and slope collision.
+- Normal X Buster shooting and charge mechanics.
+- Zero Saber combat.
+- Destructible stage objects and explosion effects.
+- Initial Train Soldier enemy implementation.
+- Player health, contact damage, knockback and death.
+- Corrected Zero damage collision.
+- Corrected health bar rendering.
+
+### Stage and Environmental Features
+
+- Sky Lagoon stage rendering and scrolling.
+- Moving searchlights.
+- Experimental glass transparency.
+- Destructible environmental barriers.
+- Estimated 90% completion of the initial Sky Lagoon section, excluding deferred features and remaining polish.
+
+### Rendering and Performance Optimizations
+
+- Triple buffering.
+- CI4 texture-region residency.
+- Efficient TLUT rebinding.
+- Single-pass texture-region planning.
+- Indexed visible-tile traversal.
+- Phase-bounded terrain traversal.
+- Static texture fast paths.
+- Removal of obsolete debugging code and consolidation of repeated logic.
+
+### Original Hardware Testing
+
+The project has been tested on original Nintendo 64 hardware using SummerCart64 and the Expansion Pak.
+
+Historical optimized gameplay captures averaged approximately **38.8 FPS**, with lighter stationary scenes reaching approximately **60 FPS**.
+
+Performance varies depending on scene complexity and rendering workload. Recent searchlight and experimental glass effects showed no noticeable performance regression during manual hardware testing, although quantitative validation remains pending.
+
+The gameplay simulation operates independently of rendering performance.
+
+---
+
+## Current Development Priorities
+
+- Improve stage rendering performance.
+- Refine glass blending accuracy.
+- Expand enemy behavior and combat.
+- Resolve remaining character animation discrepancies.
+- Continue original hardware validation.
+- Improve code maintainability and reduce technical debt.
+
+## Known Issues
+
+- Normal X hurt animation artwork requires further PlayStation runtime verification.
+- Damage palette flashing requires further investigation.
+- Glass transparency is partially implemented.
+- Fourth Armor X requires additional development.
+- Stage rendering performance requires further optimization.
+- Enemy behavior and level implementation remain incomplete.
+
+## Deferred Features
+
+- Sound effects and music.
+- Additional stages.
+- Boss encounters.
+- Title screen completion.
+- Final presentation polish.
 
 ---
 
 ## Repository Structure
 
-* `/src` — Native N64 runtime, character state machines, stage collision, and `rdpq` rendering code.
-* `/scripts` — Build automation, retail disc verification, and asset conversion pipelines.
-* `/tools` — Reverse-engineered `.ARC` unpackers, VRAM/CLUT inspectors, and FMV utilities.
-* `/sprite debug` — Standalone frame-stepping animation debuggers and RDP diagnostic test ROMs.
-* `/docs` — Engineering development reviews, technical findings, and hardware test roadmaps.
+| Directory | Purpose |
+|---|---|
+| `/src` | Native runtime, character state machines, collision and rendering |
+| `/scripts` | Build automation, disc verification and asset conversion |
+| `/tools` | ARC extraction, VRAM/CLUT inspection and FMV utilities |
+| `/sprite debug` | Animation debuggers and rendering diagnostic tools |
+| `/docs` | Engineering research, technical findings and development roadmaps |
 
 ---
 
 ## Project Philosophy
 
-Rather than brute-forcing PlayStation GPU behavior, this project approaches the Nintendo 64 as its own distinct hardware architecture—respecting its 4 KB TMEM cache, RDRAM bandwidth, and RDP combiner/blender pipeline while preserving the authentic feel and responsiveness of the original game.
+Rather than brute-forcing PlayStation GPU behavior, this project treats the Nintendo 64 as a distinct hardware architecture.
 
-## Implemented features as of 12/27/26
+Development focuses on respecting the N64's 4 KB TMEM capacity, RDRAM bandwidth and RDP combiner/blender pipeline while preserving the authentic gameplay and responsiveness of the original game.
 
-* Native N64 implementation using libdragon.
-
-* Sky Lagoon stage rendering and scrolling.
-
-* Independent 60 Hz gameplay simulation.
-
-* X and Zero basic movement.
-
-* Wall sliding, wall jumping, dashing and slope collision.
-
-* Normal X buster shooting and charge mechanics.
-
-* Destructible stage objects and explosion effects.
-
-* Moving searchlights.
-
-* Experimental glass transparency.
-
-* Rendering optimizations
-
-* Triple buffering. (was a significant FPS boost)
-
-* CI4 texture-region residency.
-
-* Efficient TLUT rebinding.
-
-* Single-pass texture-region planning.
-
-* Indexed visible-tile traversal.
-
-* Phase-bounded terrain traversal.
-
-* Static texture fast path.
-
-* Real-hardware testing
-
-* Tested on original Nintendo 64 hardware using SummerCart and Expansion Pak.  (This helped advance the project even further, along with cleaning up dead code and merging code together)
-
-* Historical optimized gameplay captures averaged approximately 38.8 FPS, with lighter stationary scenes reaching approximately 60 FPS.
-
-* Performance varies by scene and workload.
-
-* Latest searchlight and experimental glass effects show no noticeable performance loss during user hardware testing; quantitative validation remains pending.
-
-* Sky Lagoon completion part 1 90%
-
-* searchlights working
-
-* transparent glass partially working
-
-* Expansion Pak support (8 MB required).
-
-* Native title screen and character selection.
-
-* Normal X, Fourth Armor X and Zero with fouth armor needing more work
-
-* Destructible stage objects and explosion effects.
-
-* Train Soldier enemy implementation.
-
-* Player health, contact damage, knockback and death.
-
-* Corrected Zero damage collision.
-
-* Corrected health bar rendering.
-
-## Current development priorities
-
-Glass blending accuracy.
-
-Enemy behavior and combat.
-
-## Known issues
-
-* Normal X hurt animation artwork requires further PS1 runtime verification.
-
-* Damage palette flashing requires further investigation.
-
-* Stage rendering performance requires optimization.
-
-* Gameplay and level implementation remain incomplete.
-
-
-
-## Defered features
-
-Sound effects and music.
-
-more levels
-
-bosses
-
-Title screen completion.
-
-Final presentation polish.
+The project also serves as a technical exploration of retro console development, reverse engineering, native ports and AI-assisted software engineering.
 
 ---
 
 ## Disclaimer
 
-This is an independent, non-commercial fan and technical research project and is not affiliated with, endorsed by, or sponsored by Capcom or Nintendo. All original intellectual property, trademarks, and game assets belong to their respective owners.
+This is an independent, non-commercial fan and technical research project. It is not affiliated with, endorsed by or sponsored by Capcom or Nintendo.
+
+All original intellectual property, trademarks and game assets belong to their respective owners.
