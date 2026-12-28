@@ -78,6 +78,12 @@ uint8_t player_health_character(const player_health_state_t *state)
     return state ? state->character_id : PLAYER_HEALTH_CHARACTER_NORMAL_X;
 }
 
+bool player_health_is_low(const player_health_state_t *state)
+{
+    return state && state->max_hp != 0 &&
+           state->hp < (uint8_t)(state->max_hp / 3u);
+}
+
 player_health_damage_result_t player_health_apply_damage(
     player_health_state_t *state, uint8_t damage)
 {

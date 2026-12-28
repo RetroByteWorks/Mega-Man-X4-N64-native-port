@@ -13,6 +13,7 @@
 #include "combat.h"
 #include "combat_effects.h"
 #include "player_health.h"
+#include "player_low_health_idle.h"
 #include "player_health_hud.h"
 #include "player_damage_reaction.h"
 #include "player_death_sequence.h"
@@ -105,6 +106,38 @@ static color_t player_health_hud_color(
     default:
         /* PS1 D_800F312C[0] = 0x2341, expanded from RGB555. */
         return RGBA32(8, 212, 66, 255);
+    }
+}
+
+/* Equivalent of PS1 player_enter_land_or_fall() for the existing N64
+ * simulation-owned state.  The caller has already run the reaction's terrain
+ * step, so grounded is the authoritative post-collision result. */
+static void player_damage_reaction_enter_land_or_fall(
+    bool grounded, int *vertical_velocity_fp,
+    AirAnimationState *air_animation, int *air_frame_index,
+    int *air_animation_ticks, WallMovementState *wall_state,
+    int *wall_side, int *wall_timer)
+{
+    if (vertical_velocity_fp) {
+        *vertical_velocity_fp = 0;
+    }
+    if (wall_state) {
+        *wall_state = WALL_STATE_NONE;
+    }
+    if (wall_side) {
+        *wall_side = 0;
+    }
+    if (wall_timer) {
+        *wall_timer = 0;
+    }
+    if (air_frame_index) {
+        *air_frame_index = 0;
+    }
+    if (air_animation_ticks) {
+        *air_animation_ticks = 0;
+    }
+    if (air_animation) {
+        *air_animation = grounded ? AIR_ANIMATION_NONE : AIR_ANIMATION_FALL;
     }
 }
 
@@ -403,7 +436,8 @@ static void g6_damage_asset_path(char *path, size_t path_size,
         ? "Zero" : "X/Normal X";
     snprintf(path, path_size,
              "rom:/%s/damage/animation_%02x/step_%02u.sprite",
-             root, (unsigned)(0x20u + hurt_type), (unsigned)step);
+             root, (unsigned)player_damage_reaction_animation_id(
+                 character, hurt_type), (unsigned)step);
 }
 
 static bool g6_damage_trace_key_is_new(void)
@@ -450,7 +484,7 @@ static void g6_damage_log_hurt_transition(
            (unsigned)selected_character,
            active ? "hurt" : (death_active ? "death" : "normal"),
            reaction ? (unsigned)reaction->character_id : 0xFFu,
-           active ? (unsigned)(0x20u + reaction->hurt_type) : 0u,
+           active ? (unsigned)reaction->animation_id : 0u,
            active ? (unsigned)reaction->animation_step : 0xFFu,
            active ? (unsigned)player_damage_reaction_frame_id(reaction) : 0xFFu,
            death_active ? 1u : 0u);
@@ -497,7 +531,8 @@ static void g6_damage_log_hurt_submission(
            "command=%s fallback=%u duplicate=%u\n",
            (unsigned)CHARACTER_NORMAL_X,
            (unsigned)g6_hurt_trace_character,
-           (unsigned)(0x20u + g6_hurt_trace_hurt_type),
+           (unsigned)player_damage_reaction_animation_id(
+               g6_hurt_trace_character, g6_hurt_trace_hurt_type),
            (unsigned)g6_hurt_trace_step, (unsigned)g6_hurt_trace_frame,
            path, (void *)sprite, (unsigned)sprite->width,
            (unsigned)sprite->height, tex_format_name(format),
@@ -520,7 +555,8 @@ static void g6_damage_log_hurt_no_submission(void)
            "asset_path=unsubmitted sprite=%p renderer=none command=none "
            "fallback=0 duplicate=0\n",
            (unsigned)CHARACTER_NORMAL_X, (unsigned)g6_hurt_trace_character,
-           (unsigned)(0x20u + g6_hurt_trace_hurt_type),
+           (unsigned)player_damage_reaction_animation_id(
+               g6_hurt_trace_character, g6_hurt_trace_hurt_type),
            (unsigned)g6_hurt_trace_step, (unsigned)g6_hurt_trace_frame,
            (void *)g6_hurt_trace_sprite);
     g6_damage_trace_mark_reported();
@@ -569,8 +605,11 @@ static void g6_damage_log_presentation(
                "sprite=rom:/%s/damage/animation_%02x/step_%02u.sprite "
                "dimensions=%ux%u branch=%s death_active=%u visible=%u\n",
                (unsigned)selected_character, (unsigned)reaction_character,
-               (unsigned)(0x20u + hurt_type), (unsigned)step,
-               (unsigned)frame_id, root, (unsigned)(0x20u + hurt_type),
+               (unsigned)player_damage_reaction_animation_id(
+                   reaction_character, hurt_type), (unsigned)step,
+               (unsigned)frame_id, root,
+               (unsigned)player_damage_reaction_animation_id(
+                   reaction_character, hurt_type),
                (unsigned)step, (unsigned)width, (unsigned)height,
                branch ? branch : "none", death_active ? 1u : 0u,
                death_rendering ? 1u : 0u);
@@ -581,8 +620,11 @@ static void g6_damage_log_presentation(
                "sprite=rom:/%s/damage/animation_%02x/step_%02u.sprite "
                "dimensions=%ux%u branch=%s death_active=%u visible=%u\n",
                (unsigned)selected_character, (unsigned)reaction_character,
-               (unsigned)(0x20u + hurt_type), (unsigned)step,
-               (unsigned)frame_id, root, (unsigned)(0x20u + hurt_type),
+               (unsigned)player_damage_reaction_animation_id(
+                   reaction_character, hurt_type), (unsigned)step,
+               (unsigned)frame_id, root,
+               (unsigned)player_damage_reaction_animation_id(
+                   reaction_character, hurt_type),
                (unsigned)step, (unsigned)width, (unsigned)height,
                branch ? branch : "none", death_active ? 1u : 0u,
                death_rendering ? 1u : 0u);
@@ -742,6 +784,7 @@ static const char *stage_camera_diagnostic_deadband_label(int status)
 
 typedef enum {
     FOURTH_ANIMATION_IDLE,
+    FOURTH_ANIMATION_IDLE_LOW_HP,
     FOURTH_ANIMATION_WALK,
     FOURTH_ANIMATION_JUMP,
     FOURTH_ANIMATION_FALL,
@@ -968,7 +1011,8 @@ static void load_player_damage_sprites(
             char path[112];
             snprintf(path, sizeof(path),
                      "rom:/%s/damage/animation_%02x/step_%02u.sprite",
-                     root, 0x20u + hurt_type, (unsigned)step);
+                     root, player_damage_reaction_animation_id(
+                         character_id, hurt_type), (unsigned)step);
             sprites[hurt_type - 1u][step] = sprite_load(path);
             if (!sprites[hurt_type - 1u][step]) {
                 debugf("player-damage: asset-load-failure character=%u "
@@ -983,7 +1027,9 @@ static void load_player_damage_sprites(
                        "frame_index=%u asset_path=%s sprite=%p "
                        "dimensions=%ux%u format=%s palette_colors=%d "
                        "palette_index=%u tlut=%s\n",
-                       (unsigned)character_id, (unsigned)(0x20u + hurt_type),
+                       (unsigned)character_id,
+                       (unsigned)player_damage_reaction_animation_id(
+                           character_id, hurt_type),
                        (unsigned)step, path, (void *)sprite,
                        (unsigned)sprite->width, (unsigned)sprite->height,
                        tex_format_name(format),
@@ -2483,8 +2529,11 @@ int main(void) {
     sprite_t *full_charge_master = NULL;
     sprite_t *dash_master = NULL;
     sprite_t *fourth_armor_master = NULL;
+    sprite_t *normal_x_low_idle_frames[6] = { 0 };
+    sprite_t *fourth_low_idle_frames[6] = { 0 };
     sprite_t *fourth_armor_pl00_component_atlas = NULL;
     sprite_t *zero_idle_frames[ZERO_IDLE_FRAME_COUNT] = { 0 };
+    sprite_t *zero_low_idle_frames[6] = { 0 };
     sprite_t *zero_movement_frames[ZERO_MOVEMENT_FRAME_COUNT] = { 0 };
     sprite_t *zero_movement_lower_frames[4] = { 0 };
     sprite_t *zero_dash_frames[ZERO_DASH_FRAME_COUNT] = { 0 };
@@ -2568,6 +2617,18 @@ int main(void) {
 
         idle_master = sprite_load("rom:/X/idle/idle-sheet.sprite");
         idle_loaded_count = idle_master ? IDLE_FRAME_COUNT : 0;
+        {
+            const player_low_health_idle_profile_t *profile =
+                player_low_health_idle_profile(
+                    PLAYER_HEALTH_CHARACTER_NORMAL_X);
+            for (uint8_t frame = 0; frame < profile->unique_frame_count; frame++) {
+                char path[96];
+                snprintf(path, sizeof(path),
+                         "rom:/X/Normal X/idle/low_hp/frame_%03u.sprite",
+                         (unsigned)profile->unique_frame_ids[frame]);
+                normal_x_low_idle_frames[frame] = sprite_load(path);
+            }
+        }
 
         jump_fall_master = sprite_load("rom:/X/jump-fall-sheet.sprite");
 
@@ -2751,6 +2812,18 @@ int main(void) {
         fourth_armor_master->height != 648) {
         sprite_free_and_clear(&fourth_armor_master);
     }
+    {
+        const player_low_health_idle_profile_t *profile =
+            player_low_health_idle_profile(
+                PLAYER_HEALTH_CHARACTER_FOURTH_ARMOR);
+        for (uint8_t frame = 0; frame < profile->unique_frame_count; frame++) {
+            char path[96];
+            snprintf(path, sizeof(path),
+                     "rom:/X/Fourth Armor/idle/low_hp/frame_%03u.sprite",
+                     (unsigned)profile->unique_frame_ids[frame]);
+            fourth_low_idle_frames[frame] = sprite_load(path);
+        }
+    }
 
     // The PL00 component atlas is an independent modular path. Keep the
     // complete-pose atlas above available as the fallback for every other
@@ -2871,6 +2944,16 @@ int main(void) {
         if (!zero_idle_frames[i] || zero_idle_frames[i]->width != 64 ||
             zero_idle_frames[i]->height != 64) {
             sprite_free_and_clear(&zero_idle_frames[i]);
+        }
+    }
+    {
+        const player_low_health_idle_profile_t *profile =
+            player_low_health_idle_profile(PLAYER_HEALTH_CHARACTER_ZERO);
+        for (uint8_t frame = 0; frame < profile->unique_frame_count; frame++) {
+            char path[80];
+            snprintf(path, sizeof(path), "rom:/Zero/idle/low_hp/frame_%03u.sprite",
+                     (unsigned)profile->unique_frame_ids[frame]);
+            zero_low_idle_frames[frame] = sprite_load(path);
         }
     }
     for (int frame = 3; frame <= 34; frame++) {
@@ -3008,6 +3091,9 @@ int main(void) {
     int fourth_animation_just_started = 1;
     uint32_t last_fourth_animation_vblank_count = display_vblank_count;
     int fourth_frame_index = 0;
+    uint16_t fourth_low_idle_frame_id = 122;
+    player_low_health_idle_cursor_t normal_x_low_idle_cursor = { 0 };
+    player_low_health_idle_cursor_t zero_low_idle_cursor = { 0 };
     int zero_idle_step = 0;
     int zero_idle_ticks = 0;
     int zero_idle_just_started = 0;
@@ -3602,6 +3688,8 @@ int main(void) {
             wall_animation_step = 0;
             wall_animation_ticks = 0;
             if (selected_character == CHARACTER_ZERO) {
+                normal_x_low_idle_cursor.active = false;
+                zero_low_idle_cursor.active = false;
                 zero_idle_step = 0;
                 zero_idle_ticks = 0;
                 zero_idle_just_started = 1;
@@ -3611,6 +3699,8 @@ int main(void) {
                 zero_animation_ticks = 0;
                 zero_was_grounded = grounded;
             } else if (selected_character == CHARACTER_NORMAL_X) {
+                normal_x_low_idle_cursor.active = false;
+                zero_low_idle_cursor.active = false;
                 idle_frame_index = 0;
                 walk_frame_index = 0;
                 walk_animation_step = 0;
@@ -3621,6 +3711,8 @@ int main(void) {
                 normal_x_was_grounded = grounded;
                 last_walk_vblank_count = display_vblank_count;
             } else {
+                normal_x_low_idle_cursor.active = false;
+                zero_low_idle_cursor.active = false;
                 fourth_animation = FOURTH_ANIMATION_IDLE;
                 fourth_animation_step = 0;
                 fourth_animation_ticks = 0;
@@ -3927,6 +4019,16 @@ int main(void) {
                 simulation_input.zero_saber_active = 1;
                 simulation_input.zero_saber_airborne = 1;
             }
+            bool normal_x_recovered_this_tick = false;
+            if (player_damage_reaction.active &&
+                player_damage_reaction.character_id ==
+                    PLAYER_HEALTH_CHARACTER_NORMAL_X) {
+                /* PS1 player_hurt() advances animation before the reaction
+                 * movement and decrements the source immunity timer before
+                 * testing the recovery threshold. */
+                player_damage_reaction_normal_x_pre_tick(
+                    &player_damage_reaction);
+            }
 #if NORMAL_X_DASH_INPUT_DIAGNOSTICS
             int diagnostic_dash_active_before = ground_dash_active;
             if (selected_character == CHARACTER_NORMAL_X &&
@@ -3958,12 +4060,31 @@ int main(void) {
                     : player_simulation_tick(&simulation_state,
                                              &simulation_config,
                                              &simulation_input);
-            if (player_damage_reaction.active) {
+            if (player_damage_reaction.active &&
+                player_damage_reaction.character_id ==
+                    PLAYER_HEALTH_CHARACTER_NORMAL_X) {
+                if (player_damage_reaction_normal_x_recover(
+                        &player_damage_reaction, grounded)) {
+                    player_damage_reaction_enter_land_or_fall(
+                        grounded, &vertical_velocity_fp, &air_animation,
+                        &air_frame_index, &air_animation_ticks, &wall_state,
+                        &wall_side, &wall_timer);
+                    normal_x_recovered_this_tick = true;
+                }
+            } else if (player_damage_reaction.active) {
+                /* Preserve the pre-Phase-5 Zero timeline. */
                 player_damage_reaction_animation_tick(&player_damage_reaction);
                 if (player_damage_reaction.elapsed_ticks >=
                     PLAYER_DAMAGE_REACTION_RECOVERY_TICKS) {
                     player_damage_reaction_complete(&player_damage_reaction);
                 }
+            }
+            if (player_damage_reaction.character_id ==
+                    PLAYER_HEALTH_CHARACTER_NORMAL_X &&
+                player_damage_reaction.phase ==
+                    PLAYER_DAMAGE_REACTION_PHASE_RECOVERED) {
+                player_damage_reaction_normal_x_flash_tick(
+                    &player_damage_reaction);
             }
             /* player_enter_jump leaves the ground-dash state and selects the
              * airborne animation in the same authoritative transition.  Zero
@@ -4039,10 +4160,22 @@ int main(void) {
                         player_x_fp / PHYSICS_ONE + player_width / 2,
                         player_y_fp / PHYSICS_ONE + player_height);
                 } else {
+                    uint8_t contact_hurt_type = 1;
+                    if (selected_character == CHARACTER_NORMAL_X) {
+                        contact_hurt_type =
+                            player_damage_reaction_classify_normal_x(
+                                1, STAGE_TRAIN_SOLDIER_CONTACT_DAMAGE, 0,
+                                false);
+                    }
                     player_damage_reaction_begin(
                         &player_damage_reaction,
                         player_health_character_for_selection(selected_character),
-                        1, contact_damage_hit_facing, !grounded);
+                        contact_hurt_type, contact_damage_hit_facing, !grounded);
+                    if (selected_character == CHARACTER_NORMAL_X &&
+                        contact_hurt_type == 1) {
+                        player_damage_reaction_normal_x_entry_tick(
+                            &player_damage_reaction);
+                    }
                 }
                 zero_saber_state.active = 0;
                 zero_saber_state.airborne = 0;
@@ -4089,7 +4222,8 @@ int main(void) {
             if (player_death_sequence_is_active(&player_death_sequence)) {
                 continue;
             }
-            if (!player_damage_reaction.active &&
+            if (!normal_x_recovered_this_tick &&
+                !player_damage_reaction.active &&
                 selected_character == CHARACTER_NORMAL_X) {
                 player_simulation_b_input_t b_input =
                     player_simulation_scheduler_b_input_for_tick(
@@ -4129,7 +4263,8 @@ int main(void) {
                     }
                 }
             }
-            if (!player_damage_reaction.active &&
+            if (!normal_x_recovered_this_tick &&
+                !player_damage_reaction.active &&
                 selected_character == CHARACTER_ZERO &&
                 zero_saber_state.active) {
                 int saber_tick_dash_animation =
@@ -4310,6 +4445,27 @@ int main(void) {
                     animation_ticks = 0;
                     idle_frame_index = (idle_frame_index + 1) % idle_loaded_count;
                 }
+            }
+
+            bool normal_x_low_idle_eligible =
+                selected_character == CHARACTER_NORMAL_X && grounded &&
+                !moving && !tick_dash_animation &&
+                !player_damage_reaction.active &&
+                !normal_x_recovered_this_tick && !shoot_active &&
+                !shoot_release_pending && player_health_is_low(&player_health);
+            if (normal_x_low_idle_eligible) {
+                const player_low_health_idle_profile_t *profile =
+                    player_low_health_idle_profile(
+                        PLAYER_HEALTH_CHARACTER_NORMAL_X);
+                if (!normal_x_low_idle_cursor.active) {
+                    player_low_health_idle_cursor_reset(
+                        &normal_x_low_idle_cursor);
+                } else {
+                    player_low_health_idle_cursor_advance(
+                        &normal_x_low_idle_cursor, profile);
+                }
+            } else {
+                normal_x_low_idle_cursor.active = false;
             }
         }
         if (simulation_ticks != 0) {
@@ -4590,6 +4746,7 @@ int main(void) {
         // STAGE 4: ANIMATION TIMERS AND LAYERED RENDERING
         // ====================================================================
         int zero_frame_id = -1;
+        int zero_low_idle_active = 0;
         int desired_wall_animation_id =
             wall_state == WALL_STATE_CLING ? 0x0D :
             (wall_state == WALL_STATE_JUMP_PUSH ||
@@ -4681,22 +4838,45 @@ int main(void) {
         }
 
         if (zero_animation_id == 0) {
-            if (zero_idle_just_started) {
-                last_zero_idle_vblank_count = vblank_count;
-                zero_idle_just_started = 0;
+            bool low_idle_eligible = grounded && !moving && !dash_animation &&
+                !zero_saber_state.active && !player_damage_reaction.active &&
+                player_health_is_low(&player_health);
+            const player_low_health_idle_profile_t *low_profile =
+                player_low_health_idle_profile(PLAYER_HEALTH_CHARACTER_ZERO);
+            if (low_idle_eligible && zero_low_idle_frames[0]) {
+                zero_low_idle_active = 1;
+                if (!zero_low_idle_cursor.active) {
+                    player_low_health_idle_cursor_reset(&zero_low_idle_cursor);
+                    last_zero_idle_vblank_count = vblank_count;
+                } else {
+                    uint32_t elapsed_vblanks =
+                        vblank_count - last_zero_idle_vblank_count;
+                    last_zero_idle_vblank_count = vblank_count;
+                    while (elapsed_vblanks-- > 0) {
+                        player_low_health_idle_cursor_advance(
+                            &zero_low_idle_cursor, low_profile);
+                    }
+                }
             } else {
-                uint32_t elapsed_vblanks = vblank_count - last_zero_idle_vblank_count;
-                last_zero_idle_vblank_count = vblank_count;
-                while (elapsed_vblanks-- > 0) {
-                    zero_idle_ticks++;
-                    if (zero_idle_ticks >= zero_idle_frame_durations[zero_idle_step]) {
-                        zero_idle_ticks = 0;
-                        zero_idle_step++;
-                        if (zero_idle_step >= ZERO_IDLE_STEP_COUNT) zero_idle_step = 1;
+                zero_low_idle_cursor.active = false;
+                if (zero_idle_just_started) {
+                    last_zero_idle_vblank_count = vblank_count;
+                    zero_idle_just_started = 0;
+                } else {
+                    uint32_t elapsed_vblanks = vblank_count - last_zero_idle_vblank_count;
+                    last_zero_idle_vblank_count = vblank_count;
+                    while (elapsed_vblanks-- > 0) {
+                        zero_idle_ticks++;
+                        if (zero_idle_ticks >= zero_idle_frame_durations[zero_idle_step]) {
+                            zero_idle_ticks = 0;
+                            zero_idle_step++;
+                            if (zero_idle_step >= ZERO_IDLE_STEP_COUNT) zero_idle_step = 1;
+                        }
                     }
                 }
             }
         } else {
+            zero_low_idle_cursor.active = false;
             const int *sequence_frames, *sequence_durations;
             int sequence_count;
             zero_animation_sequence(zero_animation_id, &sequence_frames,
@@ -4867,7 +5047,8 @@ int main(void) {
         dash_animation = dash_animation_state != DASH_ANIMATION_NONE ||
                         ground_dash_active || batch_dash_stepped;
 
-        if (selected_character == CHARACTER_FOURTH_ARMOR && fourth_armor_master) {
+        if (selected_character == CHARACTER_FOURTH_ARMOR &&
+            (fourth_armor_master || fourth_low_idle_frames[0])) {
             FourthArmorAnimation next_animation;
             if (!grounded) {
                 next_animation = air_animation == AIR_ANIMATION_JUMP
@@ -4878,6 +5059,10 @@ int main(void) {
                 next_animation = FOURTH_ANIMATION_DASH;
             } else if (walking_state) {
                 next_animation = FOURTH_ANIMATION_WALK;
+            } else if (player_health_is_low(&player_health) &&
+                       !fourth_buster_shoot_active &&
+                       !fourth_shoot_release_pending) {
+                next_animation = FOURTH_ANIMATION_IDLE_LOW_HP;
             } else {
                 next_animation = FOURTH_ANIMATION_IDLE;
             }
@@ -4902,12 +5087,24 @@ int main(void) {
                     const int *durations;
                     int frame_count;
                     int looping = 0;
+                    int low_idle_duration = 0;
                     switch (fourth_animation) {
                         case FOURTH_ANIMATION_IDLE:
                             durations = fourth_idle_durations;
                             frame_count = (int)(sizeof(fourth_idle_frames) / sizeof(fourth_idle_frames[0]));
                             looping = 1;
                             break;
+                        case FOURTH_ANIMATION_IDLE_LOW_HP: {
+                            const player_low_health_idle_profile_t *profile =
+                                player_low_health_idle_profile(
+                                    PLAYER_HEALTH_CHARACTER_FOURTH_ARMOR);
+                            durations = NULL;
+                            frame_count = profile->step_count;
+                            low_idle_duration = profile->durations[
+                                fourth_animation_step];
+                            looping = 1;
+                            break;
+                        }
                         case FOURTH_ANIMATION_WALK:
                             durations = fourth_walk_durations;
                             frame_count = (int)(sizeof(fourth_walk_frames) / sizeof(fourth_walk_frames[0]));
@@ -4938,13 +5135,27 @@ int main(void) {
                     }
 
                     fourth_animation_ticks++;
-                    if (fourth_animation_ticks >= durations[fourth_animation_step]) {
+                    int frame_duration = fourth_animation ==
+                        FOURTH_ANIMATION_IDLE_LOW_HP
+                        ? low_idle_duration : durations[fourth_animation_step];
+                    if (fourth_animation_ticks >= frame_duration) {
                         fourth_animation_ticks = 0;
                         fourth_animation_step++;
                         if (fourth_animation_step >= frame_count) {
                             if (fourth_animation == FOURTH_ANIMATION_DASH && !fourth_dash_looping) {
                                 fourth_dash_looping = 1;
                                 fourth_animation_step = 0;
+                            } else if (fourth_animation == FOURTH_ANIMATION_IDLE_LOW_HP) {
+                                const player_low_health_idle_profile_t *profile =
+                                    player_low_health_idle_profile(
+                                        PLAYER_HEALTH_CHARACTER_FOURTH_ARMOR);
+                                fourth_animation_step =
+                                    (fourth_animation_step - 1) +
+                                    profile->loop_relative_step;
+                                if (fourth_animation_step < 0 ||
+                                    fourth_animation_step >= frame_count) {
+                                    fourth_animation_step = 0;
+                                }
                             } else if (looping) {
                                 fourth_animation_step = 0;
                             } else {
@@ -4959,6 +5170,14 @@ int main(void) {
                 case FOURTH_ANIMATION_IDLE:
                     fourth_frame_index = fourth_idle_frames[fourth_animation_step];
                     break;
+                case FOURTH_ANIMATION_IDLE_LOW_HP: {
+                    const player_low_health_idle_profile_t *profile =
+                        player_low_health_idle_profile(
+                            PLAYER_HEALTH_CHARACTER_FOURTH_ARMOR);
+                    fourth_low_idle_frame_id =
+                        profile->frame_ids[fourth_animation_step];
+                    break;
+                }
                 case FOURTH_ANIMATION_WALK:
                     fourth_frame_index = fourth_walk_frames[fourth_animation_step];
                     break;
@@ -5225,11 +5444,12 @@ int main(void) {
         int normal_x_attack_rendering = 0;
         int normal_x_attack_origin_x = 0;
         int normal_x_attack_origin_y = 0;
+        int normal_x_low_idle_rendering = 0;
+        int fourth_low_idle_rendering = 0;
         sprite_t *zero_saber_weapon_sprite = NULL;
         int damage_rendering = player_damage_reaction.active;
         sprite_t *damage_sprite = NULL;
-        if (damage_rendering &&
-            !player_damage_reaction_is_flashing(&player_damage_reaction)) {
+        if (damage_rendering) {
             uint8_t character_id = player_damage_reaction.character_id;
             uint8_t hurt_type = player_damage_reaction.hurt_type;
             uint8_t step = player_damage_reaction.animation_step;
@@ -5331,10 +5551,29 @@ int main(void) {
             } else if (zero_dash_rendering) {
                 fallback_single_frame = zero_dash_frames
                     [zero_frame_id - ZERO_DASH_FRAME_FIRST];
+            } else if (zero_low_idle_active) {
+                const player_low_health_idle_profile_t *profile =
+                    player_low_health_idle_profile(
+                        PLAYER_HEALTH_CHARACTER_ZERO);
+                uint16_t frame_id = player_low_health_idle_cursor_frame(
+                    &zero_low_idle_cursor, profile);
+                int frame_index = player_low_health_idle_frame_bank_index(
+                    PLAYER_HEALTH_CHARACTER_ZERO, frame_id);
+                if (frame_index >= 0) {
+                    fallback_single_frame = zero_low_idle_frames[frame_index];
+                }
             } else {
                 fallback_single_frame = zero_frame_id >= 3
                     ? zero_movement_frames[zero_frame_id - 3]
                     : zero_idle_frames[zero_idle_frame_indices[zero_idle_step]];
+            }
+        } else if (selected_character == CHARACTER_FOURTH_ARMOR &&
+                   fourth_animation == FOURTH_ANIMATION_IDLE_LOW_HP) {
+            int frame_index = player_low_health_idle_frame_bank_index(
+                PLAYER_HEALTH_CHARACTER_FOURTH_ARMOR, fourth_low_idle_frame_id);
+            if (frame_index >= 0) {
+                fallback_single_frame = fourth_low_idle_frames[frame_index];
+                fourth_low_idle_rendering = fallback_single_frame != NULL;
             }
         } else if (selected_character == CHARACTER_FOURTH_ARMOR && fourth_armor_master) {
             if (fourth_frame_index >= 0 && fourth_frame_index < 88) {
@@ -5396,6 +5635,21 @@ int main(void) {
                     normal_x_walk_shoot_loop_step];
             }
             fallback_single_frame = normal_x_walk_shoot_frames[frame_index];
+        } else if (selected_character == CHARACTER_NORMAL_X &&
+                   normal_x_low_idle_cursor.active && grounded &&
+                   !walking_state && !dash_animation && !shoot_active &&
+                   !shoot_release_pending) {
+            const player_low_health_idle_profile_t *profile =
+                player_low_health_idle_profile(
+                    PLAYER_HEALTH_CHARACTER_NORMAL_X);
+            uint16_t frame_id = player_low_health_idle_cursor_frame(
+                &normal_x_low_idle_cursor, profile);
+            int frame_index = player_low_health_idle_frame_bank_index(
+                PLAYER_HEALTH_CHARACTER_NORMAL_X, frame_id);
+            if (frame_index >= 0) {
+                fallback_single_frame = normal_x_low_idle_frames[frame_index];
+                normal_x_low_idle_rendering = fallback_single_frame != NULL;
+            }
         } else if (selected_character == CHARACTER_NORMAL_X && charging_buster && grounded &&
                    !shoot_active && !shoot_release_pending && !walking_state &&
                    !dash_animation) {
@@ -5799,7 +6053,28 @@ int main(void) {
             int walk_shoot_visible = selected_character == CHARACTER_NORMAL_X &&
                 normal_x_walk_shoot_active && normal_x_walk_shoot_available;
             const SpriteRect *walk_shoot_rect = NULL;
-            if (damage_rendering || death_rendering) {
+            if (damage_rendering && selected_character == CHARACTER_NORMAL_X) {
+                int origin_x;
+                int origin_y;
+                if (player_damage_reaction_origin_at(
+                        player_damage_reaction.character_id,
+                        player_damage_reaction.hurt_type,
+                        player_damage_reaction.animation_step,
+                        &origin_x, &origin_y)) {
+                    origin_x = player_damage_reaction_mirrored_origin_x(
+                        fallback_single_frame->width, origin_x, flip_x);
+                    draw_x = player_x + player_width / 2 - origin_x;
+                    draw_y = player_y + player_height - origin_y;
+                } else {
+                    /* Frame-specific descriptor evidence remains blocked for
+                     * the restored non-canvas crops. Preserve their existing
+                     * placement until source-backed origins are established. */
+                    draw_x = player_x +
+                        (player_width - fallback_single_frame->width) / 2;
+                    draw_y = player_y + player_height -
+                        fallback_single_frame->height;
+                }
+            } else if (damage_rendering || death_rendering) {
                 draw_x = player_x +
                     (player_width - fallback_single_frame->width) / 2;
                 draw_y = player_y + player_height - fallback_single_frame->height;
@@ -5830,6 +6105,42 @@ int main(void) {
                         walk_shoot_rect->width
                     : player_x + normal_x_walk_shoot_anchor_x[frame_index];
                 draw_y = player_y + normal_x_walk_shoot_anchor_y[frame_index];
+            } else if (normal_x_low_idle_rendering ||
+                       fourth_low_idle_rendering || zero_low_idle_active) {
+                uint8_t character_id = selected_character == CHARACTER_ZERO
+                    ? PLAYER_HEALTH_CHARACTER_ZERO
+                    : selected_character == CHARACTER_FOURTH_ARMOR
+                        ? PLAYER_HEALTH_CHARACTER_FOURTH_ARMOR
+                        : PLAYER_HEALTH_CHARACTER_NORMAL_X;
+                uint16_t frame_id;
+                if (character_id == PLAYER_HEALTH_CHARACTER_ZERO) {
+                    const player_low_health_idle_profile_t *profile =
+                        player_low_health_idle_profile(character_id);
+                    frame_id = player_low_health_idle_cursor_frame(
+                        &zero_low_idle_cursor, profile);
+                } else if (character_id == PLAYER_HEALTH_CHARACTER_FOURTH_ARMOR) {
+                    frame_id = fourth_low_idle_frame_id;
+                } else {
+                    const player_low_health_idle_profile_t *profile =
+                        player_low_health_idle_profile(character_id);
+                    frame_id = player_low_health_idle_cursor_frame(
+                        &normal_x_low_idle_cursor, profile);
+                }
+                int origin_x;
+                int origin_y;
+                if (player_low_health_idle_origin(
+                        character_id, frame_id, &origin_x, &origin_y)) {
+                    origin_x = player_low_health_idle_mirrored_origin_x(
+                        character_id, frame_id,
+                        fallback_single_frame->width, flip_x);
+                    draw_x = player_x + player_width / 2 - origin_x;
+                    draw_y = player_y + player_height - origin_y;
+                } else {
+                    draw_x = player_x +
+                        (player_width - fallback_single_frame->width) / 2;
+                    draw_y = player_y + player_height -
+                        fallback_single_frame->height;
+                }
             } else if (zero_dash_rendering) {
                 const ZeroDashFrameBounds *bounds =
                     &zero_dash_frame_bounds[zero_frame_id - ZERO_DASH_FRAME_FIRST];

@@ -9,6 +9,7 @@
 /* These IDs match the existing Character enum without importing the player
  * simulation module into the health owner. */
 #define PLAYER_HEALTH_CHARACTER_NORMAL_X 0u
+#define PLAYER_HEALTH_CHARACTER_FOURTH_ARMOR 1u
 #define PLAYER_HEALTH_CHARACTER_ZERO 2u
 
 /* engine_state_0 starts a new PS1 game at 0x20 HP.  Eight heart-tank
@@ -52,6 +53,7 @@ void player_health_reset(player_health_state_t *state);
 uint8_t player_health_current(const player_health_state_t *state);
 uint8_t player_health_max(const player_health_state_t *state);
 uint8_t player_health_character(const player_health_state_t *state);
+bool player_health_is_low(const player_health_state_t *state);
 
 player_health_damage_result_t player_health_apply_damage(
     player_health_state_t *state, uint8_t damage);

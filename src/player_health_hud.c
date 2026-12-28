@@ -44,7 +44,7 @@ bool player_health_hud_geometry(
     geometry_out->current_hp = current_hp;
     geometry_out->filled_height = current_hp;
     geometry_out->empty_height = (uint8_t)(max_hp - current_hp);
-    geometry_out->fill_color = current_hp < (uint8_t)(max_hp / 3u)
+    geometry_out->fill_color = player_health_is_low(health)
         ? PLAYER_HEALTH_HUD_COLOR_LOW
         : PLAYER_HEALTH_HUD_COLOR_NORMAL;
     return true;
