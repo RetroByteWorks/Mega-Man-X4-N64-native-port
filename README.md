@@ -92,7 +92,7 @@ Rather than brute-forcing PlayStation GPU behavior, this project approaches the 
 
 * Tested on original Nintendo 64 hardware using SummerCart and Expansion Pak.  (This helped advance the project even further, along with cleaning up dead code and merging code together)
 
-* Historical optimized gameplay captures averaged approximately 38.8 FPS, with lighter stationary scenes reaching approximately 52 FPS.
+* Historical optimized gameplay captures averaged approximately 38.8 FPS, with lighter stationary scenes reaching approximately 60 FPS.
 
 * Performance varies by scene and workload.
 
@@ -104,11 +104,37 @@ Rather than brute-forcing PlayStation GPU behavior, this project approaches the 
 
 * transparent glass partially working
 
+* Expansion Pak support (8 MB required).
+
+* Native title screen and character selection.
+
+* Normal X, Fourth Armor X and Zero with fouth armor needing more work
+
+* Destructible stage objects and explosion effects.
+
+* Train Soldier enemy implementation.
+
+* Player health, contact damage, knockback and death.
+
+* Corrected Zero damage collision.
+
+* Corrected health bar rendering.
+
 ## Current development priorities
 
 Glass blending accuracy.
 
 Enemy behavior and combat.
+
+## Known issues
+
+* Normal X hurt animation artwork requires further PS1 runtime verification.
+
+* Damage palette flashing requires further investigation.
+
+* Stage rendering performance requires optimization.
+
+* Gameplay and level implementation remain incomplete.
 
 
 
