@@ -51,7 +51,7 @@ I built the initial playable prototype in 30 days using an iterative, clean-room
 
 Rather than brute-forcing PlayStation GPU behavior, this project approaches the Nintendo 64 as its own distinct hardware architecture—respecting its 4 KB TMEM cache, RDRAM bandwidth, and RDP combiner/blender pipeline while preserving the authentic feel and responsiveness of the original game.
 
-## Implemented features as of 12/24/26
+## Implemented features as of 12/27/26
 
 * Native N64 implementation using libdragon.
 
@@ -97,25 +97,27 @@ Rather than brute-forcing PlayStation GPU behavior, this project approaches the 
 
 * Latest searchlight and experimental glass effects show no noticeable performance loss during user hardware testing; quantitative validation remains pending.
 
-## Current development priorities
+* Sky Lagoon completion part 1 90%
 
-Searchlight geometry and layering accuracy.
+* searchlights working
+
+* transparent glass partially working
+
+## Current development priorities
 
 Glass blending accuracy.
 
-Dash-jump shooting.
-
-Charged-shot running animation.
-
 Enemy behavior and combat.
 
-Sky Lagoon completion.
+
 
 ## Defered features
 
-Character level-entry sequences.
-
 Sound effects and music.
+
+more levels
+
+bosses
 
 Title screen completion.
 
