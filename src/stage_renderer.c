@@ -1027,6 +1027,8 @@ static bool tile_screen_position_unclipped(stage_renderer_t *renderer,
 static bool rebuild_visible_candidates(stage_renderer_t *renderer)
 {
     stage_layer_transform_spatial_view_t view;
+    stage_layer_transform_visibility_bounds_t visibility_bounds[
+        STAGE_LAYER_TRANSFORM_LAYER_COUNT];
     uint32_t candidate_count;
     uint32_t bucket_count;
 #if STAGE_RUNTIME_DIAGNOSTICS
@@ -1043,6 +1045,14 @@ static bool rebuild_visible_candidates(stage_renderer_t *renderer)
     }
     if (!update_effective_layer_cameras(renderer)) {
         return false;
+    }
+    for (uint32_t layer = 0; layer < STAGE_LAYER_TRANSFORM_LAYER_COUNT;
+         layer++) {
+        if (!stage_layer_transform_visibility_bounds(
+                &renderer->effective_layer_cameras[layer], renderer->config.width,
+                renderer->config.height, &visibility_bounds[layer])) {
+            return false;
+        }
     }
 
     view = (stage_layer_transform_spatial_view_t){
@@ -1100,8 +1110,10 @@ static bool rebuild_visible_candidates(stage_renderer_t *renderer)
 
     renderer->visible_candidate_count = candidate_count;
     renderer->visible_bucket_query_count = bucket_count;
-    renderer->visible_candidates_camera_x = renderer->config.world_x;
-    renderer->visible_candidates_camera_y = renderer->config.world_y;
+    memcpy(renderer->visible_candidates_bounds, visibility_bounds,
+           sizeof(renderer->visible_candidates_bounds));
+    renderer->visible_candidates_viewport_width = renderer->config.width;
+    renderer->visible_candidates_viewport_height = renderer->config.height;
     renderer->visible_candidates_transform_revision =
         renderer->layer_transform_revision;
     renderer->visible_candidates_valid = true;
@@ -1110,6 +1122,8 @@ static bool rebuild_visible_candidates(stage_renderer_t *renderer)
 
 static bool prepare_visible_candidates(stage_renderer_t *renderer)
 {
+    stage_layer_transform_visibility_bounds_t visibility_bounds[
+        STAGE_LAYER_TRANSFORM_LAYER_COUNT];
 #if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
     stage_integrity_check_plain(
         renderer, STAGE_RENDERER_INTEGRITY_CHECK_CANDIDATES_BEFORE);
@@ -1127,11 +1141,39 @@ static bool prepare_visible_candidates(stage_renderer_t *renderer)
         return false;
     }
 
+    if (!update_effective_layer_cameras(renderer)) {
+        renderer->visible_candidates_valid = false;
+        renderer->visible_candidate_count = 0;
+        renderer->visible_bucket_query_count = 0;
+        #if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+        stage_integrity_check_plain(
+            renderer, STAGE_RENDERER_INTEGRITY_CHECK_CANDIDATES_AFTER);
+        #endif
+        return false;
+    }
+    for (uint32_t layer = 0; layer < STAGE_LAYER_TRANSFORM_LAYER_COUNT;
+         layer++) {
+        if (!stage_layer_transform_visibility_bounds(
+                &renderer->effective_layer_cameras[layer], renderer->config.width,
+                renderer->config.height, &visibility_bounds[layer])) {
+            renderer->visible_candidates_valid = false;
+            renderer->visible_candidate_count = 0;
+            renderer->visible_bucket_query_count = 0;
+            #if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+            stage_integrity_check_plain(
+                renderer, STAGE_RENDERER_INTEGRITY_CHECK_CANDIDATES_AFTER);
+            #endif
+            return false;
+        }
+    }
+
     if (renderer->visible_candidates_valid &&
-        renderer->visible_candidates_camera_x == renderer->config.world_x &&
-        renderer->visible_candidates_camera_y == renderer->config.world_y &&
+        renderer->visible_candidates_viewport_width == renderer->config.width &&
+        renderer->visible_candidates_viewport_height == renderer->config.height &&
         renderer->visible_candidates_transform_revision ==
-            renderer->layer_transform_revision) {
+            renderer->layer_transform_revision &&
+        memcmp(renderer->visible_candidates_bounds, visibility_bounds,
+               sizeof(visibility_bounds)) == 0) {
         #if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
         stage_integrity_check_plain(
             renderer, STAGE_RENDERER_INTEGRITY_CHECK_CANDIDATES_AFTER);
@@ -1888,21 +1930,138 @@ static void stage_rebind_ci4_palette(
  * primitive semitransparency.  The stage's PS1 tpage mode is abr=1, which is
  * the additive blender.  Keep indexed transparency active in both states:
  * palette index zero must still fail alpha compare. */
-static void stage_set_indexed_blend_state(bool additive, bool half_strength)
+static void stage_set_indexed_blend_state(
+    stage_renderer_t *renderer, bool additive, bool half_strength,
+    bool standard_alpha)
 {
     rdpq_set_mode_standard();
     rdpq_mode_tlut(TLUT_RGBA16);
     rdpq_mode_alphacompare(1);
     if (additive) {
+#if STAGE_GLASS_BLEND_DIAGNOSTIC
+        static const uint8_t tint_colors[][3] = {
+            { 255u, 255u, 255u },
+            { 255u, 192u, 128u },
+            { 128u, 224u, 255u },
+            { 255u, 128u, 128u },
+            { 160u, 255u, 160u },
+        };
+        const uint8_t tint_index = renderer
+            ? renderer->glass_source_tint_index %
+                (uint8_t)(sizeof(tint_colors) / sizeof(tint_colors[0]))
+            : 0u;
+        const uint8_t brightness = renderer
+            ? renderer->glass_source_brightness : 255u;
+        const uint8_t source_red = (uint8_t)(
+            ((uint16_t)tint_colors[tint_index][0] * brightness) / 255u);
+        const uint8_t source_green = (uint8_t)(
+            ((uint16_t)tint_colors[tint_index][1] * brightness) / 255u);
+        const uint8_t source_blue = (uint8_t)(
+            ((uint16_t)tint_colors[tint_index][2] * brightness) / 255u);
+        rdpq_set_prim_color(RGBA32(source_red, source_green, source_blue, 255));
+        const stage_glass_blend_mode_t mode = renderer
+            ? renderer->glass_blend_mode
+            : STAGE_GLASS_BLEND_MODE_HALF_ADDITIVE;
+        if (mode == STAGE_GLASS_BLEND_MODE_STANDARD_ALPHA) {
+            const uint8_t opacity = renderer
+                ? renderer->glass_blend_opacity : 128u;
+            rdpq_set_env_color(RGBA32(0, 0, 0, opacity));
+            /* Modulate RGB by the diagnostic source color. Keep TEX0 alpha
+             * in the combiner so palette index zero still fails alpha
+             * compare, then scale it by the fixed ENV opacity. */
+            rdpq_mode_combiner(RDPQ_COMBINER1(
+                (TEX0, 0, PRIM, 0), (TEX0, 0, ENV, 0)));
+            rdpq_mode_blender(RDPQ_BLENDER_MULTIPLY);
+            return;
+        }
+        if (mode == STAGE_GLASS_BLEND_MODE_COMBINER_AVERAGE) {
+            /* Historical approximation: saturate a source-side doubling in
+             * the combiner, then average it with the framebuffer. */
+            rdpq_set_fog_color(RGBA32(0, 0, 0, 128));
+            rdpq_mode_combiner(RDPQ_COMBINER1(
+                (TEX0, 0, PRIM, TEX0), (0, 0, 0, TEX0)));
+            rdpq_mode_blender(RDPQ_BLENDER((
+                IN_RGB, FOG_ALPHA, MEMORY_RGB, INV_MUX_ALPHA)));
+            return;
+        }
+#endif
+        if (standard_alpha) {
+            /* The production ST00_00 experiment keeps the original CI4/TLUT
+             * RGB values and uses the texture alpha multiplied by a fixed
+             * source opacity.  Index zero remains alpha zero and therefore
+             * continues to fail the active alpha compare. */
+            rdpq_set_prim_color(RGBA32(255, 255, 255, 255));
+            rdpq_set_env_color(RGBA32(0, 0, 0, 64));
+            rdpq_mode_combiner(RDPQ_COMBINER1(
+                (TEX0, 0, PRIM, 0), (TEX0, 0, ENV, 0)));
+            rdpq_mode_blender(RDPQ_BLENDER_MULTIPLY);
+            return;
+        }
         if (half_strength) {
+#if STAGE_GLASS_BLEND_DIAGNOSTIC
+            rdpq_set_env_color(RGBA32(
+                source_red / 2u, source_green / 2u, source_blue / 2u, 255));
+#else
             rdpq_set_env_color(RGBA32(128, 128, 128, 255));
+#endif
             rdpq_mode_combiner(RDPQ_COMBINER1(
                 (TEX0, 0, ENV, 0), (0, 0, 0, TEX0)));
         } else {
+#if STAGE_GLASS_BLEND_DIAGNOSTIC
+            rdpq_mode_combiner(RDPQ_COMBINER1(
+                (TEX0, 0, PRIM, 0), (0, 0, 0, TEX0)));
+#else
             rdpq_mode_combiner(RDPQ_COMBINER_TEX);
+#endif
         }
         rdpq_mode_blender(RDPQ_BLENDER_ADDITIVE);
     }
+}
+
+static bool stage_glass_standard_alpha_for_tile(
+    const stage_renderer_t *renderer, const stage_tile_metadata_t *tile)
+{
+    if (!renderer || !tile || !tile->semitransparent) {
+        return false;
+    }
+#if STAGE_GLASS_BLEND_DIAGNOSTIC
+    if (renderer->glass_blend_mode == STAGE_GLASS_BLEND_MODE_STANDARD_ALPHA) {
+        return true;
+    }
+    return false;
+#endif
+#if STAGE_SUBSTAGE == 0
+    /* ST00_00's 0x4000 tile-entry bit is the complete scope of this
+     * reversible production experiment. */
+    return true;
+#else
+    return false;
+#endif
+}
+
+/* Keep production ST00_00 glass at the accepted half-strength appearance.
+ * Diagnostic builds may select a different mode explicitly. */
+static bool stage_glass_half_strength_for_asset(
+    const stage_renderer_t *renderer)
+{
+#if STAGE_GLASS_BLEND_DIAGNOSTIC
+    if (renderer && renderer->glass_blend_mode ==
+        STAGE_GLASS_BLEND_MODE_HALF_ADDITIVE) {
+        return true;
+    }
+    if (renderer && renderer->glass_blend_mode ==
+        STAGE_GLASS_BLEND_MODE_CPU_SATURATED) {
+        /* The CPU path owns the ordinary static phases.  If a mandatory
+         * lane/dynamic fallback keeps a tile on the RDP path, retain the
+         * accepted production appearance instead of invoking full additive. */
+        return true;
+    }
+    if (renderer && renderer->glass_blend_mode !=
+        STAGE_GLASS_BLEND_MODE_COUNT) {
+        return false;
+    }
+#endif
+    return renderer && renderer->glass_blend_half_strength;
 }
 
 static void stage_report_tlut_fallback(stage_draw_stats_t *stats,
@@ -2605,7 +2764,8 @@ static uint32_t draw_stage_tiles(stage_renderer_t *renderer,
         /* The overlay is the authoritative replacement for both existing
          * static tiles and newly populated empty cells.  Static metadata is
          * retained for spatial indexing, but its old draw is suppressed. */
-        if (!dynamic_metadata && stage_asset_world_tile_is_overridden(
+        if (!dynamic_metadata && renderer->dynamic_effects_active &&
+            stage_asset_world_tile_is_overridden(
                 asset, tile->layer, (uint32_t)tile->world_x / 16u,
                 (uint32_t)tile->world_y / 16u)) {
             continue;
@@ -2760,7 +2920,10 @@ static uint32_t draw_stage_tiles(stage_renderer_t *renderer,
         }
         if (tile->semitransparent != additive_blender_enabled) {
             stage_set_indexed_blend_state(
-                tile->semitransparent, renderer->glass_blend_half_strength);
+                renderer,
+                tile->semitransparent,
+                stage_glass_half_strength_for_asset(renderer),
+                stage_glass_standard_alpha_for_tile(renderer, tile));
             additive_blender_enabled = tile->semitransparent;
         }
         rdpq_texture_rectangle(TILE0, screen_x, screen_y,
@@ -2770,7 +2933,7 @@ static uint32_t draw_stage_tiles(stage_renderer_t *renderer,
         tiles_drawn++;
     }
     if (additive_blender_enabled) {
-        stage_set_indexed_blend_state(false, false);
+        stage_set_indexed_blend_state(renderer, false, false, false);
     }
 #if STAGE_RUNTIME_DIAGNOSTICS
     stats->pass_us = TICKS_TO_US(TICKS_DISTANCE(pass_start, TICKS_READ()));
@@ -3423,11 +3586,16 @@ bool stage_renderer_init(stage_renderer_t *renderer,
     renderer->glass_blend_half_strength =
         STAGE_GLASS_BLEND_HALF_STRENGTH != 0;
 #if STAGE_GLASS_BLEND_DIAGNOSTIC
+    renderer->glass_blend_mode = STAGE_GLASS_BLEND_MODE_STANDARD_ALPHA;
+    renderer->glass_blend_opacity = 64u;
+    renderer->glass_source_brightness = 255u;
+    renderer->glass_source_tint_index = 0u;
     /* Preserve the older diagnostic-only initial selector for existing
      * overlay builds; the independent baseline flag above is authoritative
      * for normal gameplay builds. */
     if (STAGE_GLASS_BLEND_DIAGNOSTIC_INITIAL_HALF != 0) {
         renderer->glass_blend_half_strength = true;
+        renderer->glass_blend_mode = STAGE_GLASS_BLEND_MODE_HALF_ADDITIVE;
     }
 #endif
     renderer->asset = asset;
@@ -3583,7 +3751,6 @@ bool stage_renderer_set_camera(stage_renderer_t *renderer,
 
     renderer->config.world_x = world_x;
     renderer->config.world_y = world_y;
-    renderer->visible_candidates_valid = false;
     renderer->effective_layer_cameras_valid = false;
     return true;
 }
@@ -4104,7 +4271,8 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
 #endif
             continue;
         }
-        if (stage_asset_world_tile_is_overridden(
+        if (renderer->dynamic_effects_active &&
+            stage_asset_world_tile_is_overridden(
                 asset, tile->layer, (uint32_t)tile->world_x / 16u,
                 (uint32_t)tile->world_y / 16u)) {
 #if STAGE_RECTANGLE_MERGING
@@ -4245,7 +4413,8 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
                 if (lookahead_tile->render_phase != phase) {
                     break;
                 }
-                if (stage_asset_world_tile_is_overridden(
+                if (renderer->dynamic_effects_active &&
+                    stage_asset_world_tile_is_overridden(
                         asset, lookahead_tile->layer,
                         (uint32_t)lookahead_tile->world_x / 16u,
                         (uint32_t)lookahead_tile->world_y / 16u)) {
@@ -4446,8 +4615,10 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
         if (tile->semitransparent != additive_blender_enabled) {
             if (submit_static_submissions) {
                 stage_set_indexed_blend_state(
+                    renderer,
                     tile->semitransparent,
-                    renderer->glass_blend_half_strength);
+                    stage_glass_half_strength_for_asset(renderer),
+                    stage_glass_standard_alpha_for_tile(renderer, tile));
             }
             additive_blender_enabled = tile->semitransparent;
         }
@@ -4496,7 +4667,7 @@ static void stage_renderer_draw_internal(stage_renderer_t *renderer,
 #endif
 
     if (additive_blender_enabled && submit_static_submissions) {
-        stage_set_indexed_blend_state(false, false);
+        stage_set_indexed_blend_state(renderer, false, false, false);
     }
 
  #if STAGE_RENDERER_FRAME_PROFILING
@@ -4739,9 +4910,9 @@ typedef struct {
 } stage_glass_span_rdp_state_t;
 
 static void stage_glass_span_rdp_reset(
-    stage_glass_span_rdp_state_t *state)
+    stage_renderer_t *renderer, stage_glass_span_rdp_state_t *state)
 {
-    stage_set_indexed_blend_state(false, false);
+    stage_set_indexed_blend_state(renderer, false, false, false);
     state->last_palette_bank = -1;
     state->resident_page = 0;
     state->resident_u = 0;
@@ -5024,7 +5195,7 @@ static void stage_renderer_draw_phase_span_cpu_diagnostic(
     /* Cached RGBA16 strips are intentionally bypassed here. They cannot be
      * interleaved with CPU read-modify-write batches without changing the
      * preserved tile ordering. */
-    stage_glass_span_rdp_reset(&rdp_state);
+    stage_glass_span_rdp_reset(renderer, &rdp_state);
     phase_start = TICKS_READ();
 
     for (uint32_t iteration = 0; iteration < iteration_count;) {
@@ -5075,12 +5246,12 @@ static void stage_renderer_draw_phase_span_cpu_diagnostic(
                 renderer, target, phase, indexed_visibility,
                 batch_start, batch_end, &metrics)) {
             rdpq_attach(target, NULL);
-            stage_glass_span_rdp_reset(&rdp_state);
+            stage_glass_span_rdp_reset(renderer, &rdp_state);
             debugf("stage glass span CPU: batch aborted; diagnostic stopped\n");
             return;
         }
         rdpq_attach(target, NULL);
-        stage_glass_span_rdp_reset(&rdp_state);
+        stage_glass_span_rdp_reset(renderer, &rdp_state);
         iteration = batch_end;
     }
 
@@ -5114,7 +5285,13 @@ void stage_renderer_draw_phase_with_lane_boundaries(
     stage_renderer_lane_boundary_callback_t callback, void *context)
 {
 #if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
+#if STAGE_GLASS_BLEND_DIAGNOSTIC
+    if (!renderer || renderer->glass_blend_mode !=
+            STAGE_GLASS_BLEND_MODE_CPU_SATURATED || callback ||
+            renderer->dynamic_effect_tile_count != 0) {
+#else
     if (callback || (renderer && renderer->dynamic_effect_tile_count != 0)) {
+#endif
         /* The span diagnostic owns a static metadata walk.  Once a mutable
          * effect exists, use the normal indexed path so overridden static
          * tiles and their fixed replacement entries are both honored.  Lane
@@ -5252,7 +5429,13 @@ void stage_renderer_draw_phase_diagnostic_with_lane_boundaries(
     stage_renderer_lane_boundary_callback_t callback, void *context)
 {
 #if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
+#if STAGE_GLASS_BLEND_DIAGNOSTIC
+    if (!renderer || renderer->glass_blend_mode !=
+            STAGE_GLASS_BLEND_MODE_CPU_SATURATED || callback ||
+            renderer->dynamic_effect_tile_count != 0) {
+#else
     if (callback || (renderer && renderer->dynamic_effect_tile_count != 0)) {
+#endif
         stage_renderer_draw_internal(
             renderer, phase, frame_duration_us, callback, context);
     } else {
@@ -5296,6 +5479,104 @@ const char *stage_renderer_glass_blend_variant_name(
     return stage_renderer_get_glass_blend_half_strength(renderer)
         ? "half-strength-additive" : "full-strength-additive";
 }
+
+#if STAGE_GLASS_BLEND_DIAGNOSTIC
+void stage_renderer_set_glass_blend_mode(
+    stage_renderer_t *renderer, stage_glass_blend_mode_t mode)
+{
+    if (!renderer || mode >= STAGE_GLASS_BLEND_MODE_COUNT) {
+        return;
+    }
+    renderer->glass_blend_mode = mode;
+    renderer->glass_blend_half_strength =
+        mode == STAGE_GLASS_BLEND_MODE_HALF_ADDITIVE;
+}
+
+stage_glass_blend_mode_t stage_renderer_get_glass_blend_mode(
+    const stage_renderer_t *renderer)
+{
+    return renderer ? renderer->glass_blend_mode
+                    : STAGE_GLASS_BLEND_MODE_HALF_ADDITIVE;
+}
+
+const char *stage_renderer_glass_blend_mode_name(
+    stage_glass_blend_mode_t mode)
+{
+    static const char *const names[] = {
+        "half additive",
+        "full additive (control)",
+        "standard alpha",
+        "combiner average",
+        "CPU saturated PS1",
+    };
+    return mode < STAGE_GLASS_BLEND_MODE_COUNT ? names[mode] : "unknown";
+}
+
+void stage_renderer_set_glass_blend_opacity(
+    stage_renderer_t *renderer, uint8_t opacity)
+{
+    if (renderer) {
+        renderer->glass_blend_opacity = opacity;
+    }
+}
+
+uint8_t stage_renderer_get_glass_blend_opacity(
+    const stage_renderer_t *renderer)
+{
+    return renderer ? renderer->glass_blend_opacity : 128u;
+}
+
+void stage_renderer_adjust_glass_source_brightness(
+    stage_renderer_t *renderer, int8_t delta)
+{
+    if (!renderer) {
+        return;
+    }
+    int value = (int)renderer->glass_source_brightness + delta;
+    if (value < 32) value = 32;
+    if (value > 255) value = 255;
+    renderer->glass_source_brightness = (uint8_t)value;
+}
+
+void stage_renderer_cycle_glass_source_tint(
+    stage_renderer_t *renderer, int8_t delta)
+{
+    if (!renderer) {
+        return;
+    }
+    int value = (int)renderer->glass_source_tint_index + delta;
+    if (value < 0) value = 4;
+    if (value > 4) value = 0;
+    renderer->glass_source_tint_index = (uint8_t)value;
+}
+
+uint8_t stage_renderer_get_glass_source_brightness(
+    const stage_renderer_t *renderer)
+{
+    return renderer ? renderer->glass_source_brightness : 255u;
+}
+
+const char *stage_renderer_get_glass_source_tint_name(
+    const stage_renderer_t *renderer)
+{
+    static const char *const names[] = {
+        "white", "warm", "cyan", "red", "green",
+    };
+    const uint8_t index = renderer ? renderer->glass_source_tint_index : 0u;
+    return names[index < 5u ? index : 0u];
+}
+
+bool stage_renderer_glass_cpu_reference_available(
+    const stage_renderer_t *renderer)
+{
+    (void)renderer;
+#if STAGE_GLASS_SPAN_CPU_DIAGNOSTIC && STAGE_SUBSTAGE == 0
+    return true;
+#else
+    return false;
+#endif
+}
+#endif
 
 void stage_renderer_shutdown(stage_renderer_t *renderer)
 {

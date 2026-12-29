@@ -117,18 +117,47 @@ static void glass_diagnostic_draw_index_zero_test(bool font_available)
 void stage_glass_blend_diagnostic_poll(stage_renderer_t *renderer,
                                        joypad_buttons_t pressed)
 {
-    if (!renderer || !pressed.c_up) {
+    if (!renderer) {
         return;
     }
 
-    const bool half_strength =
-        !stage_renderer_get_glass_blend_half_strength(renderer);
-    stage_renderer_set_glass_blend_half_strength(renderer, half_strength);
-    debugf("glass blend diagnostic: controller=C-Up variant=%s\n",
-           stage_renderer_glass_blend_variant_name(renderer));
+    stage_glass_blend_mode_t mode =
+        stage_renderer_get_glass_blend_mode(renderer);
+    if (pressed.c_up) {
+        do {
+            mode = (stage_glass_blend_mode_t)(
+                (mode + 1u) % STAGE_GLASS_BLEND_MODE_COUNT);
+        } while (mode == STAGE_GLASS_BLEND_MODE_CPU_SATURATED &&
+                 !stage_renderer_glass_cpu_reference_available(renderer));
+        stage_renderer_set_glass_blend_mode(renderer, mode);
+    } else if (pressed.c_down) {
+        do {
+            mode = mode == 0 ? STAGE_GLASS_BLEND_MODE_COUNT - 1
+                             : (stage_glass_blend_mode_t)(mode - 1u);
+        } while (mode == STAGE_GLASS_BLEND_MODE_CPU_SATURATED &&
+                 !stage_renderer_glass_cpu_reference_available(renderer));
+        stage_renderer_set_glass_blend_mode(renderer, mode);
+    }
+
+    if (pressed.l || pressed.r) {
+        stage_renderer_adjust_glass_source_brightness(
+            renderer, pressed.l ? -16 : 16);
+    }
+    if (pressed.z) {
+        stage_renderer_cycle_glass_source_tint(renderer, 1);
+    }
+
+    if (pressed.c_up || pressed.c_down || pressed.l || pressed.r || pressed.z) {
+        debugf("glass scene: mode=%s opacity=%u cpu_reference=%u\n",
+               stage_renderer_glass_blend_mode_name(
+                   stage_renderer_get_glass_blend_mode(renderer)),
+               (unsigned)stage_renderer_get_glass_blend_opacity(renderer),
+               stage_renderer_glass_cpu_reference_available(renderer) ? 1u : 0u);
+    }
 }
 
-void stage_glass_blend_diagnostic_draw_overlay(stage_renderer_t *renderer)
+void stage_glass_blend_diagnostic_draw_overlay(
+    stage_renderer_t *renderer, uint32_t frame_processing_us)
 {
     static bool setup_logged;
 
@@ -143,14 +172,23 @@ void stage_glass_blend_diagnostic_draw_overlay(stage_renderer_t *renderer)
     if (font_available && !setup_logged) {
         debugf("glass blend diagnostic: variant=%s matrix=B(0,16,31) "
                "F(8,16,31) reference=clamp(B+F)\n",
-               stage_renderer_glass_blend_variant_name(renderer));
+               stage_renderer_glass_blend_mode_name(
+                   stage_renderer_get_glass_blend_mode(renderer)));
         setup_logged = true;
     }
 
     if (font_available) {
         rdpq_set_mode_standard();
-        rdpq_text_print(NULL, GLASS_DIAGNOSTIC_FONT_ID, 4, 112,
-                        "GLASS: C-UP toggles full/half; rows=B cols=F");
+        rdpq_text_printf(NULL, GLASS_DIAGNOSTIC_FONT_ID, 4, 104,
+                         "GLASS SCENE: C-UP/DOWN mode; L/R brightness; Z tint");
+        rdpq_text_printf(NULL, GLASS_DIAGNOSTIC_FONT_ID, 4, 114,
+                         "MODE: %s  ALPHA:64  SRC:%u%% %s  FRAME:%uus",
+                         stage_renderer_glass_blend_mode_name(
+                             stage_renderer_get_glass_blend_mode(renderer)),
+                         (unsigned)((stage_renderer_get_glass_source_brightness(
+                             renderer) * 100u + 127u) / 255u),
+                         stage_renderer_get_glass_source_tint_name(renderer),
+                         (unsigned)frame_processing_us);
     }
     glass_diagnostic_draw_panel(0, "FULL ADD", false, false, font_available);
     glass_diagnostic_draw_panel(1, "HALF ADD", true, false, font_available);

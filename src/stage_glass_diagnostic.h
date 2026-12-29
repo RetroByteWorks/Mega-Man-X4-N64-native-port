@@ -19,7 +19,8 @@
  * upload texture/TLUT data. */
 void stage_glass_blend_diagnostic_poll(stage_renderer_t *renderer,
                                        joypad_buttons_t pressed);
-void stage_glass_blend_diagnostic_draw_overlay(stage_renderer_t *renderer);
+void stage_glass_blend_diagnostic_draw_overlay(
+    stage_renderer_t *renderer, uint32_t frame_processing_us);
 #endif
 
 #endif

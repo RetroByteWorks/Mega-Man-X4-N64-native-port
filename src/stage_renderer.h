@@ -34,6 +34,21 @@
 #define STAGE_GLASS_SPAN_CPU_DIAGNOSTIC 0
 #endif
 
+#ifndef STAGE_GLASS_BLEND_DIAGNOSTIC
+#define STAGE_GLASS_BLEND_DIAGNOSTIC 0
+#endif
+
+#if STAGE_GLASS_BLEND_DIAGNOSTIC
+typedef enum {
+    STAGE_GLASS_BLEND_MODE_HALF_ADDITIVE = 0,
+    STAGE_GLASS_BLEND_MODE_FULL_ADDITIVE,
+    STAGE_GLASS_BLEND_MODE_STANDARD_ALPHA,
+    STAGE_GLASS_BLEND_MODE_COMBINER_AVERAGE,
+    STAGE_GLASS_BLEND_MODE_CPU_SATURATED,
+    STAGE_GLASS_BLEND_MODE_COUNT,
+} stage_glass_blend_mode_t;
+#endif
+
 #ifndef STAGE_RENDERER_OFFLINE_CACHE
 #define STAGE_RENDERER_OFFLINE_CACHE 1
 #endif
@@ -276,8 +291,10 @@ typedef struct {
     uint32_t visible_candidate_count;
     uint32_t visible_candidate_capacity;
     uint32_t visible_bucket_query_count;
-    int16_t visible_candidates_camera_x;
-    int16_t visible_candidates_camera_y;
+    stage_layer_transform_visibility_bounds_t
+        visible_candidates_bounds[STAGE_LAYER_TRANSFORM_LAYER_COUNT];
+    uint32_t visible_candidates_viewport_width;
+    uint32_t visible_candidates_viewport_height;
     uint32_t visible_candidates_transform_revision;
     bool visible_candidates_valid;
 
@@ -305,9 +322,16 @@ typedef struct {
     uint16_t semitransparent_tile_count;
     uint16_t used_palette_count;
     uint16_t invalid_reference_count;
-    /* Diagnostic-only glass source attenuation.  The production default is
-     * false, so ordinary terrain retains the existing full-strength path. */
+    /* Configurable source attenuation retained for non-ST00_00 assets and
+     * controlled comparisons.  The production ST00_00 experiment selects
+     * fixed-opacity alpha blending for its semitransparent tile entries. */
     bool glass_blend_half_strength;
+#if STAGE_GLASS_BLEND_DIAGNOSTIC
+    stage_glass_blend_mode_t glass_blend_mode;
+    uint8_t glass_blend_opacity;
+    uint8_t glass_source_brightness;
+    uint8_t glass_source_tint_index;
+#endif
 #if STAGE_RENDERER_FRAME_PROFILING
     /* Collect both stage phases into one display-frame summary. */
     stage_renderer_profile_frame_t profile_pending;
@@ -510,6 +534,29 @@ bool stage_renderer_get_glass_blend_half_strength(
     const stage_renderer_t *renderer);
 const char *stage_renderer_glass_blend_variant_name(
     const stage_renderer_t *renderer);
+
+#if STAGE_GLASS_BLEND_DIAGNOSTIC
+void stage_renderer_set_glass_blend_mode(
+    stage_renderer_t *renderer, stage_glass_blend_mode_t mode);
+stage_glass_blend_mode_t stage_renderer_get_glass_blend_mode(
+    const stage_renderer_t *renderer);
+const char *stage_renderer_glass_blend_mode_name(
+    stage_glass_blend_mode_t mode);
+void stage_renderer_set_glass_blend_opacity(
+    stage_renderer_t *renderer, uint8_t opacity);
+uint8_t stage_renderer_get_glass_blend_opacity(
+    const stage_renderer_t *renderer);
+void stage_renderer_adjust_glass_source_brightness(
+    stage_renderer_t *renderer, int8_t delta);
+void stage_renderer_cycle_glass_source_tint(
+    stage_renderer_t *renderer, int8_t delta);
+uint8_t stage_renderer_get_glass_source_brightness(
+    const stage_renderer_t *renderer);
+const char *stage_renderer_get_glass_source_tint_name(
+    const stage_renderer_t *renderer);
+bool stage_renderer_glass_cpu_reference_available(
+    const stage_renderer_t *renderer);
+#endif
 
 #if STAGE_RENDERER_FRAME_PROFILING
 /* Complete the current frame after rdpq_detach_show().  The processing

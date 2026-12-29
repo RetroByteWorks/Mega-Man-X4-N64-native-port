@@ -122,6 +122,35 @@ void stage_layer_transform_effective_camera(
     effective_camera->y = stage_layer_transform_camera_y(transform, camera_y);
 }
 
+static int32_t floor_div_tile_coordinate(int64_t coordinate)
+{
+    int64_t quotient = coordinate / 16;
+    if (coordinate % 16 < 0) {
+        quotient--;
+    }
+    return (int32_t)quotient;
+}
+
+bool stage_layer_transform_visibility_bounds(
+    const stage_layer_transform_camera_t *effective_camera,
+    uint32_t viewport_width, uint32_t viewport_height,
+    stage_layer_transform_visibility_bounds_t *bounds)
+{
+    if (!effective_camera || !bounds || viewport_width == 0 ||
+        viewport_height == 0) {
+        return false;
+    }
+
+    bounds->min_col = floor_div_tile_coordinate(effective_camera->x);
+    bounds->max_col = floor_div_tile_coordinate(
+        (int64_t)effective_camera->x + viewport_width - 1u);
+    bounds->min_row = floor_div_tile_coordinate(effective_camera->y);
+    bounds->max_row = floor_div_tile_coordinate(
+        (int64_t)effective_camera->y + viewport_height - 1u);
+    return bounds->min_col <= bounds->max_col &&
+           bounds->min_row <= bounds->max_row;
+}
+
 static int32_t stage_layer_transform_camera_y_with_metrics(
     const stage_layer_transform_t *transform, int32_t camera_y,
     stage_layer_transform_metrics_t *metrics)

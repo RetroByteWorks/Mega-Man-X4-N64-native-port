@@ -413,6 +413,203 @@ static void stage_draw_st00_searchlight_lane(uint8_t ordering_lane,
 #define G6_PLAYER_DAMAGE_DIAGNOSTICS 0
 #endif
 
+/* Temporary read-only trace for Normal X vertical registration across the
+ * ordinary walk -> 0x77/0x78 walk-shoot -> ordinary walk transition. */
+#ifndef NORMAL_X_WALK_SHOOT_RUNTIME_DIAGNOSTICS
+#define NORMAL_X_WALK_SHOOT_RUNTIME_DIAGNOSTICS 0
+#endif
+
+/* Temporary ISViewer trace for Normal X airborne shooting cursor ownership.
+ * This is observation-only and is kept separate from the walk-shoot trace. */
+#ifndef NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS
+#define NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS 0
+#endif
+
+#if NORMAL_X_WALK_SHOOT_RUNTIME_DIAGNOSTICS
+static uint32_t normal_x_walk_shoot_diag_simulation_tick;
+static int normal_x_walk_shoot_diag_last_animation = -1;
+static int normal_x_walk_shoot_diag_last_step = -1;
+static int normal_x_walk_shoot_diag_last_frame = -1;
+static int normal_x_walk_shoot_diag_regular_selection_logged;
+static int normal_x_walk_shoot_diag_shoot_selection_logged;
+
+static void normal_x_walk_shoot_diag_frame(
+    uint32_t simulation_tick, uint32_t simulation_vblank,
+    int animation_id, int animation_step, int frame_id, int crop_height,
+    int player_world_y, int player_bottom_world_y,
+    int collision_ground_world_y, int player_screen_y, int camera_world_y,
+    int camera_interpolation_valid, uint32_t camera_interpolation_fraction,
+    int effective_origin_y, int ps1_mapped_origin_y,
+    int draw_top, int draw_bottom, int grounded, int moving,
+    int shoot_active, int walk_shoot_active, int walk_shoot_starting,
+    int facing_left)
+{
+    const char *event = "steady";
+    if (normal_x_walk_shoot_diag_last_animation < 0) {
+        event = "initial";
+    } else if (animation_id != normal_x_walk_shoot_diag_last_animation) {
+        if (animation_id == 0x77) {
+            event = "enter_0x77";
+        } else if (animation_id == 0x78) {
+            event = "enter_0x78";
+        } else if ((normal_x_walk_shoot_diag_last_animation == 0x77 ||
+                    normal_x_walk_shoot_diag_last_animation == 0x78) &&
+                   (animation_id == 0x07 || animation_id == 0x08)) {
+            event = "return_to_walk_reset";
+        } else {
+            event = "animation_transition";
+        }
+    } else if (animation_step == 0 &&
+               normal_x_walk_shoot_diag_last_step != 0) {
+        event = "step_reset_or_loop";
+    }
+
+    debugf("WALK_SHOOT_TRACE normal-x-walk-shoot-vertical: sim_tick=%u vblank=%u "
+           "animation=0x%02X step=%d frame=%03d crop_h=%d "
+           "player_world_y=%d player_bottom_world_y=%d "
+           "collision_ground_world_y=%d player_screen_y=%d "
+           "camera_y=%d camera_interp_valid=%d camera_interp=%u/%u "
+           "effective_origin_y=%d ps1_mapped_origin_y=%d "
+           "draw_top=%d draw_bottom=%d grounded=%d moving=%d "
+           "shoot_active=%d walk_shoot_active=%d walk_shoot_starting=%d "
+           "facing=%s event=%s\n",
+           (unsigned)simulation_tick, (unsigned)simulation_vblank,
+           animation_id, animation_step, frame_id, crop_height,
+           player_world_y, player_bottom_world_y,
+           collision_ground_world_y, player_screen_y, camera_world_y,
+           camera_interpolation_valid,
+           (unsigned)camera_interpolation_fraction,
+           256u,
+           effective_origin_y, ps1_mapped_origin_y,
+           draw_top, draw_bottom, grounded, moving, shoot_active,
+           walk_shoot_active, walk_shoot_starting,
+           facing_left ? "left" : "right", event);
+
+    normal_x_walk_shoot_diag_last_animation = animation_id;
+    normal_x_walk_shoot_diag_last_step = animation_step;
+    normal_x_walk_shoot_diag_last_frame = frame_id;
+    (void)normal_x_walk_shoot_diag_last_frame;
+}
+#endif
+
+#if NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS
+static uint32_t normal_x_jump_shoot_diag_simulation_tick;
+
+static int normal_x_jump_shoot_diag_attack_remaining(
+    const normal_x_presentation_state_t *presentation)
+{
+    if (!presentation || presentation->attack_variant ==
+            NORMAL_X_ATTACK_VARIANT_NONE) {
+        return 0;
+    }
+    const int *frames;
+    const int *durations;
+    int count;
+    normal_x_presentation_attack_variant_sequence(
+        presentation->attack_variant, &frames, &durations, &count);
+    (void)frames;
+    if (!durations || presentation->attack_animation_step < 0 ||
+        presentation->attack_animation_step >= count) {
+        return 0;
+    }
+    return durations[presentation->attack_animation_step] -
+        presentation->attack_animation_ticks;
+}
+
+static void normal_x_jump_shoot_diag_simulation(
+    uint32_t render_frame, uint32_t simulation_vblank,
+    const normal_x_presentation_state_t *presentation,
+    const normal_x_shooting_state_t *shooting,
+    AirAnimationState air_animation, int air_frame_index,
+    int air_animation_ticks, int grounded, int moving,
+    int accepted_shot, int b_event_count, int b_event,
+    int projectile_created_count)
+{
+    int ordinary_animation_id = air_animation == AIR_ANIMATION_JUMP ? 0x0A
+        : air_animation == AIR_ANIMATION_FALL ? 0x0B : 0;
+    int ordinary_duration = 0;
+    if (air_animation == AIR_ANIMATION_JUMP) {
+        static const int durations[] = { 2, 4, 6, 96 };
+        if (air_frame_index >= 0 && air_frame_index < 4) {
+            ordinary_duration = durations[air_frame_index];
+        }
+    } else if (air_animation == AIR_ANIMATION_FALL) {
+        static const int durations[] = { 4, 4, 4, 96 };
+        if (air_frame_index >= 0 && air_frame_index < 4) {
+            ordinary_duration = durations[air_frame_index];
+        }
+    }
+    int attack_animation_id = 0;
+    if (presentation) {
+        attack_animation_id = presentation->attack_variant ==
+                NORMAL_X_ATTACK_VARIANT_JUMP ? 0x7A
+            : presentation->attack_variant == NORMAL_X_ATTACK_VARIANT_FALL
+                ? 0x7B : presentation->attack_variant ==
+                    NORMAL_X_ATTACK_VARIANT_LAND ? 0x7C : 0;
+    }
+    debugf("JUMP_SHOOT_TRACE event=simulation render_frame=%u "
+           "simulation_tick=%u simulation_vblank=%u accepted_shot=%d "
+           "b_event_count=%d b_event=%d projectile_created=%d "
+           "grounded=%d moving=%d ordinary_animation=0x%02X "
+           "ordinary_cursor=%d ordinary_elapsed=%d ordinary_remaining=%d "
+           "attack_animation=0x%02X attack_cursor=%d attack_elapsed=%d "
+           "attack_remaining=%d attack_simulation_owned=%d "
+           "shoot_active=%d shoot_pose_ticks=%d shoot_pose_limit=%d "
+           "shoot_cooldown=%d shoot_just_started=%d\n",
+           (unsigned)render_frame, (unsigned)normal_x_jump_shoot_diag_simulation_tick,
+           (unsigned)simulation_vblank, accepted_shot, b_event_count, b_event,
+           projectile_created_count, grounded, moving, ordinary_animation_id,
+           air_frame_index, air_animation_ticks,
+           ordinary_duration > 0 ? ordinary_duration - air_animation_ticks : 0,
+           attack_animation_id,
+           presentation ? presentation->attack_animation_step : -1,
+           presentation ? presentation->attack_animation_ticks : 0,
+           normal_x_jump_shoot_diag_attack_remaining(presentation),
+           presentation ? presentation->airborne_attack_simulation_owned : 0,
+           shooting ? shooting->shoot_active : 0,
+           shooting ? shooting->shoot_pose_ticks : 0,
+           shooting ? shooting->shoot_pose_limit : 0,
+           shooting ? shooting->shoot_cooldown_ticks : 0,
+           shooting ? shooting->shoot_just_started : 0);
+}
+
+static void normal_x_jump_shoot_diag_render(
+    uint32_t render_frame,
+    const normal_x_presentation_state_t *presentation,
+    const normal_x_shooting_state_t *shooting,
+    AirAnimationState air_animation, int air_frame_index,
+    int air_animation_ticks, int grounded, int moving,
+    int actual_frame_id, const char *actual_source)
+{
+    int ordinary_animation_id = air_animation == AIR_ANIMATION_JUMP ? 0x0A
+        : air_animation == AIR_ANIMATION_FALL ? 0x0B : 0;
+    int attack_animation_id = presentation && presentation->attack_variant ==
+            NORMAL_X_ATTACK_VARIANT_JUMP ? 0x7A
+        : presentation && presentation->attack_variant ==
+            NORMAL_X_ATTACK_VARIANT_FALL ? 0x7B : 0;
+    debugf("JUMP_SHOOT_TRACE event=render render_frame=%u "
+           "simulation_tick=%u actual_source=%s rendered_frame_id=%d "
+           "ordinary_animation=0x%02X ordinary_cursor=%d ordinary_elapsed=%d "
+           "attack_animation=0x%02X attack_cursor=%d attack_elapsed=%d "
+           "attack_remaining=%d grounded=%d moving=%d shoot_active=%d "
+           "shoot_pose_ticks=%d shoot_pose_limit=%d shoot_cooldown=%d "
+           "shoot_just_started=%d\n",
+           (unsigned)render_frame,
+           (unsigned)normal_x_jump_shoot_diag_simulation_tick,
+           actual_source ? actual_source : "none", actual_frame_id,
+           ordinary_animation_id, air_frame_index, air_animation_ticks,
+           attack_animation_id,
+           presentation ? presentation->attack_animation_step : -1,
+           presentation ? presentation->attack_animation_ticks : 0,
+           normal_x_jump_shoot_diag_attack_remaining(presentation), grounded,
+           moving, shooting ? shooting->shoot_active : 0,
+           shooting ? shooting->shoot_pose_ticks : 0,
+           shooting ? shooting->shoot_pose_limit : 0,
+           shooting ? shooting->shoot_cooldown_ticks : 0,
+           shooting ? shooting->shoot_just_started : 0);
+}
+#endif
+
 #if G6_PLAYER_DAMAGE_DIAGNOSTICS
 static sprite_t *g6_hurt_trace_sprite;
 static uint8_t g6_hurt_trace_character;
@@ -1512,20 +1709,30 @@ static const SpriteRect normal_x_walk_shoot_visible_rects[
     { 1, 1, 45, 46 },  // 030
     { 3, 1, 50, 44 },  // 032
 };
-// Provisional torso-proxy anchors measured from the existing organized PNG
-// artwork. Values are relative to player_x/player_y and intentionally do not
-// depend on each frame's alpha bounds.
+
+/* The descriptor-derived origins preserve the relative PS1 pose movement.
+ * Runtime capture shows their common reference is five pixels above the
+ * regular-walk ground registration, so apply one localized translation only
+ * in the 0x77/0x78 draw path below. */
+#define NORMAL_X_WALK_SHOOT_VERTICAL_REGISTRATION_CORRECTION 5
+
+// Descriptor-derived player-relative anchors for Normal X animations 0x77 and
+// 0x78. The PS1 descriptor origins were registered against the actual runtime
+// crop offsets and calibrated to the existing frame-002 placement. These are
+// crop-top-left offsets from the canonical artwork anchor; the draw branch
+// below mirrors the crop around the same player anchor for right-facing poses.
+// Frame 028 remains its native 41x47 crop; no asset resize is involved.
 static const int normal_x_walk_shoot_anchor_x[
     NORMAL_X_WALK_SHOOT_FRAME_COUNT
 ] = {
-    2,  2,  0,  2,  1,  2,  1, -1,
-   -1,  0, -1, -1,  0,  0,  0, -4,
+    2,  2,  2,  2,  2,  1,  1,  0,
+    0, -1, -1, -1,  0,  0,  1,  1,
 };
 static const int normal_x_walk_shoot_anchor_y[
     NORMAL_X_WALK_SHOOT_FRAME_COUNT
 ] = {
-   -1, -1, -2, -2, -2,  2,  2,  0,
-    2,  0,  1,  1,  3,  0, -1, -2,
+   -1, -2, -1,  0, -1, -2, -3, -3,
+   -2, -1,  0, -1, -2, -3, -3, -2,
 };
 static const int normal_x_walk_shoot_start_frame_indices[3] = { 0, 1, 1 };
 static const int normal_x_walk_shoot_loop_frame_indices[14] = {
@@ -2294,6 +2501,14 @@ int main(void) {
     debug_init(DEBUG_FEATURE_LOG_EMU);
 #if HARDWARE_USB_LOGGING
     (void)debug_init_usblog();
+#endif
+#if NORMAL_X_WALK_SHOOT_RUNTIME_DIAGNOSTICS
+    debugf("WALK_SHOOT_TRACE startup enabled=1 diagnostics=vertical_alignment "
+           "scope=walk_0x07_0x08_0x77_0x78\n");
+#endif
+#if NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS
+    debugf("JUMP_SHOOT_TRACE startup enabled=1 diagnostics=airborne_cursor "
+           "scope=0x7A_0x7B source=normal_x_presentation+normal_x_shooting\n");
 #endif
 #ifndef MMX4_DISPLAY_BUFFER_COUNT
 #define MMX4_DISPLAY_BUFFER_COUNT 2
@@ -3885,6 +4100,12 @@ int main(void) {
                                               &collision_bounds);
         for (uint32_t simulation_tick = 0;
              simulation_tick < simulation_ticks; simulation_tick++) {
+#if NORMAL_X_WALK_SHOOT_RUNTIME_DIAGNOSTICS
+            normal_x_walk_shoot_diag_simulation_tick++;
+#endif
+#if NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS
+            normal_x_jump_shoot_diag_simulation_tick++;
+#endif
             player_health_simulation_tick(&player_health);
 #if G6_PLAYER_DAMAGE_DIAGNOSTICS
             g6_damage_log_runtime_state(
@@ -4228,6 +4449,21 @@ int main(void) {
                 player_simulation_b_input_t b_input =
                     player_simulation_scheduler_b_input_for_tick(
                         &simulation_scheduler, simulation_tick);
+#if NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS
+                int jump_shoot_diag_shoot_active_before = shoot_active;
+                int jump_shoot_diag_projectile_active_before[
+                    NORMAL_X_PROJECTILE_COUNT];
+                uint32_t jump_shoot_diag_projectile_token_before[
+                    NORMAL_X_PROJECTILE_COUNT];
+                for (int projectile_index = 0;
+                     projectile_index < NORMAL_X_PROJECTILE_COUNT;
+                     projectile_index++) {
+                    jump_shoot_diag_projectile_active_before[projectile_index] =
+                        normal_x_shooting.projectiles[projectile_index].active;
+                    jump_shoot_diag_projectile_token_before[projectile_index] =
+                        normal_x_shooting.projectiles[projectile_index].combat_token;
+                }
+#endif
 #if STAGE_LOADING_ENABLED
                 normal_x_shooting_tick(
                     &normal_x_shooting, b_input,
@@ -4243,6 +4479,73 @@ int main(void) {
                     grounded, moving, ground_dash_active,
                     normal_x_walk_shoot_available,
                     NULL, NULL, false, 0);
+#endif
+#if NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS
+                int jump_shoot_diag_projectile_created_count = 0;
+                for (int projectile_index = 0;
+                     projectile_index < NORMAL_X_PROJECTILE_COUNT;
+                     projectile_index++) {
+                    const NormalXBusterProjectile *projectile =
+                        &normal_x_shooting.projectiles[projectile_index];
+                    if (!jump_shoot_diag_projectile_active_before[projectile_index] &&
+                        projectile->active) {
+                        jump_shoot_diag_projectile_created_count++;
+                        debugf("JUMP_SHOOT_TRACE event=projectile_created "
+                               "source=normal_x_shooting.c:spawn "
+                               "simulation_tick=%u slot=%d token=%u effect=%d "
+                               "muzzle=(%d,%d) world_fp=(%d,%d)\n",
+                               (unsigned)normal_x_jump_shoot_diag_simulation_tick,
+                               projectile_index,
+                               (unsigned)projectile->combat_token,
+                               (int)projectile->effect,
+                               projectile->muzzle_x, projectile->muzzle_y,
+                               projectile->x_fp, projectile->y_fp);
+                    }
+                }
+                if (shoot_just_started || jump_shoot_diag_projectile_created_count > 0) {
+                    debugf("JUMP_SHOOT_TRACE event=fire_accepted "
+                           "source=normal_x_shooting.c:try_fire "
+                           "simulation_tick=%u b_event_count=%u b_event=%u "
+                           "accepted=%d projectile_created=%d shoot_active=%d "
+                           "shoot_pose_ticks=%d shoot_cooldown=%d\n",
+                           (unsigned)normal_x_jump_shoot_diag_simulation_tick,
+                           (unsigned)b_input.event_count,
+                           (unsigned)(b_input.event_count > 0
+                               ? b_input.events[0] : b_input.kind),
+                           shoot_just_started ? 1 : 0,
+                           jump_shoot_diag_projectile_created_count,
+                           shoot_active, shoot_pose_ticks,
+                           shoot_cooldown_ticks);
+                }
+                if (jump_shoot_diag_shoot_active_before && !shoot_active) {
+                    debugf("JUMP_SHOOT_TRACE event=pose_expired "
+                           "source=normal_x_shooting.c:advance_pose "
+                           "simulation_tick=%u shoot_pose_limit=%d\n",
+                           (unsigned)normal_x_jump_shoot_diag_simulation_tick,
+                           shoot_pose_limit);
+                }
+                (void)jump_shoot_diag_projectile_token_before;
+#endif
+                normal_x_presentation_sync_airborne_shooting_tick(
+                    &normal_x_presentation, !grounded,
+                    air_animation == AIR_ANIMATION_JUMP ? 1 : 0,
+                    air_frame_index, air_animation_ticks,
+                    shoot_active, shoot_just_started,
+#if NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS
+                    normal_x_jump_shoot_diag_simulation_tick,
+#else
+                    simulation_tick,
+#endif
+                    simulation_vblank_count);
+#if NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS
+                normal_x_jump_shoot_diag_simulation(
+                    display_vblank_count, simulation_vblank_count,
+                    &normal_x_presentation, &normal_x_shooting,
+                    air_animation, air_frame_index, air_animation_ticks,
+                    grounded, moving, shoot_just_started,
+                    b_input.event_count,
+                    b_input.event_count > 0 ? b_input.events[0] : b_input.kind,
+                    jump_shoot_diag_projectile_created_count);
 #endif
                 if (st00_collision_ready) {
                     for (uint32_t projectile_index = 0;
@@ -4515,6 +4818,10 @@ int main(void) {
 
         int render_camera_world_x = st00_camera.world_x;
         int render_camera_world_y = st00_camera.world_y;
+#if NORMAL_X_WALK_SHOOT_RUNTIME_DIAGNOSTICS
+        uint32_t normal_x_walk_shoot_camera_interpolation_fraction = 0;
+        int normal_x_walk_shoot_camera_interpolation_valid = 0;
+#endif
 #if STAGE_RENDERER_BENCHMARK
         bool benchmark_camera_overridden = false;
 #endif
@@ -4525,6 +4832,10 @@ int main(void) {
         if (camera_interpolation_valid) {
             uint32_t camera_fraction = render_camera_interpolation_fraction(
                 last_simulation_vblank_ticks);
+#if NORMAL_X_WALK_SHOOT_RUNTIME_DIAGNOSTICS
+            normal_x_walk_shoot_camera_interpolation_fraction = camera_fraction;
+            normal_x_walk_shoot_camera_interpolation_valid = 1;
+#endif
 #if STAGE_CAMERA_RUNTIME_DIAGNOSTICS
             camera_diagnostic_interpolation_fraction = camera_fraction;
             camera_diagnostic_interpolation_used = 1;
@@ -5444,6 +5755,15 @@ int main(void) {
         int normal_x_attack_rendering = 0;
         int normal_x_attack_origin_x = 0;
         int normal_x_attack_origin_y = 0;
+#if NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS
+        int normal_x_jump_shoot_diag_relevant =
+            selected_character == CHARACTER_NORMAL_X &&
+            (!grounded || shoot_active ||
+             normal_x_presentation.attack_variant !=
+                 NORMAL_X_ATTACK_VARIANT_NONE);
+        int normal_x_jump_shoot_diag_actual_frame_id = -1;
+        const char *normal_x_jump_shoot_diag_actual_source = "none";
+#endif
         int normal_x_low_idle_rendering = 0;
         int fourth_low_idle_rendering = 0;
         sprite_t *zero_saber_weapon_sprite = NULL;
@@ -5608,7 +5928,27 @@ int main(void) {
                         normal_x_attack_frame_origins_x[frame_index];
                     normal_x_attack_origin_y =
                         normal_x_attack_frame_origins_y[frame_index];
+                    if (normal_x_attack_variant ==
+                            NORMAL_X_ATTACK_VARIANT_JUMP ||
+                        normal_x_attack_variant ==
+                            NORMAL_X_ATTACK_VARIANT_FALL) {
+                        int airborne_origin_y =
+                            normal_x_presentation_airborne_attack_origin_y(
+                                source_frame_id);
+                        if (airborne_origin_y >= 0) {
+                            normal_x_attack_origin_y = airborne_origin_y;
+                        }
+                    }
                     normal_x_attack_rendering = 1;
+#if NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS
+                    if (normal_x_attack_variant == NORMAL_X_ATTACK_VARIANT_JUMP ||
+                        normal_x_attack_variant == NORMAL_X_ATTACK_VARIANT_FALL) {
+                        normal_x_jump_shoot_diag_relevant = 1;
+                        normal_x_jump_shoot_diag_actual_frame_id = source_frame_id;
+                        normal_x_jump_shoot_diag_actual_source =
+                            "normal_x_attack_variant";
+                    }
+#endif
                 }
             }
         } else if (grounded && dash_animation && dash_master &&
@@ -5682,6 +6022,16 @@ int main(void) {
                 ? &jump_frame_rects[air_frame_index]
                 : &fall_frame_rects[air_frame_index];
             src_y_offset = JUMP_FALL_ATLAS_SOURCE_Y;
+#if NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS
+            if (selected_character == CHARACTER_NORMAL_X &&
+                normal_x_jump_shoot_diag_actual_frame_id < 0) {
+                normal_x_jump_shoot_diag_actual_frame_id =
+                    air_animation == AIR_ANIMATION_JUMP
+                        ? 33 + air_frame_index * 2
+                        : 41 + air_frame_index * 2;
+                normal_x_jump_shoot_diag_actual_source = "ordinary_airborne";
+            }
+#endif
         } else if (walking_state && normal_x_walk_sheet_available) {
             int seq_index = walk_frame_sequence[walk_animation_step];
             if (seq_index < 0 || seq_index >= WALK_ANIMATION_STEP_COUNT) {
@@ -5883,6 +6233,17 @@ int main(void) {
         }
 #endif
 
+#if NORMAL_X_WALK_SHOOT_RUNTIME_DIAGNOSTICS
+        int normal_x_walk_shoot_diag_relevant = 0;
+        int normal_x_walk_shoot_diag_animation = -1;
+        int normal_x_walk_shoot_diag_step = -1;
+        int normal_x_walk_shoot_diag_frame_id = -1;
+        int normal_x_walk_shoot_diag_crop_height = 0;
+        int normal_x_walk_shoot_diag_origin_y = 0;
+        int normal_x_walk_shoot_diag_ps1_origin_y = -1;
+        int normal_x_walk_shoot_diag_draw_top = 0;
+        int normal_x_walk_shoot_diag_draw_bottom = 0;
+#endif
 #if FOURTH_ARMOR_COMPONENT_DIAGNOSTIC_MODE
         if (selected_character == CHARACTER_FOURTH_ARMOR) {
             const SpritePoseDef *diagnostic_pose =
@@ -6017,6 +6378,40 @@ int main(void) {
                 draw_x = player_x + (player_width - active_rect->width) / 2;
                 draw_y = player_y + player_height - active_rect->height;
             }
+#if NORMAL_X_WALK_SHOOT_RUNTIME_DIAGNOSTICS
+            if (selected_character == CHARACTER_NORMAL_X &&
+                walking_state && !normal_x_walk_shoot_active &&
+                base_sheet == normal_x_walk_sheet) {
+#if NORMAL_X_WALK_SHOOT_RUNTIME_DIAGNOSTICS
+                if (!normal_x_walk_shoot_diag_regular_selection_logged) {
+                    debugf("WALK_SHOOT_TRACE condition=regular_walk_selection_reached "
+                           "animation=0x%02X sheet_available=%d\n",
+                           normal_x_presentation.entering_walking_state
+                               ? 0x07 : 0x08,
+                           normal_x_walk_sheet_available);
+                    normal_x_walk_shoot_diag_regular_selection_logged = 1;
+                }
+#endif
+                int diagnostic_sequence_index = walk_frame_sequence[
+                    walk_animation_step];
+                if (diagnostic_sequence_index < 0 ||
+                    diagnostic_sequence_index >= WALK_ANIMATION_STEP_COUNT) {
+                    diagnostic_sequence_index = walk_animation_step %
+                        WALK_ANIMATION_STEP_COUNT;
+                }
+                normal_x_walk_shoot_diag_relevant = 1;
+                normal_x_walk_shoot_diag_animation =
+                    normal_x_presentation.entering_walking_state ? 0x07 : 0x08;
+                normal_x_walk_shoot_diag_step = walk_animation_step;
+                normal_x_walk_shoot_diag_frame_id =
+                    1 + diagnostic_sequence_index * 2;
+                normal_x_walk_shoot_diag_crop_height = active_rect->height;
+                normal_x_walk_shoot_diag_origin_y = draw_y - player_y;
+                normal_x_walk_shoot_diag_draw_top = draw_y;
+                normal_x_walk_shoot_diag_draw_bottom =
+                    draw_y + active_rect->height;
+            }
+#endif
             if (base_sheet == shoot_master || base_sheet == dash_master ||
                 base_sheet == partial_charge_master || base_sheet == full_charge_master ||
                 base_sheet == charge_idle_master) {
@@ -6104,7 +6499,8 @@ int main(void) {
                         normal_x_walk_shoot_anchor_x[frame_index] -
                         walk_shoot_rect->width
                     : player_x + normal_x_walk_shoot_anchor_x[frame_index];
-                draw_y = player_y + normal_x_walk_shoot_anchor_y[frame_index];
+                draw_y = player_y + normal_x_walk_shoot_anchor_y[frame_index] +
+                    NORMAL_X_WALK_SHOOT_VERTICAL_REGISTRATION_CORRECTION;
             } else if (normal_x_low_idle_rendering ||
                        fourth_low_idle_rendering || zero_low_idle_active) {
                 uint8_t character_id = selected_character == CHARACTER_ZERO
@@ -6164,6 +6560,66 @@ int main(void) {
                     draw_x -= 64 - 2 * ZERO_SABER_BASE_CANVAS_ORIGIN_X;
                 }
             }
+#if NORMAL_X_WALK_SHOOT_RUNTIME_DIAGNOSTICS
+            if (selected_character == CHARACTER_NORMAL_X) {
+                if (walk_shoot_visible && walk_shoot_rect) {
+#if NORMAL_X_WALK_SHOOT_RUNTIME_DIAGNOSTICS
+                    if (!normal_x_walk_shoot_diag_shoot_selection_logged) {
+                        debugf("WALK_SHOOT_TRACE condition=walk_shoot_selection_reached "
+                               "animation=0x%02X available=%d moving=%d "
+                               "sprite_loaded=%d\n",
+                               normal_x_walk_shoot_starting ? 0x77 : 0x78,
+                               normal_x_walk_shoot_available, moving,
+                               fallback_single_frame != NULL);
+                        normal_x_walk_shoot_diag_shoot_selection_logged = 1;
+                    }
+#endif
+                    int diagnostic_frame_index = normal_x_walk_shoot_starting
+                        ? normal_x_walk_shoot_start_frame_indices[
+                            normal_x_walk_shoot_start_step]
+                        : normal_x_walk_shoot_loop_frame_indices[
+                            normal_x_walk_shoot_loop_step];
+                    normal_x_walk_shoot_diag_relevant = 1;
+                    normal_x_walk_shoot_diag_animation =
+                        normal_x_walk_shoot_starting ? 0x77 : 0x78;
+                    normal_x_walk_shoot_diag_step = normal_x_walk_shoot_starting
+                        ? normal_x_walk_shoot_start_step
+                        : normal_x_walk_shoot_loop_step;
+                    normal_x_walk_shoot_diag_frame_id =
+                        normal_x_walk_shoot_source_frame_ids[
+                            diagnostic_frame_index];
+                    normal_x_walk_shoot_diag_crop_height =
+                        walk_shoot_rect->height;
+                    normal_x_walk_shoot_diag_origin_y = draw_y - player_y;
+                    normal_x_walk_shoot_diag_ps1_origin_y =
+                        21 - normal_x_walk_shoot_anchor_y[diagnostic_frame_index];
+                    normal_x_walk_shoot_diag_draw_top = draw_y;
+                    normal_x_walk_shoot_diag_draw_bottom =
+                        draw_y + walk_shoot_rect->height;
+                } else if (walking_state) {
+                    int diagnostic_sequence_index = walk_frame_sequence[
+                        walk_animation_step];
+                    if (diagnostic_sequence_index < 0 ||
+                        diagnostic_sequence_index >= WALK_ANIMATION_STEP_COUNT) {
+                        diagnostic_sequence_index = walk_animation_step %
+                            WALK_ANIMATION_STEP_COUNT;
+                    }
+                    normal_x_walk_shoot_diag_relevant = 1;
+                    normal_x_walk_shoot_diag_animation =
+                        normal_x_presentation.entering_walking_state
+                            ? 0x07 : 0x08;
+                    normal_x_walk_shoot_diag_step = walk_animation_step;
+                    normal_x_walk_shoot_diag_frame_id =
+                        1 + diagnostic_sequence_index * 2;
+                    normal_x_walk_shoot_diag_crop_height =
+                        fallback_single_frame->height;
+                    normal_x_walk_shoot_diag_origin_y = draw_y - player_y;
+                    normal_x_walk_shoot_diag_draw_top = draw_y;
+                    normal_x_walk_shoot_diag_draw_bottom =
+                        draw_y + fallback_single_frame->height;
+                }
+            }
+#endif
             if (!zero_saber_rendering && selected_character == CHARACTER_ZERO &&
                 zero_frame_id >= 29 && zero_frame_id <= 32) {
                 draw_y -= 32;
@@ -6298,6 +6754,46 @@ int main(void) {
                 camera_world_x, camera_world_y);
         }
 
+#if NORMAL_X_WALK_SHOOT_RUNTIME_DIAGNOSTICS
+        if (normal_x_walk_shoot_diag_relevant) {
+            normal_x_walk_shoot_diag_frame(
+                normal_x_walk_shoot_diag_simulation_tick,
+                simulation_vblank_count,
+                normal_x_walk_shoot_diag_animation,
+                normal_x_walk_shoot_diag_step,
+                normal_x_walk_shoot_diag_frame_id,
+                normal_x_walk_shoot_diag_crop_height,
+                player_world_y,
+                player_world_y + player_height,
+                ground_y_fp / PHYSICS_ONE + player_height,
+                player_y,
+                render_camera_world_y,
+                normal_x_walk_shoot_camera_interpolation_valid,
+                normal_x_walk_shoot_camera_interpolation_fraction,
+                normal_x_walk_shoot_diag_origin_y,
+                normal_x_walk_shoot_diag_ps1_origin_y,
+                normal_x_walk_shoot_diag_draw_top,
+                normal_x_walk_shoot_diag_draw_bottom,
+                grounded,
+                moving,
+                shoot_active,
+                normal_x_walk_shoot_active,
+                normal_x_walk_shoot_starting,
+                facing_left);
+        }
+#endif
+
+#if NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS
+        if (normal_x_jump_shoot_diag_relevant) {
+            normal_x_jump_shoot_diag_render(
+                display_vblank_count, &normal_x_presentation,
+                &normal_x_shooting, air_animation, air_frame_index,
+                air_animation_ticks, grounded, moving,
+                normal_x_jump_shoot_diag_actual_frame_id,
+                normal_x_jump_shoot_diag_actual_source);
+        }
+#endif
+
         render_queue_flush(&player_render_queue, emit_player_render_item, NULL);
 #if G6_PLAYER_DAMAGE_DIAGNOSTICS
         g6_damage_log_hurt_no_submission();
@@ -6355,7 +6851,15 @@ int main(void) {
             stage_searchlight_draw_record_id_diagnostic(&st00_searchlight);
 #endif
 #if STAGE_GLASS_BLEND_DIAGNOSTIC && STAGE_SUBSTAGE == 0
-            stage_glass_blend_diagnostic_draw_overlay(ST00_RENDERER_HANDLE);
+            stage_glass_blend_diagnostic_draw_overlay(
+                ST00_RENDERER_HANDLE,
+#if STAGE_RENDERER_FRAME_PROFILING
+                TICKS_TO_US(TICKS_DISTANCE(
+                    frame_processing_start_ticks, TICKS_READ()))
+#else
+                0
+#endif
+            );
 #endif
         }
 #endif

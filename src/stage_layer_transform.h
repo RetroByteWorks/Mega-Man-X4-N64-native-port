@@ -25,6 +25,16 @@ typedef struct {
     int32_t y;
 } stage_layer_transform_camera_t;
 
+/* Inclusive tile-grid bounds for the strict 16x16 viewport predicate.  The
+ * bounds are derived from the effective camera, not the canonical camera, so
+ * parallax layers retain their own visibility key. */
+typedef struct {
+    int32_t min_col;
+    int32_t max_col;
+    int32_t min_row;
+    int32_t max_row;
+} stage_layer_transform_visibility_bounds_t;
+
 /* A strided view lets the renderer reuse stage_tile_metadata_t without
  * duplicating its canonical world coordinates or allocating scratch arrays. */
 typedef struct {
@@ -72,6 +82,14 @@ void stage_layer_transform_effective_camera(
     const stage_layer_transform_t *transform,
     int32_t camera_x, int32_t camera_y,
     stage_layer_transform_camera_t *effective_camera);
+
+/* Derive the exact inclusive tile-grid bounds implied by
+ * stage_layer_transform_tile_screen_position_from_camera().  This is valid
+ * for cached geometry whose world coordinates are 16-pixel aligned. */
+bool stage_layer_transform_visibility_bounds(
+    const stage_layer_transform_camera_t *effective_camera,
+    uint32_t viewport_width, uint32_t viewport_height,
+    stage_layer_transform_visibility_bounds_t *bounds);
 
 bool stage_layer_transform_tile_screen_position(
     const stage_layer_transform_t *transform,
