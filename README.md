@@ -1,5 +1,5 @@
 # Mega Man X4 – Nintendo 64 Native Port
-# Scheduled release date sometime in 2027.  I can't say for sure when a release date will be scheduled but I'm shooting for a summer 2027 release
+# Scheduled release date June/July 2027.
 
 **An independent, AI-assisted homebrew and systems engineering project**
 
