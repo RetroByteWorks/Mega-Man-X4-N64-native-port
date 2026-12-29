@@ -1,4 +1,5 @@
 # Mega Man X4 – Nintendo 64 Native Port
+# Scheduled release date sometime in 2027.  I can't say for sure when a release date will be scheduled but I'm shooting for a summer 2027 release
 
 **An independent, AI-assisted homebrew and systems engineering project**
 
@@ -21,6 +22,7 @@ The initial playable, AI-assisted prototype was developed in approximately 30 da
 - **Reverse Engineering:** Development references existing Mega Man X4 decompilation research, including the Sozu project, alongside independent technical investigations.
 - **Hardware-Isolated Debugging:** Custom animation debuggers and diagnostic ROMs isolate rendering, transparency, sprite composition and performance issues.
 - **AI-Assisted Development:** AI coding tools assist with implementation, debugging, research and code review, supported by manual gameplay verification and original hardware testing.
+  Development moving at a much more rapid pace now by cleaning up and fixing broken code
 
 ---
 
@@ -69,9 +71,11 @@ This is an experimental development project, not a completed or publicly playabl
 
 - Sky Lagoon stage rendering and scrolling.
 - Moving searchlights.
+- Alpha channel on the see through glass
 - Experimental glass transparency.
 - Destructible environmental barriers.
 - Estimated 90% completion of the initial Sky Lagoon section, excluding deferred features and remaining polish.
+- Optimized timing on X for walk and jump dash, needs some more polishing in further development
 
 ### Rendering and Performance Optimizations
 
@@ -99,19 +103,16 @@ The gameplay simulation operates independently of rendering performance.
 ## Current Development Priorities
 
 - Improve stage rendering performance.
-- Refine glass blending accuracy.
 - Expand enemy behavior and combat.
 - Resolve remaining character animation discrepancies.
-- Continue original hardware validation.
+- Continue original hardware validation alongside porting.
 - Improve code maintainability and reduce technical debt.
 
 ## Known Issues
 
-- Normal X hurt animation artwork requires further PlayStation runtime verification.
 - Damage palette flashing requires further investigation.
-- Glass transparency is partially implemented.
+- Glass transparency is mostly implemented.  It uses a alpha channel to replicate transparency.  Using the correct effect on Nintendo 64 causes slowdown due to the way it renders
 - Fourth Armor X requires additional development.
-- Stage rendering performance requires further optimization.
 - Enemy behavior and level implementation remain incomplete.
 
 ## Deferred Features
