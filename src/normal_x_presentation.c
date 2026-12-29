@@ -2,32 +2,6 @@
 
 #include <stddef.h>
 
-#ifndef NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS
-#define NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS 0
-#endif
-
-#if NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS
-#include <libdragon.h>
-
-static uint32_t normal_x_jump_shoot_diag_last_simulation_tick;
-static uint32_t normal_x_jump_shoot_diag_last_simulation_vblank;
-
-static void normal_x_jump_shoot_diag_cursor_reset(
-    const char *reason, const char *source,
-    NormalXAttackVariant previous_variant, NormalXAttackVariant next_variant,
-    int previous_step, int previous_ticks)
-{
-    debugf("JUMP_SHOOT_TRACE event=cursor_reset reason=%s source=%s "
-           "simulation_tick=%u simulation_vblank=%u previous_variant=%d "
-           "next_variant=%d previous_step=%d previous_ticks=%d\n",
-           reason, source,
-           (unsigned)normal_x_jump_shoot_diag_last_simulation_tick,
-           (unsigned)normal_x_jump_shoot_diag_last_simulation_vblank,
-           (int)previous_variant, (int)next_variant,
-           previous_step, previous_ticks);
-}
-#endif
-
 static const int normal_x_attack_jump_frames[] = { 34, 36, 38, 40 };
 static const int normal_x_attack_jump_durations[] = { 2, 4, 6, 96 };
 static const int normal_x_attack_fall_frames[] = { 42, 44, 46, 48 };
@@ -127,11 +101,6 @@ void normal_x_presentation_init(normal_x_presentation_state_t *state,
         .attack_variant = NORMAL_X_ATTACK_VARIANT_NONE,
         .last_attack_vblank_count = vblank_count,
     };
-#if NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS
-    normal_x_jump_shoot_diag_cursor_reset(
-        "state_initialization", "normal_x_presentation.c:init",
-        NORMAL_X_ATTACK_VARIANT_NONE, NORMAL_X_ATTACK_VARIANT_NONE, 0, 0);
-#endif
 }
 
 void normal_x_presentation_reset_walk(normal_x_presentation_state_t *state,
@@ -201,20 +170,6 @@ void normal_x_presentation_begin_frame(
     }
 
     if (wanted != state->attack_variant) {
-#if NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS
-        const char *reason = !shoot_active
-            ? "shoot_pose_inactive_or_expired"
-            : grounded
-                ? "left_airborne_state"
-                : dash_animation_active || ground_dash_active ||
-                  batch_dash_stepped
-                    ? "airborne_shooting_overridden_by_dash"
-                    : "presentation_variant_transition";
-        normal_x_jump_shoot_diag_cursor_reset(
-            reason, "normal_x_presentation.c:begin_frame/wanted_transition",
-            state->attack_variant, wanted, state->attack_animation_step,
-            state->attack_animation_ticks);
-#endif
         state->attack_variant = wanted;
         if (wanted != NORMAL_X_ATTACK_VARIANT_JUMP &&
             wanted != NORMAL_X_ATTACK_VARIANT_FALL) {
@@ -319,15 +274,8 @@ void normal_x_presentation_sync_airborne_shooting_tick(
     uint32_t simulation_tick, uint32_t simulation_vblank_count)
 {
     if (!state) return;
-#if !NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS
     (void)simulation_tick;
     (void)simulation_vblank_count;
-#endif
-#if NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS
-    normal_x_jump_shoot_diag_last_simulation_tick = simulation_tick;
-    normal_x_jump_shoot_diag_last_simulation_vblank =
-        simulation_vblank_count;
-#endif
     if (!shoot_active || !airborne) {
         state->airborne_attack_simulation_owned = 0;
         return;
@@ -338,15 +286,6 @@ void normal_x_presentation_sync_airborne_shooting_tick(
         : NORMAL_X_ATTACK_VARIANT_FALL;
 
     if (state->attack_variant != wanted) {
-#if NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS
-        normal_x_jump_shoot_diag_cursor_reset(
-            shoot_just_started
-                ? "accepted_shot_airborne_variant_initialization"
-                : "airborne_phase_variant_transition",
-            "normal_x_presentation.c:sync_airborne_shooting_tick/variant_change",
-            state->attack_variant, wanted, state->attack_animation_step,
-            state->attack_animation_ticks);
-#endif
         int attack_step = normal_x_airborne_attack_step(
             wanted, ordinary_animation_step);
         if (attack_step < 0) {
@@ -383,16 +322,6 @@ void normal_x_presentation_sync_airborne_shooting_tick(
         state->last_attack_vblank_count = 0;
     } else if (!shoot_just_started) {
         normal_x_presentation_advance_airborne_attack(state);
-#if NORMAL_X_JUMP_SHOOT_RUNTIME_DIAGNOSTICS
-    } else {
-        debugf("JUMP_SHOOT_TRACE event=repeated_shot_cursor_preserved "
-               "source=normal_x_presentation.c:sync_airborne_shooting_tick "
-               "simulation_tick=%u simulation_vblank=%u variant=%d step=%d "
-               "ticks=%d\n",
-               (unsigned)simulation_tick, (unsigned)simulation_vblank_count,
-               (int)state->attack_variant, state->attack_animation_step,
-               state->attack_animation_ticks);
-#endif
     }
 
     /* A repeated shot on the same 0x7A/0x7B variant leaves the cursor alone,
