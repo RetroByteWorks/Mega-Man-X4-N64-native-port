@@ -1,4 +1,5 @@
 #include "title_screen.h"
+#include "title_audio.h"
 
 #ifndef STAGE_SEARCHLIGHT_RECORD_ID_DIAGNOSTIC
 #define STAGE_SEARCHLIGHT_RECORD_ID_DIAGNOSTIC 0
@@ -59,7 +60,7 @@ static bool title_screen_debug_font_registered;
 #define TITLE_ASSET_BACKGROUND 64u
 
 #define TITLE_NONE_U16 0xFFFFu
-#define TITLE_APPROVED_PAYLOAD_CRC32 0x36A90677u
+#define TITLE_APPROVED_PAYLOAD_CRC32 0xEA165421u
 
 #ifndef TITLE_RUNTIME_DIAGNOSTICS
 #define TITLE_RUNTIME_DIAGNOSTICS 0
@@ -982,9 +983,10 @@ static void title_character_select_draw(Character selected_character)
     rdpq_text_print(NULL, TITLE_SCREEN_FONT_ID, 76, 190, "PRESS A TO CONFIRM");
 }
 
-static void title_character_select_wait_for_release(void)
+static void title_character_select_wait_for_release(title_audio_t *audio)
 {
     for (;;) {
+        title_audio_service(audio);
         joypad_poll();
         joypad_buttons_t held = joypad_get_buttons_held(JOYPAD_PORT_1);
         joypad_inputs_t inputs = joypad_get_inputs(JOYPAD_PORT_1);
@@ -998,7 +1000,8 @@ static void title_character_select_wait_for_release(void)
     }
 }
 
-static void title_character_select(Character *selected_character_out)
+static void title_character_select(title_audio_t *audio,
+                                   Character *selected_character_out)
 {
     Character selected_character = title_default_character();
     if (selected_character_out &&
@@ -1015,6 +1018,7 @@ static void title_character_select(Character *selected_character_out)
         joypad_get_inputs(JOYPAD_PORT_1).stick_x);
 
     for (;;) {
+        title_audio_service(audio);
         joypad_poll();
         joypad_buttons_t held = joypad_get_buttons_held(JOYPAD_PORT_1);
         joypad_buttons_t pressed = joypad_get_buttons_pressed(JOYPAD_PORT_1);
@@ -1034,7 +1038,7 @@ static void title_character_select(Character *selected_character_out)
         rdpq_detach_show();
 
         if (pressed.a) {
-            title_character_select_wait_for_release();
+            title_character_select_wait_for_release(audio);
             if (selected_character_out) {
                 *selected_character_out = selected_character;
             }
@@ -1052,6 +1056,7 @@ bool title_screen_run(uint32_t *start_ticks_out,
     const uint32_t init_ticks = TICKS_READ();
     title_command_table_t table;
     title_resources_t resources = { 0 };
+    title_audio_t audio = { 0 };
     if (start_ticks_out) {
         *start_ticks_out = 0;
     }
@@ -1069,6 +1074,11 @@ bool title_screen_run(uint32_t *start_ticks_out,
     hardware_budget_diagnostic_memory_snapshot("title_resources_loaded");
     debugf("title: native command-table assets loaded in %uus\n",
            (unsigned)TICKS_TO_US(TICKS_DISTANCE(init_ticks, TICKS_READ())));
+    if (!title_audio_init(&audio)) {
+        title_table_free(&table);
+        title_free_resources(&resources);
+        return false;
+    }
 
     uint32_t phase_frame = 0;
     uint32_t first_frame_ticks = 0;
@@ -1087,6 +1097,7 @@ bool title_screen_run(uint32_t *start_ticks_out,
         uint32_t display_get_wait_us;
         uint32_t render_frame;
         joypad_poll();
+        title_audio_service(&audio);
         joypad_buttons_t pressed = joypad_get_buttons_pressed(JOYPAD_PORT_1);
 #if TITLE_ANIMATION_DEBUGGER
         joypad_buttons_t held = joypad_get_buttons_held(JOYPAD_PORT_1);
@@ -1176,7 +1187,8 @@ bool title_screen_run(uint32_t *start_ticks_out,
 #endif
     }
 
-    title_character_select(selected_character_out);
+    title_character_select(&audio, selected_character_out);
+    title_audio_shutdown(&audio);
     title_diag_summary(0, phase_frame);
 
     surface_t *loading_display = display_get();
