@@ -66,6 +66,7 @@ This is an experimental development project, not a completed or publicly playabl
 - Player health, contact damage, knockback and death.
 - Corrected Zero damage collision.
 - Corrected health bar rendering.
+- sound samples are slowly being implemented.
 
 ### Stage and Environmental Features
 
@@ -92,7 +93,7 @@ This is an experimental development project, not a completed or publicly playabl
 
 The project has been tested on original Nintendo 64 hardware using SummerCart64 and the Expansion Pak.
 
-Historical optimized gameplay captures averaged approximately **38.8 FPS**, with lighter stationary scenes reaching approximately **60 FPS**.
+Historical optimized gameplay captures averaged approximately **40-50 FPS**, with lighter stationary scenes reaching approximately **60 FPS**.
 
 Performance varies depending on scene complexity and rendering workload. Recent searchlight and experimental glass effects showed no noticeable performance regression during manual hardware testing, although quantitative validation remains pending.
 
@@ -111,13 +112,12 @@ The gameplay simulation operates independently of rendering performance.
 ## Known Issues
 
 - Damage palette flashing requires further investigation.
-- Glass transparency is mostly implemented.  It uses a alpha channel to replicate transparency.  Using the correct effect on Nintendo 64 causes slowdown due to the way it renders
+- Glass transparency is mostly implemented.  It uses a alpha channel to replicate transparency, using the correct effect on Nintendo 64 causes slowdown due to the way it renders
 - Fourth Armor X requires additional development.
 - Enemy behavior and level implementation remain incomplete.
 
 ## Deferred Features
-
-- Sound effects and music.
+- Text boxes 
 - Additional stages.
 - Boss encounters.
 - Title screen completion.
