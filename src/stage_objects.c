@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "gameplay_clock_trace.h"
+#include "zero_saber_runtime_diagnostic.h"
 
 typedef struct {
     uint8_t object_id;
@@ -31,14 +32,16 @@ static const uint8_t rubble_animation_frames[14] = {
     4, 5, 6, 7, 14, 15, 16, 17, 12, 13, 8, 9, 10, 11,
 };
 
-/* D_80108504's per-target weapon damage entries.  Saber IDs 0x18-0x1B are
- * immune to the existing Sky Lagoon destructible cores; landing Saber 0x1C
- * retains the PS1 damage value of three. */
+/* D_80108504's currently implemented per-target weapon damage entries. */
 static const uint8_t core_damage_by_weapon[32] = {
     [0x00] = 3,
-    [0x09] = 15,
-    [0x12] = 8,
-    [0x1C] = 3,
+    [0x09] = 5,
+    [0x12] = 15,
+    [0x18] = 4,
+    [0x19] = 6,
+    [0x1A] = 4,
+    [0x1B] = 4,
+    [0x1C] = 4,
 };
 
 static uint32_t stage_effect_random(stage_objects_t *objects)
@@ -77,9 +80,44 @@ static void stage_objects_push_visual_event(stage_objects_t *objects,
     objects->visual_events[objects->visual_event_tail] = (stage_visual_event_t){
         .type = type,
         .variant = variant,
+        .facing_left = false,
         .world_x = world_x,
         .world_y = world_y,
+        .token = 0,
     };
+    objects->visual_event_tail = next_tail;
+}
+
+static void stage_objects_push_rejection_event(
+    stage_objects_t *objects, const combat_attack_t *attack,
+    const stage_destructible_core_t *core)
+{
+    int16_t collision_x;
+    int16_t collision_y;
+    uint8_t next_tail;
+
+    if (!objects || !attack || !core ||
+        !combat_attack_collision_point(attack, &core->hurtbox,
+                                       &collision_x, &collision_y)) {
+        return;
+    }
+    next_tail = (uint8_t)((objects->visual_event_tail + 1u) %
+                          STAGE_VISUAL_EVENT_CAPACITY);
+    if (next_tail == objects->visual_event_head) {
+        return;
+    }
+    objects->visual_events[objects->visual_event_tail] =
+        (stage_visual_event_t){
+            .type = STAGE_VISUAL_EVENT_CORE_REJECTION,
+            .variant = 0,
+            /* stage_zero_saber_build_combat_attack retains the historical
+             * generic combat-facing convention, so invert it at this PS1
+             * visual boundary. */
+            .facing_left = !attack->facing_left,
+            .world_x = collision_x,
+            .world_y = collision_y,
+            .token = attack->token,
+        };
     objects->visual_event_tail = next_tail;
 }
 
@@ -158,19 +196,44 @@ bool stage_objects_apply_attack(stage_objects_t *objects,
         stage_destructible_core_t *core = &objects->cores[index];
         int damage;
         combat_hit_result_t result;
+#if ZERO_SABER_RUNTIME_DIAGNOSTIC
+        int diagnostic_hp_before = core->hurtbox.hp;
+        uint32_t last_hit_token_before = core->hurtbox.last_hit_token;
+        bool had_last_hit_token = core->hurtbox.has_last_hit_token;
+#endif
         if (core->state != STAGE_CORE_INTACT) {
             continue;
         }
         damage = combat_target_damage(&core->hurtbox, attack);
-        if (damage == 0 || !combat_attack_intersects(attack, &core->hurtbox)) {
+#if !ZERO_SABER_RUNTIME_DIAGNOSTIC
+        (void)damage;
+#endif
+        if (!combat_attack_intersects(attack, &core->hurtbox)) {
+#if ZERO_SABER_RUNTIME_DIAGNOSTIC
+            zero_saber_runtime_diagnostic_target(
+                "core", (uint32_t)index, attack, &core->hurtbox, damage,
+                COMBAT_HIT_NONE, diagnostic_hp_before, core->hurtbox.hp,
+                had_last_hit_token, last_hit_token_before);
+#endif
             continue;
         }
 #if GAMEPLAY_CLOCK_TRACE
-        int hp_before = core->hurtbox.hp;
         int state_before = core->state;
 #endif
-        result = combat_apply_target_hit(&core->hurtbox, attack);
-        if (result == COMBAT_HIT_NONE || result == COMBAT_HIT_REJECTED) {
+        result = combat_apply_target_contact(&core->hurtbox, attack);
+#if ZERO_SABER_RUNTIME_DIAGNOSTIC
+        zero_saber_runtime_diagnostic_target(
+            "core", (uint32_t)index, attack, &core->hurtbox, damage, result,
+            diagnostic_hp_before, core->hurtbox.hp, had_last_hit_token,
+            last_hit_token_before);
+#endif
+        if (result == COMBAT_HIT_IMMUNE &&
+            attack->weapon_id >= 0x18 && attack->weapon_id <= 0x1B) {
+            stage_objects_push_rejection_event(objects, attack, core);
+            continue;
+        }
+        if (result == COMBAT_HIT_NONE || result == COMBAT_HIT_REJECTED ||
+            result == COMBAT_HIT_IMMUNE) {
             continue;
         }
         /* The PS1 routine writes the flash palette on the impact frame and

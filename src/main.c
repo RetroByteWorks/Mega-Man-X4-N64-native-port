@@ -12,6 +12,8 @@
 #include "stage_loader.h"
 #include "combat.h"
 #include "combat_effects.h"
+#include "rejection_feedback_effects.h"
+#include "rejection_feedback_audio.h"
 #include "player_health.h"
 #include "player_low_health_idle.h"
 #include "player_health_hud_runtime.h"
@@ -37,6 +39,7 @@
 #include "player_simulation_scheduler.h"
 #include "zero_dash_saber_transition.h"
 #include "zero_saber.h"
+#include "zero_saber_runtime_diagnostic.h"
 #include "normal_x_shooting.h"
 #include "normal_x_presentation.h"
 #include "directional_input.h"
@@ -1199,6 +1202,7 @@ static void draw_stage_combat_effects(
             continue;
         }
         if (!any) {
+            rdpq_mode_push();
             rdpq_set_mode_standard();
             /* ST00_00 leaves the stage in CI4/TLUT_RGBA16 mode.  The
              * extracted effect sprites are RGBA32; establish the non-indexed
@@ -1226,6 +1230,63 @@ static void draw_stage_combat_effects(
                camera_world_x, camera_world_y);
     }
 #endif
+}
+
+static void draw_stage_rejection_feedback(
+    const rejection_feedback_effect_system_t *effects,
+    sprite_t *const *frames, int camera_world_x, int camera_world_y)
+{
+    static const int origin_x[REJECTION_FEEDBACK_FRAME_COUNT] = {
+        24, 32, 32, 32, 34,
+    };
+    static const int origin_y[REJECTION_FEEDBACK_FRAME_COUNT] = {
+        16, 32, 32, 32, 34,
+    };
+    rejection_feedback_draw_item_t items[
+        REJECTION_FEEDBACK_EFFECT_CAPACITY];
+    size_t count;
+    bool any = false;
+
+    if (!effects || !frames) {
+        return;
+    }
+    count = rejection_feedback_effects_build_render_list(
+        effects, items, REJECTION_FEEDBACK_EFFECT_CAPACITY);
+    for (size_t index = 0; index < count; index++) {
+        const rejection_feedback_draw_item_t *item = &items[index];
+        uint8_t frame_index = item->frame_id - 0x0E;
+        sprite_t *sprite;
+
+        if (frame_index >= REJECTION_FEEDBACK_FRAME_COUNT) {
+            continue;
+        }
+        sprite = frames[frame_index];
+        if (!sprite) {
+            continue;
+        }
+        if (!any) {
+            rdpq_mode_push();
+            rdpq_set_mode_standard();
+            rdpq_mode_tlut(TLUT_RGBA16);
+            rdpq_mode_alphacompare(1);
+            any = true;
+        }
+        rdpq_sprite_blit(sprite,
+                         item->world_x - camera_world_x - origin_x[frame_index],
+                         item->world_y - camera_world_y - origin_y[frame_index],
+                         &(rdpq_blitparms_t){
+                             .flip_x = item->facing_left,
+                         });
+#if STAGE_EFFECT_RUNTIME_DIAGNOSTICS
+        debugf("core rejection draw: serial=%u frame=0x%02X world=(%d,%d) "
+               "facing_left=%u\n", (unsigned)item->serial,
+               (unsigned)item->frame_id, item->world_x, item->world_y,
+               item->facing_left ? 1u : 0u);
+#endif
+    }
+    if (any) {
+        rdpq_mode_pop();
+    }
 }
 
 static void draw_player_death_orbs(
@@ -2320,6 +2381,10 @@ int main(void) {
     render_queue_init(&player_render_queue, RENDER_QUEUE_FIXED_ORDER, NULL);
     combat_effect_system_t combat_effects;
     combat_effects_init(&combat_effects);
+    rejection_feedback_effect_system_t rejection_effects;
+    rejection_feedback_effects_init(&rejection_effects);
+    rejection_feedback_audio_t rejection_audio = { 0 };
+    (void)rejection_feedback_audio_init(&rejection_audio);
 
 #if STAGE_LOADING_ENABLED
     stage_camera_t st00_camera;
@@ -2466,6 +2531,8 @@ int main(void) {
     sprite_t *normal_x_full_ring_frames[NORMAL_X_FULL_RING_FRAME_COUNT] = { 0 };
     sprite_t *stage_core_blast_frames[COMBAT_BLAST_FRAME_COUNT] = { 0 };
     sprite_t *stage_core_smoke_frames[15] = { 0 };
+    sprite_t *stage_core_rejection_frames[
+        REJECTION_FEEDBACK_FRAME_COUNT] = { 0 };
     sprite_t *charge_idle_master = NULL;
     sprite_t *partial_charge_master = NULL;
     sprite_t *full_charge_master = NULL;
@@ -2733,6 +2800,39 @@ int main(void) {
                        (unsigned)stage_core_smoke_frames[sprite_index]->flags,
                        (unsigned)stage_core_smoke_frames[sprite_index]->width,
                        (unsigned)stage_core_smoke_frames[sprite_index]->height);
+#endif
+            }
+        }
+    }
+    {
+        static const uint16_t rejection_widths[
+            REJECTION_FEEDBACK_FRAME_COUNT] = { 32, 40, 48, 48, 34 };
+        static const uint16_t rejection_heights[
+            REJECTION_FEEDBACK_FRAME_COUNT] = { 32, 64, 64, 64, 68 };
+        for (int frame = 0; frame < REJECTION_FEEDBACK_FRAME_COUNT; frame++) {
+            char path[96];
+            snprintf(path, sizeof(path),
+                     "rom:/effects/core_rejection/frame_%02X.sprite",
+                     0x0E + frame);
+            stage_core_rejection_frames[frame] = sprite_load(path);
+            if (!stage_core_rejection_frames[frame] ||
+                stage_core_rejection_frames[frame]->width !=
+                    rejection_widths[frame] ||
+                stage_core_rejection_frames[frame]->height !=
+                    rejection_heights[frame]) {
+#if STAGE_EFFECT_RUNTIME_DIAGNOSTICS
+                debugf("core rejection load: frame=0x%02X path=%s FAILED\n",
+                       0x0E + frame, path);
+#endif
+                sprite_free_and_clear(&stage_core_rejection_frames[frame]);
+#if STAGE_EFFECT_RUNTIME_DIAGNOSTICS
+            } else {
+                debugf("core rejection load: frame=0x%02X format=%u "
+                       "size=%ux%u\n", 0x0E + frame,
+                       (unsigned)sprite_get_format(
+                           stage_core_rejection_frames[frame]),
+                       (unsigned)stage_core_rejection_frames[frame]->width,
+                       (unsigned)stage_core_rejection_frames[frame]->height);
 #endif
             }
         }
@@ -3287,6 +3387,7 @@ int main(void) {
     uint32_t stage_core_override_outer_frame = 0;
 #endif
     while (1) {
+        rejection_feedback_audio_service(&rejection_audio);
 #if STAGE_LOADING_ENABLED && STAGE_RENDERER_FRAME_PROFILING
         uint32_t frame_processing_start_ticks = TICKS_READ();
 #endif
@@ -3834,6 +3935,12 @@ int main(void) {
                                               &collision_bounds);
         for (uint32_t simulation_tick = 0;
              simulation_tick < simulation_ticks; simulation_tick++) {
+#if STAGE_LOADING_ENABLED
+            /* D_8011B430 is advanced by the fixed gameplay clock. Newly
+             * spawned feedback is created later in this tick and therefore
+             * retains its first one-tick frame until the next tick. */
+            rejection_feedback_effects_update(&rejection_effects);
+#endif
             player_health_simulation_tick(&player_health);
 #if G6_PLAYER_DAMAGE_DIAGNOSTICS
             g6_damage_log_runtime_state(
@@ -4067,16 +4174,37 @@ int main(void) {
                 int weapon_step = zero_saber_attack_weapon_step(&zero_saber_state);
                 uint32_t slash_instance =
                     zero_saber_attack_slash_instance(&zero_saber_state);
+                int zero_combat_origin_x;
+                int zero_combat_origin_y;
+                combat_attack_t enemy_attack;
+                player_health_combat_origin_offset(
+                    PLAYER_HEALTH_CHARACTER_ZERO,
+                    &zero_combat_origin_x, &zero_combat_origin_y);
+                zero_combat_origin_x += player_x_fp / PHYSICS_ONE;
+                zero_combat_origin_y += player_y_fp / PHYSICS_ONE;
+                bool have_saber_attack = stage_zero_saber_build_combat_attack(
+                    zero_combat_origin_x, zero_combat_origin_y,
+                    facing_left != 0, weapon_animation_index, weapon_step,
+                    slash_instance, &enemy_attack);
+#if ZERO_SABER_RUNTIME_DIAGNOSTIC
+                stage_zero_saber_attack_t saber_diagnostic_attack;
+                if (have_saber_attack && stage_zero_saber_attack_for_step(
+                        weapon_animation_index, weapon_step, slash_instance,
+                        &saber_diagnostic_attack)) {
+                    zero_saber_runtime_diagnostic_begin(
+                        display_vblank_count, simulation_tick,
+                        simulation_vblank_count, &zero_saber_state,
+                        zero_combat_origin_x, zero_combat_origin_y,
+                        facing_left != 0, saber_diagnostic_attack.event,
+                        &enemy_attack);
+                }
+#endif
                 (void)stage_objects_apply_zero_saber_attack(
                     &st00_objects, &st00_stage,
-                    player_x_fp / PHYSICS_ONE, player_y_fp / PHYSICS_ONE,
+                    zero_combat_origin_x, zero_combat_origin_y,
                     facing_left != 0, weapon_animation_index, weapon_step,
                     slash_instance);
-                combat_attack_t enemy_attack;
-                if (stage_zero_saber_build_combat_attack(
-                        player_x_fp / PHYSICS_ONE, player_y_fp / PHYSICS_ONE,
-                        facing_left != 0, weapon_animation_index, weapon_step,
-                        slash_instance, &enemy_attack)) {
+                if (have_saber_attack) {
                     (void)stage_enemy_static_pool_apply_attack(
                         &st00_train_soldiers, &combat_effects, &enemy_attack);
                 }
@@ -4241,6 +4369,9 @@ int main(void) {
                      * VBlanks.  Rebase that separate presentation clock here. */
                     last_zero_idle_vblank_count = display_vblank_count;
                 }
+#if ZERO_SABER_RUNTIME_DIAGNOSTIC
+                zero_saber_runtime_diagnostic_after_advance(&zero_saber_state);
+#endif
             }
 #if STAGE_LOADING_ENABLED && STAGE_CAMERA_RUNTIME_DIAGNOSTICS
             int camera_diagnostic_player_after_x =
@@ -4665,6 +4796,27 @@ int main(void) {
                     debugf("core effect spawn: variant=%u world=(%d,%d) result=%s\n",
                            (unsigned)visual_event.variant,
                            visual_event.world_x, visual_event.world_y,
+                           spawned ? "active" : "dropped");
+#else
+                    (void)spawned;
+#endif
+                } else if (visual_event.type ==
+                           STAGE_VISUAL_EVENT_CORE_REJECTION) {
+                    /* PS1 func_8002DF7C requests sound before trying the
+                     * bounded visual pool. Keep the two resources independent
+                     * when the pool is full. */
+                    rejection_feedback_audio_play(
+                        &rejection_audio, visual_event.world_x,
+                        st00_camera.world_x, visual_event.token);
+                    bool spawned = rejection_feedback_effects_spawn(
+                        &rejection_effects, visual_event.world_x,
+                        visual_event.world_y, visual_event.facing_left);
+#if STAGE_EFFECT_RUNTIME_DIAGNOSTICS
+                    debugf("core rejection spawn: token=0x%08X world=(%d,%d) "
+                           "facing_left=%u result=%s\n",
+                           (unsigned)visual_event.token, visual_event.world_x,
+                           visual_event.world_y,
+                           visual_event.facing_left ? 1u : 0u,
                            spawned ? "active" : "dropped");
 #else
                     (void)spawned;
@@ -6326,6 +6478,9 @@ int main(void) {
                                       stage_core_blast_frames,
                                       stage_core_smoke_frames,
                                       camera_world_x, camera_world_y);
+            draw_stage_rejection_feedback(
+                &rejection_effects, stage_core_rejection_frames,
+                camera_world_x, camera_world_y);
             draw_player_death_orbs(
                 &player_death_sequence,
                 player_death_orb_sprites[

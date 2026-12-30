@@ -39,6 +39,42 @@ bool combat_attack_intersects(const combat_attack_t *attack,
         combat_box_at(target->x, target->y, target->local_box, false));
 }
 
+bool combat_attack_collision_point(const combat_attack_t *attack,
+                                   const combat_hurtbox_t *target,
+                                   int16_t *x, int16_t *y)
+{
+    combat_box_t attack_box;
+    combat_box_t target_box;
+    int left;
+    int right;
+    int top;
+    int bottom;
+
+    if (!attack || !target || !x || !y) {
+        return false;
+    }
+    attack_box = combat_box_at(attack->x, attack->y, attack->local_box,
+                               attack->facing_left);
+    target_box = combat_box_at(target->x, target->y, target->local_box,
+                               false);
+    left = attack_box.x > target_box.x ? attack_box.x : target_box.x;
+    right = attack_box.x + (int)attack_box.width <
+                target_box.x + (int)target_box.width
+            ? attack_box.x + (int)attack_box.width
+            : target_box.x + (int)target_box.width;
+    top = attack_box.y > target_box.y ? attack_box.y : target_box.y;
+    bottom = attack_box.y + (int)attack_box.height <
+                 target_box.y + (int)target_box.height
+             ? attack_box.y + (int)attack_box.height
+             : target_box.y + (int)target_box.height;
+    if (left >= right || top >= bottom) {
+        return false;
+    }
+    *x = (int16_t)(left + (right - left) / 2);
+    *y = (int16_t)(top + (bottom - top) / 2);
+    return true;
+}
+
 combat_hit_result_t combat_apply_hit(combat_hurtbox_t *target,
                                      const combat_attack_t *attack,
                                      int damage)
@@ -81,4 +117,32 @@ combat_hit_result_t combat_apply_target_hit(combat_hurtbox_t *target,
 {
     return combat_apply_hit(target, attack, combat_target_damage(target,
                                                                   attack));
+}
+
+combat_hit_result_t combat_apply_target_contact(
+    combat_hurtbox_t *target, const combat_attack_t *attack)
+{
+    int damage;
+
+    if (!target || !attack || !combat_attack_intersects(attack, target)) {
+        return COMBAT_HIT_NONE;
+    }
+    if (target->has_last_hit_token && target->last_hit_token == attack->token) {
+        return COMBAT_HIT_REJECTED;
+    }
+    target->last_hit_token = attack->token;
+    target->has_last_hit_token = true;
+    if (target->hp <= 0) {
+        return COMBAT_HIT_REJECTED;
+    }
+    damage = combat_target_damage(target, attack);
+    if (damage <= 0) {
+        return COMBAT_HIT_IMMUNE;
+    }
+    target->hp -= damage;
+    if (target->hp <= 0) {
+        target->hp = 0;
+        return COMBAT_HIT_DESTROYED;
+    }
+    return COMBAT_HIT_ACCEPTED;
 }

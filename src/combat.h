@@ -44,6 +44,7 @@ typedef enum {
     COMBAT_HIT_REJECTED = 1,
     COMBAT_HIT_ACCEPTED = 2,
     COMBAT_HIT_DESTROYED = 3,
+    COMBAT_HIT_IMMUNE = 4,
 } combat_hit_result_t;
 
 combat_box_t combat_world_box(int origin_x, int origin_y,
@@ -51,6 +52,9 @@ combat_box_t combat_world_box(int origin_x, int origin_y,
 bool combat_boxes_overlap(combat_box_t left, combat_box_t right);
 bool combat_attack_intersects(const combat_attack_t *attack,
                               const combat_hurtbox_t *target);
+bool combat_attack_collision_point(const combat_attack_t *attack,
+                                   const combat_hurtbox_t *target,
+                                   int16_t *x, int16_t *y);
 
 /* A token is the PS1 weapon-instance/event token.  Reusing the same token
  * cannot damage one target twice, but a later saber event may use a new token.
@@ -63,5 +67,7 @@ int combat_target_damage(const combat_hurtbox_t *target,
                          const combat_attack_t *attack);
 combat_hit_result_t combat_apply_target_hit(combat_hurtbox_t *target,
                                             const combat_attack_t *attack);
+combat_hit_result_t combat_apply_target_contact(
+    combat_hurtbox_t *target, const combat_attack_t *attack);
 
 #endif

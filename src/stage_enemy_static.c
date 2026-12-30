@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "stage_collision.h"
+#include "zero_saber_runtime_diagnostic.h"
 
 #ifndef STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
 #define STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC 0
@@ -946,16 +947,39 @@ size_t stage_enemy_static_pool_apply_attack(
          index < STAGE_TRAIN_SOLDIER_PLACEMENT_COUNT; index++) {
         stage_enemy_static_t *enemy = &pool->actors[index];
         combat_hit_result_t result;
+#if ZERO_SABER_RUNTIME_DIAGNOSTIC
+        int hp_before;
+        uint32_t last_hit_token_before;
+        bool had_last_hit_token;
+#endif
 
         if (!enemy->active || enemy->destroyed) {
             continue;
         }
         stage_enemy_static_sync_combat_position(enemy);
+#if ZERO_SABER_RUNTIME_DIAGNOSTIC
+        hp_before = enemy->hurtbox.hp;
+        last_hit_token_before = enemy->hurtbox.last_hit_token;
+        had_last_hit_token = enemy->hurtbox.has_last_hit_token;
+#endif
         if (!combat_attack_intersects(attack, &enemy->hurtbox) ||
             combat_target_damage(&enemy->hurtbox, attack) == 0) {
+#if ZERO_SABER_RUNTIME_DIAGNOSTIC
+            zero_saber_runtime_diagnostic_target(
+                "train", index, attack, &enemy->hurtbox,
+                combat_target_damage(&enemy->hurtbox, attack),
+                COMBAT_HIT_NONE, hp_before, enemy->hurtbox.hp,
+                had_last_hit_token, last_hit_token_before);
+#endif
             continue;
         }
         result = combat_apply_target_hit(&enemy->hurtbox, attack);
+#if ZERO_SABER_RUNTIME_DIAGNOSTIC
+        zero_saber_runtime_diagnostic_target(
+            "train", index, attack, &enemy->hurtbox,
+            combat_target_damage(&enemy->hurtbox, attack), result, hp_before,
+            enemy->hurtbox.hp, had_last_hit_token, last_hit_token_before);
+#endif
         if (result == COMBAT_HIT_REJECTED || result == COMBAT_HIT_NONE) {
             continue;
         }

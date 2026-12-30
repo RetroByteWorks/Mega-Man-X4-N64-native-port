@@ -54,13 +54,16 @@ typedef struct {
 
 typedef enum {
     STAGE_VISUAL_EVENT_EXPLOSION = 1,
+    STAGE_VISUAL_EVENT_CORE_REJECTION = 2,
 } stage_visual_event_type_t;
 
 typedef struct {
     stage_visual_event_type_t type;
     uint8_t variant;
+    bool facing_left;
     int16_t world_x;
     int16_t world_y;
+    uint32_t token;
 } stage_visual_event_t;
 
 typedef struct {
