@@ -41,6 +41,13 @@ The initial playable, AI-assisted prototype was developed in approximately 30 da
 
 ---
 
+## Development Showcase — December 2026
+
+[![Watch the Mega Man X4 Nintendo 64 Development Showcase](https://img.youtube.com/vi/-0H0fkSmdoY/0.jpg)](https://www.youtube.com/watch?v=-0H0fkSmdoY)
+
+Click the thumbnail above to watch the latest development footage on YouTube.
+
+
 ## Development Screenshots
 
 ### Title Screen
