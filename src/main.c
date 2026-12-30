@@ -24,6 +24,7 @@
 #include "stage_enemy_framebuffer_diagnostic.h"
 #endif
 #include "stage_renderer.h"
+#include "stage_core_override_diagnostic.h"
 #include "stage_renderer_benchmark.h"
 #include "hardware_budget_diagnostic.h"
 #include "stage_palette_animator.h"
@@ -3282,6 +3283,9 @@ int main(void) {
     uint32_t gameplay_clock_last_vblank = display_vblank_count;
     gameplay_clock_trace_init();
 #endif
+#if STAGE_CORE_OVERRIDE_DIAGNOSTICS
+    uint32_t stage_core_override_outer_frame = 0;
+#endif
     while (1) {
 #if STAGE_LOADING_ENABLED && STAGE_RENDERER_FRAME_PROFILING
         uint32_t frame_processing_start_ticks = TICKS_READ();
@@ -3303,6 +3307,10 @@ int main(void) {
         joypad_inputs_t inputs = joypad_get_inputs(JOYPAD_PORT_1);
         uint32_t simulation_vblank_count = display_vblank_count;
         uint32_t simulation_vblank_ticks = display_last_vblank_ticks;
+#if STAGE_CORE_OVERRIDE_DIAGNOSTICS
+        stage_core_override_diagnostic_set_frame(
+            stage_core_override_outer_frame++, simulation_vblank_count);
+#endif
         uint32_t simulation_ticks =
             player_simulation_scheduler_update(&simulation_scheduler,
                                                simulation_vblank_count);
@@ -4687,6 +4695,20 @@ int main(void) {
                 active_effect_count, first_effect_index, first_effect_frame,
                 first_effect_ticks, combat_effects.dropped_spawns);
 #endif
+#if STAGE_CORE_OVERRIDE_DIAGNOSTICS
+            uint32_t override_active_effect_count = 0;
+            for (uint32_t effect_index = 0;
+                 effect_index < COMBAT_EFFECT_CAPACITY; effect_index++) {
+                const combat_effect_instance_t *effect =
+                    combat_effects_instance(&combat_effects,
+                                            (int)effect_index);
+                if (effect->active) {
+                    override_active_effect_count++;
+                }
+            }
+            stage_core_override_diagnostic_note_explosion_activity(
+                override_active_effect_count);
+#endif
         }
 #endif
 
@@ -5299,12 +5321,16 @@ int main(void) {
         if (st00_renderer_ready) {
             uint8_t pending_effects =
                 stage_objects_pending_tile_effects(&st00_objects);
+            stage_core_override_diagnostic_note_pending_mask(
+                "before_sync", pending_effects);
             if (pending_effects &&
                 stage_renderer_sync_tile_effects(ST00_RENDERER_HANDLE,
                                                  pending_effects)) {
                 stage_objects_clear_tile_effects(&st00_objects,
                                                 pending_effects);
             }
+            stage_core_override_diagnostic_note_pending_mask(
+                "after_sync", stage_objects_pending_tile_effects(&st00_objects));
         }
 #endif
 

@@ -1,4 +1,5 @@
 #include "stage_loader.h"
+#include "stage_core_override_diagnostic.h"
 
 #include <libdragon.h>
 #include <stddef.h>
@@ -606,9 +607,18 @@ bool stage_asset_apply_tile_effect(stage_asset_t *asset, uint8_t effect_id)
     if (effect_id == 0) {
         for (int column = 0; column < 5; column++) {
             for (int row = 0; row < 10; row++) {
-                stage_asset_set_world_tile(asset, 0,
-                    (0xC90 / 16) + column, (0x120 / 16) + row,
-                    core_wall[column][row]);
+                uint32_t tile_x = (0xC90 / 16) + (uint32_t)column;
+                uint32_t tile_y = (0x120 / 16) + (uint32_t)row;
+                uint16_t replacement_entry = core_wall[column][row];
+                uint16_t original_entry = stage_asset_world_tile_entry(
+                    asset, 0, tile_x, tile_y);
+                stage_core_override_diagnostic_note_original_tile(
+                    effect_id, tile_x, tile_y, original_entry,
+                    replacement_entry,
+                    stage_asset_descriptor(asset, original_entry & 0x3FFFu),
+                    stage_asset_descriptor(asset, replacement_entry & 0x3FFFu));
+                stage_asset_set_world_tile(asset, 0, tile_x, tile_y,
+                                           replacement_entry);
             }
         }
         return true;
@@ -616,10 +626,17 @@ bool stage_asset_apply_tile_effect(stage_asset_t *asset, uint8_t effect_id)
     base_x = effect_id == 1 ? 0x680 : effect_id == 2 ? 0x880 : 0xA80;
     for (int row = 0; row < 9; row++) {
         for (int column = 0; column < 6; column++) {
-            stage_asset_set_world_tile(asset, 0,
-                (uint32_t)(base_x / 16) + (uint32_t)column,
-                (uint32_t)(0x130 / 16) + (uint32_t)row,
-                side_walls[row][column]);
+            uint32_t tile_x = (uint32_t)(base_x / 16) + (uint32_t)column;
+            uint32_t tile_y = (uint32_t)(0x130 / 16) + (uint32_t)row;
+            uint16_t replacement_entry = side_walls[row][column];
+            uint16_t original_entry = stage_asset_world_tile_entry(
+                asset, 0, tile_x, tile_y);
+            stage_core_override_diagnostic_note_original_tile(
+                effect_id, tile_x, tile_y, original_entry, replacement_entry,
+                stage_asset_descriptor(asset, original_entry & 0x3FFFu),
+                stage_asset_descriptor(asset, replacement_entry & 0x3FFFu));
+            stage_asset_set_world_tile(asset, 0, tile_x, tile_y,
+                                       replacement_entry);
         }
     }
     return true;
