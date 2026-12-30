@@ -41,6 +41,23 @@ The initial playable, AI-assisted prototype was developed in approximately 30 da
 
 ---
 
+## Development Screenshots
+
+### Title Screen
+![Title Screen](screenshots/title%20screen.png)
+
+### Character Selection
+![Character Selection](screenshots/player%20select.png)
+
+### Transparency Effects
+![Transparency Effects](screenshots/transparency_effect.png)
+
+### Running on Real Nintendo 64 Hardware
+![Real Hardware](screenshots/real%20hardware.jpeg)
+
+*Work in progress — December 2026.*
+
+
 ## Development Status
 
 **Early development — playable prototype and active hardware validation**
