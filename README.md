@@ -1,4 +1,5 @@
 # Mega Man X4 – Nintendo 64 Native Port
+# Scheduled release date June/July 2027.
 
 **An independent, AI-assisted homebrew and systems engineering project**
 
@@ -21,6 +22,7 @@ The initial playable, AI-assisted prototype was developed in approximately 30 da
 - **Reverse Engineering:** Development references existing Mega Man X4 decompilation research, including the Sozu project, alongside independent technical investigations.
 - **Hardware-Isolated Debugging:** Custom animation debuggers and diagnostic ROMs isolate rendering, transparency, sprite composition and performance issues.
 - **AI-Assisted Development:** AI coding tools assist with implementation, debugging, research and code review, supported by manual gameplay verification and original hardware testing.
+  Development moving at a much more rapid pace now by cleaning up and fixing broken code
 
 ---
 
@@ -38,6 +40,30 @@ The initial playable, AI-assisted prototype was developed in approximately 30 da
 | Target milestone | 2027 |
 
 ---
+
+## Development Showcase — December 2026
+
+[![Watch the Mega Man X4 Nintendo 64 Development Showcase](https://img.youtube.com/vi/-0H0fkSmdoY/0.jpg)](https://www.youtube.com/watch?v=-0H0fkSmdoY)
+
+Click the thumbnail above to watch the latest development footage on YouTube.
+
+
+## Development Screenshots
+
+### Title Screen
+![Title Screen](title%20screen.png)
+
+### Character Selection
+![Character Selection](player%20select.png)
+
+### Transparency Effects
+![Transparency Effects](trasnparency_effect.png)
+
+### Running on Real Nintendo 64 Hardware
+![Real Hardware](real%20hardware.jpeg)
+
+*Work in progress — December 2026.*
+
 
 ## Development Status
 
@@ -64,14 +90,17 @@ This is an experimental development project, not a completed or publicly playabl
 - Player health, contact damage, knockback and death.
 - Corrected Zero damage collision.
 - Corrected health bar rendering.
+- sound samples are slowly being implemented.
 
 ### Stage and Environmental Features
 
 - Sky Lagoon stage rendering and scrolling.
 - Moving searchlights.
+- Alpha channel on the see through glass
 - Experimental glass transparency.
 - Destructible environmental barriers.
 - Estimated 90% completion of the initial Sky Lagoon section, excluding deferred features and remaining polish.
+- Optimized timing on X for walk and jump dash, needs some more polishing in further development
 
 ### Rendering and Performance Optimizations
 
@@ -88,7 +117,7 @@ This is an experimental development project, not a completed or publicly playabl
 
 The project has been tested on original Nintendo 64 hardware using SummerCart64 and the Expansion Pak.
 
-Historical optimized gameplay captures averaged approximately **38.8 FPS**, with lighter stationary scenes reaching approximately **60 FPS**.
+Historical optimized gameplay captures averaged approximately **40-50 FPS**, with lighter stationary scenes reaching approximately **60 FPS**.
 
 Performance varies depending on scene complexity and rendering workload. Recent searchlight and experimental glass effects showed no noticeable performance regression during manual hardware testing, although quantitative validation remains pending.
 
@@ -99,24 +128,20 @@ The gameplay simulation operates independently of rendering performance.
 ## Current Development Priorities
 
 - Improve stage rendering performance.
-- Refine glass blending accuracy.
 - Expand enemy behavior and combat.
 - Resolve remaining character animation discrepancies.
-- Continue original hardware validation.
+- Continue original hardware validation alongside porting.
 - Improve code maintainability and reduce technical debt.
 
 ## Known Issues
 
-- Normal X hurt animation artwork requires further PlayStation runtime verification.
 - Damage palette flashing requires further investigation.
-- Glass transparency is partially implemented.
+- Glass transparency is mostly implemented.  It uses a alpha channel to replicate transparency, using the correct effect on Nintendo 64 causes slowdown due to the way it renders
 - Fourth Armor X requires additional development.
-- Stage rendering performance requires further optimization.
 - Enemy behavior and level implementation remain incomplete.
 
 ## Deferred Features
-
-- Sound effects and music.
+- Text boxes 
 - Additional stages.
 - Boss encounters.
 - Title screen completion.
