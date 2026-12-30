@@ -30,6 +30,7 @@
 #include "stage_searchlight.h"
 #include "stage_glass_diagnostic.h"
 #include "title_screen.h"
+#include "character_select.h"
 #include "player_wall_logic.h"
 #include "player_simulation.h"
 #include "player_simulation_scheduler.h"
@@ -2259,18 +2260,30 @@ int main(void) {
     hardware_budget_diagnostic_init();
     hardware_budget_diagnostic_memory_snapshot("runtime_init");
 
-    /* Keep the first visible frame independent of stage, character, combat,
-     * and gameplay asset loading. The title state owns and releases its two
-     * temporary sprites before this block begins. */
+    /* Keep the title-to-selector handoff independent of stage, combat, and
+     * gameplay asset loading. The title state releases all title-owned
+     * resources before the dedicated selector begins. */
     uint32_t title_start_ticks = 0;
     Character selected_character = (Character)MMX4_STARTUP_CHARACTER;
     bool title_screen_completed = title_screen_run(&title_start_ticks,
                                                    &selected_character);
     if (title_screen_completed) {
-        debugf("title: Start -> Sky Lagoon intro initialization\n");
+        debugf("title: Start -> character selector initialization\n");
     } else {
         debugf("title: ERROR title initialization failed; proceeding to gameplay initialization\n");
     }
+    character_select_log_heap("immediately_before_selector_run");
+    bool character_select_completed = character_select_run(&selected_character);
+    if (!character_select_completed) {
+        debugf("character-select: FATAL initialization failed; "
+               "gameplay handoff aborted; no retry\n");
+        character_select_log_heap("selector_failure_handoff_aborted");
+        for (;;) {
+            /* Explicit diagnostic halt. Do not silently enter Sky Lagoon or
+             * retry selector initialization with the default character. */
+        }
+    }
+    debugf("character-select: handoff complete -> Sky Lagoon intro initialization\n");
     player_health_state_t player_health;
     player_health_init(
         &player_health, player_health_character_for_selection(selected_character));

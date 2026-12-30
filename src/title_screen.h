@@ -6,10 +6,10 @@
 
 #include "player_simulation.h"
 
-/* Runs the native 320x240 title state, then the provisional X/Zero selector,
- * and returns after a new Start press followed by a fresh A confirmation.
- * When non-NULL, start_ticks receives the timestamp of the Start press and
- * selected_character receives the existing authoritative character ID. */
+/* Runs only the native 320x240 title state and releases title-owned resources
+ * before returning. Character selection is an explicit next presentation
+ * owner in character_select.c. The selected_character parameter remains for
+ * the established gameplay handoff API; character_select_run updates it. */
 bool title_screen_run(uint32_t *start_ticks, Character *selected_character);
 
 /* Diagnostic overlays may reuse the title's registered debug font after the

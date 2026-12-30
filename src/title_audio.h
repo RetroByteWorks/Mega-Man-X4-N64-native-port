@@ -4,7 +4,10 @@
 #include <stdbool.h>
 #include <libdragon.h>
 
+#include "audio_runtime.h"
+
 typedef struct {
+    audio_runtime_t runtime;
     wav64_t title_track;
     bool initialized;
 } title_audio_t;

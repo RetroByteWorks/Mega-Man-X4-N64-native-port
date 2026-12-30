@@ -15,7 +15,6 @@
 #include <string.h>
 
 #include "title_animation_debugger.h"
-#include "directional_input.h"
 #include "hardware_budget_diagnostic.h"
 
 #define TITLE_SCREEN_WIDTH 320
@@ -529,6 +528,22 @@ static void title_free_resources(title_resources_t *resources)
     title_sprite_free(&resources->background);
 }
 
+static void title_log_heap(const char *boundary)
+{
+    heap_stats_t stats;
+    sys_get_heap_stats(&stats);
+    int largest_contiguous_estimate = stats.free - stats.fragmented;
+    if (largest_contiguous_estimate < 0) {
+        largest_contiguous_estimate = 0;
+    }
+    debugf("title: heap boundary=%s total=%u used=%u free=%u fragmented=%u "
+           "largest_contiguous_estimate=%u\n",
+           boundary ? boundary : "unknown", (unsigned)stats.total,
+           (unsigned)stats.used, (unsigned)stats.free,
+           (unsigned)stats.fragmented,
+           (unsigned)largest_contiguous_estimate);
+}
+
 static bool title_load_resources(title_resources_t *resources)
 {
     *resources = (title_resources_t){ 0 };
@@ -955,104 +970,14 @@ static void title_wait_next_vblank(uint32_t submitted_vblank)
     }
 }
 
-static Character title_default_character(void)
-{
-    return MMX4_STARTUP_CHARACTER == CHARACTER_ZERO
-        ? CHARACTER_ZERO : CHARACTER_NORMAL_X;
-}
-
-static void title_character_select_draw(Character selected_character)
-{
-    const int box_left = selected_character == CHARACTER_NORMAL_X ? 104 : 184;
-    const int box_right = selected_character == CHARACTER_NORMAL_X ? 144 : 248;
-
-    /* The selector owns every pixel of every submitted framebuffer. This is
-     * intentional: title artwork must not survive triple-buffer rotation. */
-    rdpq_set_mode_fill(RGBA32(0, 0, 0, 255));
-    rdpq_fill_rectangle(0, 0, TITLE_SCREEN_WIDTH, TITLE_SCREEN_HEIGHT);
-    rdpq_set_mode_fill(RGBA32(255, 255, 255, 255));
-    rdpq_fill_rectangle(box_left, 112, box_right, 114);
-    rdpq_fill_rectangle(box_left, 142, box_right, 144);
-    rdpq_fill_rectangle(box_left, 112, box_left + 2, 144);
-    rdpq_fill_rectangle(box_right - 2, 112, box_right, 144);
-    rdpq_set_mode_standard();
-    rdpq_set_prim_color(RGBA32(255, 255, 255, 255));
-    rdpq_text_print(NULL, TITLE_SCREEN_FONT_ID, 104, 72, "PLAYER SELECT");
-    rdpq_text_print(NULL, TITLE_SCREEN_FONT_ID, 116, 124, "X");
-    rdpq_text_print(NULL, TITLE_SCREEN_FONT_ID, 196, 124, "ZERO");
-    rdpq_text_print(NULL, TITLE_SCREEN_FONT_ID, 76, 190, "PRESS A TO CONFIRM");
-}
-
-static void title_character_select_wait_for_release(title_audio_t *audio)
-{
-    for (;;) {
-        title_audio_service(audio);
-        joypad_poll();
-        joypad_buttons_t held = joypad_get_buttons_held(JOYPAD_PORT_1);
-        joypad_inputs_t inputs = joypad_get_inputs(JOYPAD_PORT_1);
-        bool stick_released =
-            inputs.stick_x >= DIRECTIONAL_INPUT_STICK_LEFT_THRESHOLD &&
-            inputs.stick_x <= DIRECTIONAL_INPUT_STICK_RIGHT_THRESHOLD;
-        if (!held.a && !held.d_left && !held.d_right && stick_released) {
-            return;
-        }
-        title_wait_next_vblank(mmx4_display_vblank_count());
-    }
-}
-
-static void title_character_select(title_audio_t *audio,
-                                   Character *selected_character_out)
-{
-    Character selected_character = title_default_character();
-    if (selected_character_out &&
-        (*selected_character_out == CHARACTER_NORMAL_X ||
-         *selected_character_out == CHARACTER_ZERO)) {
-        selected_character = *selected_character_out;
-    }
-
-    directional_input_state_t direction_state = { 0 };
-    joypad_poll();
-    directional_input_reset(
-        &direction_state,
-        joypad_get_buttons_held(JOYPAD_PORT_1),
-        joypad_get_inputs(JOYPAD_PORT_1).stick_x);
-
-    for (;;) {
-        title_audio_service(audio);
-        joypad_poll();
-        joypad_buttons_t held = joypad_get_buttons_held(JOYPAD_PORT_1);
-        joypad_buttons_t pressed = joypad_get_buttons_pressed(JOYPAD_PORT_1);
-        joypad_buttons_t released = joypad_get_buttons_released(JOYPAD_PORT_1);
-        joypad_inputs_t inputs = joypad_get_inputs(JOYPAD_PORT_1);
-        directional_input_t direction = directional_input_update(
-            &direction_state, held, pressed, released, inputs.stick_x);
-        int direction_pressed = directional_input_pressed_direction(&direction);
-        if (direction_pressed != 0) {
-            selected_character = direction_pressed < 0
-                ? CHARACTER_NORMAL_X : CHARACTER_ZERO;
-        }
-
-        surface_t *display = display_get();
-        rdpq_attach(display, NULL);
-        title_character_select_draw(selected_character);
-        rdpq_detach_show();
-
-        if (pressed.a) {
-            title_character_select_wait_for_release(audio);
-            if (selected_character_out) {
-                *selected_character_out = selected_character;
-            }
-            debugf("title: character selected=%s\n",
-                   selected_character == CHARACTER_ZERO ? "ZERO" : "NORMAL_X");
-            return;
-        }
-        title_wait_next_vblank(mmx4_display_vblank_count());
-    }
-}
-
 bool title_screen_run(uint32_t *start_ticks_out,
                       Character *selected_character_out)
 {
+    /* Character selection now owns its own presentation and resources. Keep
+     * this parameter for the established title-to-gameplay API; main passes
+     * the authoritative Character value to character_select_run after title
+     * cleanup. */
+    (void)selected_character_out;
     const uint32_t init_ticks = TICKS_READ();
     title_command_table_t table;
     title_resources_t resources = { 0 };
@@ -1063,7 +988,9 @@ bool title_screen_run(uint32_t *start_ticks_out,
     if (!title_table_load(&table) || !title_load_resources(&resources)) {
         debugf("title: command-table resources unavailable; gameplay fallback\n");
         title_table_free(&table);
+        title_log_heap("before_title_resource_cleanup");
         title_free_resources(&resources);
+        title_log_heap("after_title_resource_cleanup");
         hardware_budget_diagnostic_memory_snapshot("title_resources_released");
         return false;
     }
@@ -1076,7 +1003,9 @@ bool title_screen_run(uint32_t *start_ticks_out,
            (unsigned)TICKS_TO_US(TICKS_DISTANCE(init_ticks, TICKS_READ())));
     if (!title_audio_init(&audio)) {
         title_table_free(&table);
+        title_log_heap("before_title_resource_cleanup");
         title_free_resources(&resources);
+        title_log_heap("after_title_resource_cleanup");
         return false;
     }
 
@@ -1159,7 +1088,7 @@ bool title_screen_run(uint32_t *start_ticks_out,
                    (unsigned)debugger.selected_key);
         }
 #else
-        title_draw_command_frame(&resources, &table, render_frame, NULL);
+        title_draw_command_frame(&resources, &table, render_frame, render_debugger);
 #endif
         rdpq_detach_show();
         title_diag_queue_complete();
@@ -1187,21 +1116,17 @@ bool title_screen_run(uint32_t *start_ticks_out,
 #endif
     }
 
-    title_character_select(&audio, selected_character_out);
+    title_log_heap("before_title_resource_cleanup");
     title_audio_shutdown(&audio);
     title_diag_summary(0, phase_frame);
 
-    surface_t *loading_display = display_get();
-    rdpq_attach(loading_display, NULL);
+    /* Submit a clean transition frame before releasing title resources. The
+     * selector clears the full framebuffer again on its first submission. */
+    surface_t *transition_display = display_get();
+    rdpq_attach(transition_display, NULL);
+    rdpq_set_mode_fill(RGBA32(0, 0, 0, 255));
+    rdpq_fill_rectangle(0, 0, TITLE_SCREEN_WIDTH, TITLE_SCREEN_HEIGHT);
     rdpq_set_mode_standard();
-    title_draw_sprite(&resources, TITLE_ASSET_BACKGROUND, 0, 0, TITLE_NONE_U16,
-                      0, 0, 0, 0, 0, TITLE_OP_SPRITE, 0, 0x0100u,
-                      render_debugger);
-    rdpq_set_mode_standard();
-    title_draw_sprite(&resources, TITLE_ASSET_SETTLED, 0, 0, TITLE_NONE_U16,
-                      0, 0, 0, 0, 0, TITLE_OP_SPRITE, 0, 0x0101u,
-                      render_debugger);
-    rdpq_text_print(NULL, TITLE_SCREEN_FONT_ID, 8, 228, "LOADING");
     rdpq_detach_show();
     rspq_wait();
 #if STAGE_SEARCHLIGHT_RECORD_ID_DIAGNOSTIC || STAGE_GLASS_BLEND_DIAGNOSTIC
@@ -1214,6 +1139,7 @@ bool title_screen_run(uint32_t *start_ticks_out,
 #endif
     title_table_free(&table);
     title_free_resources(&resources);
+    title_log_heap("after_title_resource_cleanup");
     hardware_budget_diagnostic_memory_snapshot("title_resources_released");
 
     debugf("title: Start pressed at command_frame=%u time=%uus; "
