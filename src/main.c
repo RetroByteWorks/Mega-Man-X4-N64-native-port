@@ -38,6 +38,10 @@
 #include "player_simulation.h"
 #include "player_simulation_scheduler.h"
 #include "hitstop.h"
+#include "stage_entry_controller.h"
+#include "stage_ready_presentation.h"
+#include "stage_ready_render.h"
+#include "stage_entry_beam_in.h"
 #include "zero_dash_saber_transition.h"
 #include "zero_saber.h"
 #include "zero_saber_runtime_diagnostic.h"
@@ -53,6 +57,25 @@
 
 #ifndef STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
 #define STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC 0
+#endif
+
+#ifndef STAGE_READY_PRESENTATION_ENABLED
+#define STAGE_READY_PRESENTATION_ENABLED 0
+#endif
+
+#ifndef STAGE_READY_RENDER_ISOLATION_DIAGNOSTIC
+#define STAGE_READY_RENDER_ISOLATION_DIAGNOSTIC 0
+#endif
+
+#ifndef STAGE_READY_TEXTURE_PACKAGING_DIAGNOSTIC
+#define STAGE_READY_TEXTURE_PACKAGING_DIAGNOSTIC 0
+#endif
+#ifndef STAGE_READY_PALETTE_ISOLATION_DIAGNOSTIC
+#define STAGE_READY_PALETTE_ISOLATION_DIAGNOSTIC 0
+#endif
+
+#ifndef STAGE_READY_PRODUCTION_RENDER_DIAGNOSTIC
+#define STAGE_READY_PRODUCTION_RENDER_DIAGNOSTIC 0
 #endif
 
 /* The immutable palette path is the active validation mechanism.  Keep the
@@ -693,9 +716,18 @@ static const char *stage_camera_diagnostic_deadband_label(int status)
 #define HITSTOP_RUNTIME_DIAGNOSTIC 0
 #endif
 
+#ifndef STAGE_READY_RUNTIME_DIAGNOSTIC
+#define STAGE_READY_RUNTIME_DIAGNOSTIC 0
+#endif
+
 #define HITSTOP_RUNTIME_DIAGNOSTIC_FRAME_LIMIT 600u
 #define HITSTOP_RUNTIME_DIAGNOSTIC_TICK_LIMIT 2048u
 #define HITSTOP_RUNTIME_DIAGNOSTIC_EVENT_LIMIT 64u
+#define STAGE_READY_RUNTIME_DIAGNOSTIC_FRAME_LIMIT 600u
+#define STAGE_READY_RUNTIME_DIAGNOSTIC_LIFECYCLE_LINE_LIMIT 8192u
+#define STAGE_READY_RUNTIME_DIAGNOSTIC_SCHEDULER_LINE_LIMIT 2048u
+#define STAGE_READY_RUNTIME_DIAGNOSTIC_RENDER_LINE_LIMIT 4096u
+#define STAGE_READY_RUNTIME_DIAGNOSTIC_TICK_LIMIT 2048u
 
 #if MMX4_STARTUP_CHARACTER != 0 && MMX4_STARTUP_CHARACTER != 2
 #error "MMX4_STARTUP_CHARACTER must select Normal X (0) or Zero (2)"
@@ -1721,6 +1753,666 @@ static const int fourth_buster_5b_source_frames[] = { 85, 86, 88, 89, 90, 91, 92
 static sprite_t *fourth_buster_58_shooting_sprites[5];
 static sprite_t *fourth_buster_5a_shooting_sprites[5];
 static sprite_t *fourth_buster_5b_shooting_sprites[7];
+
+#if STAGE_READY_PRESENTATION_ENABLED
+typedef struct {
+    const stage_asset_t *stage;
+    int player_left;
+    int player_width;
+    int player_height;
+    const stage_collision_bounds_t *bounds;
+    bool last_probe_hit;
+    int last_surface_top_fp;
+} stage_entry_ground_probe_context_t;
+
+#if STAGE_READY_RUNTIME_DIAGNOSTIC
+static uint32_t stage_ready_diag_outer_frame;
+static uint32_t stage_ready_diag_tick_index;
+static uint32_t stage_ready_diag_simulation_ticks;
+static uint32_t stage_ready_diag_debt_before;
+static uint32_t stage_ready_diag_lifecycle_lines;
+static uint32_t stage_ready_diag_scheduler_lines;
+static uint32_t stage_ready_diag_render_lines;
+static uint8_t stage_ready_diag_last_entry_phase = 0xFFu;
+static uint8_t stage_ready_diag_last_ready_phase = 0xFFu;
+static uint8_t stage_ready_diag_last_beam_phase = 0xFFu;
+static uint8_t stage_ready_diag_last_ready_complete = 0xFFu;
+static uint8_t stage_ready_diag_last_beam_complete = 0xFFu;
+static uint8_t stage_ready_diag_last_palette = 0xFFu;
+static bool stage_ready_diag_lifecycle_initialized;
+static bool stage_ready_diag_texture_initialized;
+static uint8_t stage_ready_diag_last_shutter_phase[STAGE_READY_SHUTTER_COUNT];
+static uint8_t stage_ready_diag_last_streak_active[STAGE_READY_STREAK_COUNT];
+static uint8_t stage_ready_diag_last_text_visible[STAGE_READY_TEXT_COUNT];
+static uint8_t stage_ready_diag_last_owner_complete;
+static uint8_t stage_ready_diag_last_gameplay_locked;
+static uint8_t stage_ready_diag_last_sweep_complete;
+static uint8_t stage_ready_diag_last_text_delay;
+static uint8_t stage_ready_diag_last_bounce_count;
+static uint8_t stage_ready_diag_last_bounce_ticks;
+static uint8_t stage_ready_diag_last_stay_up_ticks;
+
+static bool stage_ready_diag_take_lifecycle_line(void)
+{
+    if (stage_ready_diag_lifecycle_lines >=
+        STAGE_READY_RUNTIME_DIAGNOSTIC_LIFECYCLE_LINE_LIMIT) {
+        return false;
+    }
+    stage_ready_diag_lifecycle_lines++;
+    return true;
+}
+
+static bool stage_ready_diag_take_scheduler_line(void)
+{
+    if (stage_ready_diag_scheduler_lines >=
+        STAGE_READY_RUNTIME_DIAGNOSTIC_SCHEDULER_LINE_LIMIT) {
+        return false;
+    }
+    stage_ready_diag_scheduler_lines++;
+    return true;
+}
+
+static bool stage_ready_diag_take_render_line(void)
+{
+    if (stage_ready_diag_render_lines >=
+        STAGE_READY_RUNTIME_DIAGNOSTIC_RENDER_LINE_LIMIT) {
+        return false;
+    }
+    stage_ready_diag_render_lines++;
+    return true;
+}
+
+static bool stage_ready_diag_enabled_for_frame(void)
+{
+    return stage_ready_diag_outer_frame < STAGE_READY_RUNTIME_DIAGNOSTIC_FRAME_LIMIT &&
+        (stage_ready_diag_outer_frame < 120u ||
+         (stage_ready_diag_outer_frame % 30u) == 0u);
+}
+
+static void stage_ready_diag_render_boundary(const char *boundary,
+                                             const stage_entry_controller_t *entry,
+                                             const stage_ready_presentation_t *ready,
+                                             const stage_entry_beam_in_t *beam,
+                                             bool renderer_ready,
+                                             int player_x_fp, int player_y_fp,
+                                             int camera_x, int camera_y,
+                                             uint32_t queue_count)
+{
+    if (!stage_ready_diag_enabled_for_frame() ||
+        !stage_ready_diag_take_render_line()) {
+        return;
+    }
+    debugf("readydiag: render outer=%u boundary=%s renderer_ready=%u "
+           "camera=(%d,%d) player=(%d,%d) entry_phase=%u ready_phase=%u "
+           "beam_phase=%u visible=%u collision=%u locked=%u queue=%u\n",
+           (unsigned)stage_ready_diag_outer_frame, boundary,
+           renderer_ready ? 1u : 0u, camera_x, camera_y,
+           player_x_fp / PHYSICS_ONE, player_y_fp / PHYSICS_ONE,
+           entry ? (unsigned)stage_entry_controller_phase(entry) : 0u,
+           ready ? (unsigned)ready->phase : 0u,
+           beam ? (unsigned)beam->phase : 0u,
+           entry && entry->player_visible ? 1u : 0u,
+           entry && entry->player_collision_eligible ? 1u : 0u,
+           entry && entry->gameplay_locked ? 1u : 0u,
+           (unsigned)queue_count);
+}
+
+static void stage_ready_diag_log_sprite(const char *role, uint8_t frame,
+                                        const sprite_t *sprite)
+{
+    if (!stage_ready_diag_enabled_for_frame() ||
+        !stage_ready_diag_take_render_line()) {
+        return;
+    }
+    if (!sprite) {
+        debugf("readydiag: texture outer=%u role=%s frame=%u sprite=NULL\n",
+               (unsigned)stage_ready_diag_outer_frame, role,
+               (unsigned)frame);
+        return;
+    }
+    tex_format_t format = sprite_get_format((sprite_t *)sprite);
+    uint32_t bits = TEX_FORMAT_BITDEPTH(format);
+    uint32_t row_bytes = ((uint32_t)sprite->width * bits + 7u) / 8u;
+    uint32_t pitch = (row_bytes + 7u) & ~7u;
+    uint32_t texel_bytes = pitch * sprite->height;
+    uint32_t palette_bytes = format == FMT_CI4 ? 32u :
+        (format == FMT_CI8 ? 512u : 0u);
+    const uint16_t *palette = sprite_get_palette((sprite_t *)sprite);
+    debugf("readydiag: texture outer=%u role=%s frame=%u sprite=%p "
+           "dimensions=%ux%u format=%s bits=%u row_bytes=%u pitch=%u "
+           "texel_bytes=%u palette_bytes=%u tmem_texel_limit=2048 "
+           "upload=rdpq_sprite_blit tlut=%s palette_used=%d\n",
+           (unsigned)stage_ready_diag_outer_frame, role, (unsigned)frame,
+           (const void *)sprite, (unsigned)sprite->width,
+           (unsigned)sprite->height, tex_format_name(format),
+           (unsigned)bits, (unsigned)row_bytes, (unsigned)pitch,
+           (unsigned)texel_bytes, (unsigned)palette_bytes,
+           (format == FMT_CI4 || format == FMT_CI8) ? "auto" : "none",
+           sprite_get_palette_used_colors((sprite_t *)sprite));
+    if (palette && (format == FMT_CI4 || format == FMT_CI8)) {
+        if (stage_ready_diag_take_render_line()) {
+            debugf("readydiag: palette outer=%u role=%s frame=%u words="
+                   "%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X\n",
+                   (unsigned)stage_ready_diag_outer_frame, role, (unsigned)frame,
+                   palette[0], palette[1], palette[2], palette[3],
+                   palette[4], palette[5], palette[6], palette[7],
+                   palette[8], palette[9], palette[10], palette[11],
+                   palette[12], palette[13], palette[14], palette[15]);
+        }
+    }
+}
+
+static void stage_ready_diag_log_entry_state(
+    const char *kind, const stage_entry_controller_t *entry,
+    const stage_ready_presentation_t *ready,
+    const stage_entry_beam_in_t *beam, int player_x_fp, int player_y_fp,
+    int vertical_velocity_fp, const stage_entry_ground_probe_context_t *probe)
+{
+    if ((ready && ready->fixed_ticks > STAGE_READY_RUNTIME_DIAGNOSTIC_TICK_LIMIT) ||
+        !stage_ready_diag_take_lifecycle_line()) {
+        return;
+    }
+    int8_t relative_step = stage_entry_beam_in_relative_step(beam);
+    uint8_t active_count = 0;
+    if (ready) {
+        for (uint32_t index = 0; index < STAGE_READY_STREAK_COUNT; index++) {
+            if (ready->streaks[index].active) {
+                active_count++;
+            }
+        }
+    }
+    debugf("readydiag: lifecycle kind=%s outer=%u tick=%u/%u "
+           "ready_tick=%u entry_phase=%u ready_phase=%u ready_complete=%u "
+           "sweep_x=%d sweep_complete=%u owner_complete=%u "
+           "active_streaks=%u text_delay=%u bounce_count=%u bounce_ticks=%u "
+           "stay_up_ticks=%u text0=(%d,%d,%u) text1=(%d,%d,%u) "
+           "beam_phase=%u beam_frame=%u beam_cursor=%u beam_duration=%u "
+           "relative_step=%d player=(%d,%d) vertical_velocity=%d "
+           "ground_probe=%u surface_top=%d visible=%u collision=%u locked=%u\n",
+           kind, (unsigned)stage_ready_diag_outer_frame,
+           (unsigned)stage_ready_diag_tick_index,
+           (unsigned)stage_ready_diag_simulation_ticks,
+           ready ? (unsigned)ready->fixed_ticks : 0u,
+           entry ? (unsigned)stage_entry_controller_phase(entry) : 0u,
+           ready ? (unsigned)ready->phase : 0u,
+           ready && ready->completion_signaled ? 1u : 0u,
+           ready ? ready->sweep_x : 0,
+           ready && ready->sweep_complete ? 1u : 0u,
+           ready && ready->owner_complete ? 1u : 0u,
+           (unsigned)active_count,
+           ready ? (unsigned)ready->text_delay : 0u,
+           ready ? (unsigned)ready->bounce_count : 0u,
+           ready ? (unsigned)ready->bounce_ticks : 0u,
+           ready ? (unsigned)ready->stay_up_ticks : 0u,
+           ready ? ready->text[0].x_fp / PHYSICS_ONE : 0,
+           ready ? ready->text[0].y_fp / PHYSICS_ONE : 0,
+           ready && ready->text[0].visible ? 1u : 0u,
+           ready ? ready->text[1].x_fp / PHYSICS_ONE : 0,
+           ready ? ready->text[1].y_fp / PHYSICS_ONE : 0,
+           ready && ready->text[1].visible ? 1u : 0u,
+           beam ? (unsigned)beam->phase : 0u,
+           beam ? (unsigned)stage_entry_beam_in_frame(beam) : 0u,
+           beam ? (unsigned)beam->animation_step : 0u,
+           beam ? (unsigned)beam->animation_ticks : 0u,
+           (int)relative_step, player_x_fp / PHYSICS_ONE,
+           player_y_fp / PHYSICS_ONE, vertical_velocity_fp,
+           probe && probe->last_probe_hit ? 1u : 0u,
+           probe ? probe->last_surface_top_fp / PHYSICS_ONE : 0,
+           entry && entry->player_visible ? 1u : 0u,
+           entry && entry->player_collision_eligible ? 1u : 0u,
+           entry && entry->gameplay_locked ? 1u : 0u);
+}
+
+static void stage_ready_diag_note_transition(
+    const stage_entry_controller_t *entry,
+    const stage_ready_presentation_t *ready,
+    const stage_entry_beam_in_t *beam)
+{
+    uint8_t entry_phase = entry ? (uint8_t)stage_entry_controller_phase(entry) : 0u;
+    uint8_t ready_phase = ready ? (uint8_t)ready->phase : 0u;
+    uint8_t beam_phase = beam ? beam->phase : 0u;
+    uint8_t ready_complete = ready && ready->completion_signaled ? 1u : 0u;
+    uint8_t beam_complete = beam && beam->completion_signaled ? 1u : 0u;
+    uint8_t active_count = 0;
+    if (ready) {
+        for (uint32_t index = 0; index < STAGE_READY_STREAK_COUNT; index++) {
+            if (ready->streaks[index].active) {
+                active_count++;
+            }
+        }
+    }
+    bool changed = !stage_ready_diag_lifecycle_initialized;
+#define READY_DIAG_EVENT(...) do { \
+        if (stage_ready_diag_take_lifecycle_line()) { \
+            debugf(__VA_ARGS__); \
+        } \
+    } while (0)
+    if (changed || entry_phase != stage_ready_diag_last_entry_phase) {
+        READY_DIAG_EVENT("readydiag: lifecycle outer=%u tick=%u event=entry_phase value=%u\n",
+                         (unsigned)stage_ready_diag_outer_frame,
+                         (unsigned)stage_ready_diag_tick_index,
+                         (unsigned)entry_phase);
+    }
+    if (changed || ready_phase != stage_ready_diag_last_ready_phase) {
+        READY_DIAG_EVENT("readydiag: lifecycle outer=%u tick=%u event=ready_phase value=%u\n",
+                         (unsigned)stage_ready_diag_outer_frame,
+                         (unsigned)stage_ready_diag_tick_index,
+                         (unsigned)ready_phase);
+    }
+    if (changed || beam_phase != stage_ready_diag_last_beam_phase) {
+        READY_DIAG_EVENT("readydiag: lifecycle outer=%u tick=%u event=beam_phase value=%u\n",
+                         (unsigned)stage_ready_diag_outer_frame,
+                         (unsigned)stage_ready_diag_tick_index,
+                         (unsigned)beam_phase);
+        if (beam_phase == 1u) {
+            READY_DIAG_EVENT("readydiag: lifecycle outer=%u tick=%u event=beam_activation\n",
+                             (unsigned)stage_ready_diag_outer_frame,
+                             (unsigned)stage_ready_diag_tick_index);
+        } else if (beam_phase == 2u) {
+            READY_DIAG_EVENT("readydiag: lifecycle outer=%u tick=%u event=ground_contact\n",
+                             (unsigned)stage_ready_diag_outer_frame,
+                             (unsigned)stage_ready_diag_tick_index);
+        } else if (beam_phase == 3u) {
+            READY_DIAG_EVENT("readydiag: lifecycle outer=%u tick=%u event=landing_completion\n",
+                             (unsigned)stage_ready_diag_outer_frame,
+                             (unsigned)stage_ready_diag_tick_index);
+        }
+    }
+    if (changed || ready_complete != stage_ready_diag_last_ready_complete) {
+        READY_DIAG_EVENT("readydiag: lifecycle outer=%u tick=%u event=ready_completion_signal value=%u\n",
+                         (unsigned)stage_ready_diag_outer_frame,
+                         (unsigned)stage_ready_diag_tick_index,
+                         (unsigned)ready_complete);
+    }
+    if (changed || beam_complete != stage_ready_diag_last_beam_complete) {
+        READY_DIAG_EVENT("readydiag: lifecycle outer=%u tick=%u event=beam_completion_signal value=%u\n",
+                         (unsigned)stage_ready_diag_outer_frame,
+                         (unsigned)stage_ready_diag_tick_index,
+                         (unsigned)beam_complete);
+    }
+    if (ready && (changed || ready->sweep_complete !=
+                  stage_ready_diag_last_sweep_complete)) {
+        READY_DIAG_EVENT("readydiag: lifecycle outer=%u tick=%u event=sweep_completion value=%u x=%d\n",
+                         (unsigned)stage_ready_diag_outer_frame,
+                         (unsigned)stage_ready_diag_tick_index,
+                         ready->sweep_complete ? 1u : 0u, ready->sweep_x);
+    }
+    if (ready) {
+        for (uint32_t index = 0; index < STAGE_READY_SHUTTER_COUNT; index++) {
+            if (changed || ready->shutters[index].phase !=
+                stage_ready_diag_last_shutter_phase[index]) {
+                READY_DIAG_EVENT("readydiag: lifecycle outer=%u tick=%u event=shutter_phase index=%u value=%u ticks=%u\n",
+                                 (unsigned)stage_ready_diag_outer_frame,
+                                 (unsigned)stage_ready_diag_tick_index,
+                                 (unsigned)index,
+                                 (unsigned)ready->shutters[index].phase,
+                                 (unsigned)ready->shutters[index].ticks);
+            }
+        }
+        for (uint32_t index = 0; index < STAGE_READY_STREAK_COUNT; index++) {
+            uint8_t active = ready->streaks[index].active ? 1u : 0u;
+            if (changed || active != stage_ready_diag_last_streak_active[index]) {
+                READY_DIAG_EVENT("readydiag: lifecycle outer=%u tick=%u event=streak_%s index=%u active_count=%u x=%d delay=%u\n",
+                                 (unsigned)stage_ready_diag_outer_frame,
+                                 (unsigned)stage_ready_diag_tick_index,
+                                 active ? "active" : "expired",
+                                 (unsigned)index, (unsigned)active_count,
+                                 ready->streaks[index].x,
+                                 (unsigned)ready->streaks[index].delay);
+            }
+        }
+        if (changed || (ready->owner_complete ? 1u : 0u) !=
+                       stage_ready_diag_last_owner_complete) {
+            READY_DIAG_EVENT("readydiag: lifecycle outer=%u tick=%u event=owner_completion value=%u tick=%u\n",
+                             (unsigned)stage_ready_diag_outer_frame,
+                             (unsigned)stage_ready_diag_tick_index,
+                             ready->owner_complete ? 1u : 0u,
+                             (unsigned)ready->owner_complete_tick);
+        }
+        if (changed || ready->text_delay != stage_ready_diag_last_text_delay ||
+            ready->bounce_count != stage_ready_diag_last_bounce_count ||
+            ready->bounce_ticks != stage_ready_diag_last_bounce_ticks ||
+            ready->stay_up_ticks != stage_ready_diag_last_stay_up_ticks) {
+            READY_DIAG_EVENT("readydiag: lifecycle outer=%u tick=%u event=text_timers delay=%u bounce_count=%u bounce_ticks=%u stay_up=%u\n",
+                             (unsigned)stage_ready_diag_outer_frame,
+                             (unsigned)stage_ready_diag_tick_index,
+                             (unsigned)ready->text_delay,
+                             (unsigned)ready->bounce_count,
+                             (unsigned)ready->bounce_ticks,
+                             (unsigned)ready->stay_up_ticks);
+        }
+        for (uint32_t index = 0; index < STAGE_READY_TEXT_COUNT; index++) {
+            uint8_t visible = ready->text[index].visible ? 1u : 0u;
+            if (changed || visible != stage_ready_diag_last_text_visible[index]) {
+                READY_DIAG_EVENT("readydiag: lifecycle outer=%u tick=%u event=text_visibility index=%u value=%u position=(%d,%d)\n",
+                                 (unsigned)stage_ready_diag_outer_frame,
+                                 (unsigned)stage_ready_diag_tick_index,
+                                 (unsigned)index, (unsigned)visible,
+                                 ready->text[index].x_fp / PHYSICS_ONE,
+                                 ready->text[index].y_fp / PHYSICS_ONE);
+            }
+        }
+    }
+    if (entry && (!stage_ready_diag_lifecycle_initialized ||
+                  (entry->gameplay_locked ? 1u : 0u) !=
+                  stage_ready_diag_last_gameplay_locked) &&
+        !entry->gameplay_locked) {
+        READY_DIAG_EVENT("readydiag: lifecycle outer=%u tick=%u event=gameplay_lock_release\n",
+                         (unsigned)stage_ready_diag_outer_frame,
+                         (unsigned)stage_ready_diag_tick_index);
+    }
+    stage_ready_diag_last_entry_phase = entry_phase;
+    stage_ready_diag_last_ready_phase = ready_phase;
+    stage_ready_diag_last_beam_phase = beam_phase;
+    stage_ready_diag_last_ready_complete = ready_complete;
+    stage_ready_diag_last_beam_complete = beam_complete;
+    stage_ready_diag_last_sweep_complete = ready && ready->sweep_complete ? 1u : 0u;
+    stage_ready_diag_last_owner_complete = ready && ready->owner_complete ? 1u : 0u;
+    stage_ready_diag_last_text_delay = ready ? ready->text_delay : 0u;
+    stage_ready_diag_last_bounce_count = ready ? ready->bounce_count : 0u;
+    stage_ready_diag_last_bounce_ticks = ready ? ready->bounce_ticks : 0u;
+    stage_ready_diag_last_stay_up_ticks = ready ? ready->stay_up_ticks : 0u;
+    stage_ready_diag_last_gameplay_locked = entry && entry->gameplay_locked ? 1u : 0u;
+    if (ready) {
+        for (uint32_t index = 0; index < STAGE_READY_SHUTTER_COUNT; index++) {
+            stage_ready_diag_last_shutter_phase[index] = ready->shutters[index].phase;
+        }
+        for (uint32_t index = 0; index < STAGE_READY_STREAK_COUNT; index++) {
+            stage_ready_diag_last_streak_active[index] = ready->streaks[index].active ? 1u : 0u;
+        }
+        for (uint32_t index = 0; index < STAGE_READY_TEXT_COUNT; index++) {
+            stage_ready_diag_last_text_visible[index] = ready->text[index].visible ? 1u : 0u;
+        }
+    }
+    stage_ready_diag_lifecycle_initialized = true;
+#undef READY_DIAG_EVENT
+}
+#endif
+
+static void queue_player_sprite_crop(
+    render_queue_t *queue, sprite_t *sheet, const SpriteRect *rect,
+    int src_y_offset, int draw_x, int draw_y, int flip_x);
+
+static bool stage_entry_ground_probe(int previous_player_top,
+                                     int player_top, int *surface_top,
+                                     void *context)
+{
+    stage_entry_ground_probe_context_t *probe = context;
+    int surface_y;
+    uint8_t attribute;
+    if (probe) {
+        probe->last_probe_hit = false;
+    }
+    if (!probe || !probe->stage || !probe->bounds || !surface_top ||
+        !stage_collision_find_ground(
+            probe->stage, probe->player_left, previous_player_top,
+            player_top, probe->player_width, probe->player_height,
+            probe->bounds, true, &surface_y, &attribute)) {
+        return false;
+    }
+    *surface_top = (surface_y + STAGE_COLLISION_VISUAL_FOOT_OFFSET -
+                    probe->player_height) * 256;
+    probe->last_probe_hit = true;
+    probe->last_surface_top_fp = *surface_top;
+    return true;
+}
+
+static sprite_t *stage_ready_blue_sprites[4];
+static sprite_t *stage_ready_shadow_sprites[4];
+#if STAGE_READY_TEXTURE_PACKAGING_DIAGNOSTIC
+static sprite_t *stage_ready_packaging_standard_sprites[4];
+static sprite_t *stage_ready_packaging_known_good_sprite;
+#endif
+static sprite_t *stage_entry_x_sprites[17];
+static sprite_t *stage_entry_zero_sprites[16];
+
+static sprite_t *stage_entry_sprite_for_frame(uint8_t character,
+                                              uint8_t frame)
+{
+    if (character == CHARACTER_ZERO) {
+        static const uint8_t frames[16] = {
+            53, 54, 55, 56, 57, 58, 59, 60,
+            247, 248, 249, 250, 251, 252, 253, 0,
+        };
+        for (uint32_t index = 0; index < 15; index++) {
+            if (frames[index] == frame) {
+                return stage_entry_zero_sprites[index];
+            }
+        }
+        return NULL;
+    }
+    if (frame >= 126 && frame <= 142) {
+        return stage_entry_x_sprites[frame - 126];
+    }
+    return NULL;
+}
+
+static void load_stage_entry_beam_sprites(void)
+{
+    for (uint32_t index = 0; index < 17; index++) {
+        char path[96];
+        snprintf(path, sizeof(path),
+                 "rom:/stage/entry/X/frame_%03u.sprite",
+                 (unsigned)(126 + index));
+        stage_entry_x_sprites[index] = sprite_load(path);
+    }
+    static const uint16_t zero_frames[15] = {
+        53, 54, 55, 56, 57, 58, 59, 60,
+        247, 248, 249, 250, 251, 252, 253,
+    };
+    for (uint32_t index = 0; index < 15; index++) {
+        char path[96];
+        snprintf(path, sizeof(path),
+                 "rom:/stage/entry/Zero/frame_%03u.sprite",
+                 (unsigned)zero_frames[index]);
+        stage_entry_zero_sprites[index] = sprite_load(path);
+    }
+}
+
+static void stage_entry_beam_draw(const stage_entry_beam_in_t *beam,
+                                  render_queue_t *queue, int character,
+                                  int player_x, int player_y,
+                                  int player_width, int player_height,
+                                  int facing_left)
+{
+    uint8_t frame = stage_entry_beam_in_frame(beam);
+    int min_x, min_y, width, height;
+    sprite_t *sprite = stage_entry_sprite_for_frame((uint8_t)character,
+                                                     frame);
+    if (!sprite || !stage_entry_beam_in_bounds((uint8_t)character, frame,
+                                               &min_x, &min_y,
+                                               &width, &height)) {
+        return;
+    }
+#if STAGE_READY_RUNTIME_DIAGNOSTIC
+    static uint8_t stage_ready_diag_beam_frames_logged[256];
+    if (!stage_ready_diag_beam_frames_logged[frame]) {
+        stage_ready_diag_beam_frames_logged[frame] = 1;
+        stage_ready_diag_log_sprite(character == CHARACTER_ZERO ? "beam_zero" :
+                                        "beam_x", frame, sprite);
+    }
+    if (stage_ready_diag_enabled_for_frame() &&
+        stage_ready_diag_take_render_line()) {
+        debugf("readydiag: beam-upload outer=%u frame=%u crop=(%d,%d,%d,%d) "
+               "draw=(%d,%d) flip=%u upload=render_queue\n",
+               (unsigned)stage_ready_diag_outer_frame, (unsigned)frame,
+               min_x, min_y, width, height,
+               player_x + player_width / 2 + min_x,
+               player_y + player_height + min_y,
+               facing_left ? 1u : 0u);
+    }
+#endif
+    SpriteRect rect = { 0, 0, width, height };
+    int origin_x = player_x + player_width / 2;
+    int origin_y = player_y + player_height;
+    queue_player_sprite_crop(queue, sprite, &rect, 0,
+                             origin_x + min_x, origin_y + min_y,
+                             facing_left != 0);
+}
+
+static void load_stage_ready_sprites(void)
+{
+    for (uint32_t frame = 0; frame < 4; frame++) {
+        char path[96];
+        snprintf(path, sizeof(path),
+                 "rom:/stage/ready/ready_frame_%u_blue_or_primary.sprite",
+                 (unsigned)frame);
+        stage_ready_blue_sprites[frame] = sprite_load(path);
+        snprintf(path, sizeof(path),
+                 "rom:/stage/ready/ready_frame_%u_shadow_or_alt.sprite",
+                 (unsigned)frame);
+        stage_ready_shadow_sprites[frame] = sprite_load(path);
+    }
+#if STAGE_READY_TEXTURE_PACKAGING_DIAGNOSTIC
+    for (uint32_t frame = 0; frame < 4; frame++) {
+        char path[96];
+        snprintf(path, sizeof(path),
+                 "rom:/diagnostics/phase6o/ready_frame_%u_standard_ci4.sprite",
+                 (unsigned)frame);
+        stage_ready_packaging_standard_sprites[frame] = sprite_load(path);
+    }
+    stage_ready_packaging_known_good_sprite =
+        sprite_load("rom:/diagnostics/phase6o/zero_frame_247_known_good_ci4.sprite");
+#endif
+}
+
+static void stage_ready_draw_text_slot(
+    const stage_ready_presentation_t *presentation, uint32_t index)
+{
+    static const uint8_t frame_for_text[STAGE_READY_TEXT_COUNT] =
+        {0, 0, 3, 1, 2};
+    static const int text_x[STAGE_READY_TEXT_COUNT] =
+        {160, 160, 96, 208, 256};
+    static const int text_y[STAGE_READY_TEXT_COUNT] =
+        {120, 120, 112, 192, 192};
+    const stage_ready_text_t *text =
+        stage_ready_presentation_text(presentation, index);
+    if (!text || !text->visible) {
+        return;
+    }
+    uint32_t frame = frame_for_text[index];
+    sprite_t *sprite = text->shadow
+        ? stage_ready_shadow_sprites[frame] : stage_ready_blue_sprites[frame];
+    if (!sprite) {
+        return;
+    }
+    int x = index < 2 ? text->x_fp / 256 - 99 : text_x[index];
+    int y = index < 2 ? text->y_fp / 256 - 16 : text_y[index];
+    rdpq_sprite_blit(sprite, (float)x, (float)y, NULL);
+}
+
+static void stage_ready_draw(
+    const stage_ready_presentation_t *presentation)
+{
+    bool production_diag =
+        stage_ready_production_render_diag_active();
+    stage_ready_presentation_t diagnostic_presentation;
+    if (!presentation || (!production_diag &&
+                          !stage_ready_presentation_active(presentation))) {
+        return;
+    }
+    if (production_diag) {
+        diagnostic_presentation = *presentation;
+        diagnostic_presentation.text[0].visible = true;
+        diagnostic_presentation.text[1].visible = true;
+        diagnostic_presentation.text[0].x_fp = 160 * 256;
+        diagnostic_presentation.text[0].y_fp = 120 * 256;
+        diagnostic_presentation.text[1].x_fp = 160 * 256;
+        diagnostic_presentation.text[1].y_fp = 120 * 256;
+        diagnostic_presentation.palette_position =
+            stage_ready_production_render_diag_palette_position();
+        diagnostic_presentation.sweep_x = 320;
+        diagnostic_presentation.fade_alpha = 0;
+        presentation = &diagnostic_presentation;
+    }
+    stage_ready_render_begin_geometry();
+    if (!production_diag) {
+    for (uint32_t index = 0; index < STAGE_READY_SHUTTER_COUNT; index++) {
+        const stage_ready_shutter_t *shutter =
+            stage_ready_presentation_shutter(presentation, index);
+        if (shutter && shutter->created) {
+            stage_ready_render_draw_ready_quad(shutter->vertices);
+        }
+    }
+    for (uint32_t index = 0; index < STAGE_READY_STREAK_COUNT; index++) {
+        const stage_ready_streak_t *streak =
+            stage_ready_presentation_streak(presentation, index);
+        if (streak->created && streak->active && streak->delay == 0) {
+            const int vertices[4][2] = {
+                {streak->x, streak->y},
+                {streak->x + streak->width, streak->y},
+                {streak->x + streak->width, streak->y + streak->height},
+                {streak->x, streak->y + streak->height},
+            };
+            stage_ready_render_draw_ready_quad(vertices);
+        }
+    }
+    }
+    stage_ready_render_begin_sprites();
+    stage_ready_production_render_diag_submission(
+        stage_ready_shadow_sprites[0], stage_ready_blue_sprites[0], 61, 104);
+    stage_ready_set_blue_palette(
+        stage_ready_blue_sprites,
+        stage_ready_presentation_palette_position(presentation));
+    stage_ready_set_shadow_palette(
+        stage_ready_shadow_sprites, 0,
+        stage_ready_presentation_shadow_black(presentation));
+#if STAGE_READY_RUNTIME_DIAGNOSTIC
+    uint8_t palette_position =
+        stage_ready_presentation_palette_position(presentation);
+    bool palette_changed = palette_position != stage_ready_diag_last_palette;
+    if (!stage_ready_diag_texture_initialized || palette_changed) {
+        for (uint8_t frame = 0; frame < 4; frame++) {
+            stage_ready_diag_log_sprite("ready_blue", frame,
+                                        stage_ready_blue_sprites[frame]);
+            if (!stage_ready_diag_texture_initialized) {
+                stage_ready_diag_log_sprite("ready_shadow", frame,
+                                            stage_ready_shadow_sprites[frame]);
+            }
+        }
+        stage_ready_diag_last_palette = palette_position;
+        stage_ready_diag_texture_initialized = true;
+        if (stage_ready_diag_enabled_for_frame() &&
+            stage_ready_diag_take_render_line()) {
+            const uint16_t *palette = stage_ready_blue_palette(palette_position);
+            debugf("readydiag: palette-cycle outer=%u position=%u words="
+                   "%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X\n",
+                   (unsigned)stage_ready_diag_outer_frame,
+                   (unsigned)palette_position,
+                   palette[0], palette[1], palette[2], palette[3],
+                   palette[4], palette[5], palette[6], palette[7],
+                   palette[8], palette[9], palette[10], palette[11],
+                   palette[12], palette[13], palette[14], palette[15]);
+        }
+    }
+#endif
+    const uint8_t *layers = stage_ready_ps1_layer_order();
+    for (uint32_t layer_index = 0;
+         layer_index < STAGE_READY_PS1_LAYER_COUNT; layer_index++) {
+        if (layers[layer_index] == 0x12) {
+            stage_ready_draw_text_slot(presentation, 1);
+            stage_ready_production_render_diag_boundary("after_shadow");
+        } else if (layers[layer_index] == 0x11) {
+            stage_ready_draw_text_slot(presentation, 0);
+        }
+    }
+    stage_ready_render_end_sprites();
+    stage_ready_production_render_diag_boundary("after_blue");
+    /* PS1 lane 0x10 executes after the shadow and blue READY sprites. */
+    int sweep_x = stage_ready_presentation_sweep_x(presentation);
+    uint8_t alpha = stage_ready_presentation_fade_alpha(presentation);
+    if (!production_diag) {
+        stage_ready_render_draw_sweep(sweep_x);
+    }
+    if (!production_diag && alpha != 0) {
+        stage_ready_render_begin_fade();
+        rdpq_set_prim_color(RGBA32(0, 0, 0, alpha));
+        rdpq_fill_rectangle(0, 0, 320, 240);
+        stage_ready_render_end_fade();
+    }
+    stage_ready_render_end_geometry();
+}
+#endif
 
 /* The supplied shooting sprites are complete tight-cropped canvases. Their
  * native dimensions and origins come from the verified frame metadata; they
@@ -3065,6 +3757,10 @@ int main(void) {
            "Sky Lagoon intro resources ready\n",
            (unsigned)TICKS_TO_US(TICKS_DISTANCE(gameplay_init_start_ticks,
                                                 TICKS_READ())));
+#if STAGE_READY_PRESENTATION_ENABLED
+    load_stage_ready_sprites();
+    load_stage_entry_beam_sprites();
+#endif
 #if HITSTOP_RUNTIME_DIAGNOSTIC
 #if STAGE_LOADING_ENABLED
     debugf("hsdiag: stage-init-complete selected=%u stage_asset=%u "
@@ -3364,6 +4060,36 @@ int main(void) {
                                      display_vblank_count);
     hitstop_state_t hitstop;
     hitstop_init(&hitstop);
+    /* Phase 6C remains the sole entry-lock boundary.  The standard profile
+     * keeps the opening disabled until beam-in and landing are integrated. */
+    const bool stage_entry_presentation_enabled =
+        STAGE_READY_PRESENTATION_ENABLED != 0 &&
+        selected_character != CHARACTER_FOURTH_ARMOR;
+    stage_entry_controller_t stage_entry;
+    stage_entry_controller_init(&stage_entry,
+                                stage_entry_presentation_enabled);
+    stage_ready_presentation_t stage_ready;
+    stage_ready_presentation_init(&stage_ready,
+                                  stage_entry_presentation_enabled);
+    stage_entry_beam_in_t stage_entry_beam;
+    stage_entry_beam_in_init(&stage_entry_beam,
+                             stage_entry_presentation_enabled,
+                             selected_character == CHARACTER_ZERO
+                                 ? STAGE_ENTRY_BEAM_CHARACTER_ZERO
+                                 : STAGE_ENTRY_BEAM_CHARACTER_X);
+#if STAGE_READY_RUNTIME_DIAGNOSTIC
+    debugf("readydiag: init selected=%u enabled=%u entry_phase=%u "
+           "ready_phase=%u beam_phase=%u player=(%d,%d) visible=%u "
+           "collision=%u locked=%u\n",
+           (unsigned)selected_character,
+           stage_entry_presentation_enabled ? 1u : 0u,
+           (unsigned)stage_entry_controller_phase(&stage_entry),
+           (unsigned)stage_ready.phase, (unsigned)stage_entry_beam.phase,
+           player_x_fp / PHYSICS_ONE, player_y_fp / PHYSICS_ONE,
+           stage_entry.player_visible ? 1u : 0u,
+           stage_entry.player_collision_eligible ? 1u : 0u,
+           stage_entry.gameplay_locked ? 1u : 0u);
+#endif
 #if HITSTOP_RUNTIME_DIAGNOSTIC
     uint32_t hitstop_diag_outer_frame = 0;
     uint32_t hitstop_diag_tick_logs = 0;
@@ -3428,6 +4154,11 @@ int main(void) {
     uint32_t stage_core_override_outer_frame = 0;
 #endif
     while (1) {
+#if STAGE_READY_RUNTIME_DIAGNOSTIC
+        stage_ready_diag_tick_index = 0;
+        stage_ready_diag_simulation_ticks = 0;
+        stage_ready_diag_debt_before = 0;
+#endif
         rejection_feedback_audio_service(&rejection_audio);
 #if STAGE_LOADING_ENABLED && STAGE_RENDERER_FRAME_PROFILING
         uint32_t frame_processing_start_ticks = TICKS_READ();
@@ -3456,8 +4187,24 @@ int main(void) {
         uint32_t simulation_ticks =
             player_simulation_scheduler_update(&simulation_scheduler,
                                                simulation_vblank_count);
+#if STAGE_READY_RUNTIME_DIAGNOSTIC
+        stage_ready_diag_outer_frame++;
+        stage_ready_diag_simulation_ticks = simulation_ticks;
+        stage_ready_diag_debt_before = simulation_scheduler.tick_debt;
+        if (stage_ready_diag_enabled_for_frame() &&
+            stage_ready_diag_take_scheduler_line()) {
+            debugf("readydiag: scheduler outer=%u owed=%u debt_before=%u "
+                   "serial=%u\n",
+                   (unsigned)stage_ready_diag_outer_frame,
+                   (unsigned)simulation_ticks,
+                   (unsigned)stage_ready_diag_debt_before,
+                   (unsigned)simulation_scheduler.simulation_tick_serial);
+        }
+#endif
         player_simulation_scheduler_capture_with_held_b(
             &simulation_scheduler, pressed, released, buttons.b);
+        stage_entry_controller_filter_edges(
+            &stage_entry, &pressed, &released, NULL, NULL, NULL);
 #if HITSTOP_RUNTIME_DIAGNOSTIC
         uint32_t hitstop_diag_frame = hitstop_diag_outer_frame++;
         uint32_t hitstop_diag_debt_before_consume =
@@ -3519,6 +4266,8 @@ int main(void) {
         int move_left = stick_left || dpad_left_held;
         int move_right = stick_right || dpad_right_held;
         int moving = move_left || move_right;
+        stage_entry_controller_filter_edges(
+            &stage_entry, NULL, NULL, &move_left, &move_right, &moving);
 #if HITSTOP_RUNTIME_DIAGNOSTIC
         if (hitstop_diag_frame_log) {
             debugf("hsdiag: frame frame=%u owed=%u debt_before_consume=%u "
@@ -3941,7 +4690,8 @@ int main(void) {
 
         /* Fourth Armor retains its independent legacy B path. Normal X uses
          * only the scheduler-owned B FIFO below. */
-        int shoot_held = buttons.b;
+        int shoot_held = buttons.b &&
+            !stage_entry_controller_gameplay_locked(&stage_entry);
         uint32_t charge_vblank_count = display_vblank_count;
 
         if (selected_character == CHARACTER_FOURTH_ARMOR && shoot_held) {
@@ -4005,8 +4755,35 @@ int main(void) {
 #endif
         stage_collision_bounds_for_character(selected_character,
                                               &collision_bounds);
+#if STAGE_READY_PRESENTATION_ENABLED
+        stage_entry_ground_probe_context_t beam_ground_probe = {
+            .stage = st00_collision_ready ? &st00_stage : NULL,
+            .player_left = player_x_fp / PHYSICS_ONE,
+            .player_width = player_width,
+            .player_height = player_height,
+            .bounds = &collision_bounds,
+            .last_probe_hit = false,
+            .last_surface_top_fp = ground_y_fp,
+        };
+#endif
         for (uint32_t simulation_tick = 0;
              simulation_tick < simulation_ticks; simulation_tick++) {
+#if STAGE_READY_RUNTIME_DIAGNOSTIC
+            stage_ready_diag_tick_index = simulation_tick;
+#endif
+#if STAGE_READY_PRESENTATION_ENABLED
+            stage_ready_presentation_fixed_tick(&stage_ready, &stage_entry);
+            if (stage_entry_controller_phase(&stage_entry) ==
+                    STAGE_ENTRY_READY_COMPLETE) {
+                stage_entry_beam_in_start(
+                    &stage_entry_beam, &stage_entry, &player_y_fp,
+                    ground_y_fp);
+                if (stage_entry_beam_in_active(&stage_entry_beam)) {
+                    grounded = 0;
+                    vertical_velocity_fp = 0;
+                }
+            }
+#endif
 #if STAGE_LOADING_ENABLED
             /* D_8011B430 is advanced by the fixed gameplay clock. Newly
              * spawned feedback is created later in this tick and therefore
@@ -4019,6 +4796,29 @@ int main(void) {
             uint8_t hitstop_diag_countdown_before = hitstop.countdown;
 #endif
             bool hitstop_frozen = hitstop_begin_tick(&hitstop);
+            bool stage_entry_locked =
+                stage_entry_controller_begin_tick(&stage_entry);
+#if STAGE_READY_PRESENTATION_ENABLED
+            if (stage_entry_locked) {
+                stage_entry_beam_in_fixed_tick(
+                    &stage_entry_beam, &stage_entry, &player_y_fp,
+                    ground_y_fp, stage_entry_ground_probe,
+                    &beam_ground_probe);
+                if (stage_entry_controller_phase(&stage_entry) ==
+                    STAGE_ENTRY_ACTIVE) {
+                    grounded = 1;
+                    vertical_velocity_fp = 0;
+                }
+            }
+#endif
+#if STAGE_READY_RUNTIME_DIAGNOSTIC
+            stage_ready_diag_note_transition(&stage_entry, &stage_ready,
+                                             &stage_entry_beam);
+            stage_ready_diag_log_entry_state(
+                "post_entry_services", &stage_entry, &stage_ready,
+                &stage_entry_beam, player_x_fp, player_y_fp,
+                vertical_velocity_fp, &beam_ground_probe);
+#endif
 #if HITSTOP_RUNTIME_DIAGNOSTIC
             bool hitstop_diag_tick_log =
                 hitstop_diag_tick_logs < HITSTOP_RUNTIME_DIAGNOSTIC_TICK_LIMIT;
@@ -4046,7 +4846,7 @@ int main(void) {
                        zero_saber_state.weapon_active ? 1u : 0u);
             }
 #endif
-            if (!hitstop_frozen) {
+            if (!hitstop_frozen && !stage_entry_locked) {
 #if HITSTOP_RUNTIME_DIAGNOSTIC
                 if (hitstop_diag_tick_log) {
                     debugf("hsdiag: gameplay-enter frame=%u tick=%u/%u "
@@ -4088,6 +4888,13 @@ int main(void) {
                 continue;
             }
 #if STAGE_LOADING_ENABLED
+            /* Stage-object clocks are independent of player entry locking but
+             * remain frozen by combat hitstop, preserving Phase 5 ownership. */
+            if (!hitstop_frozen && st00_collision_ready) {
+                stage_objects_simulation_tick(&st00_objects);
+            }
+#endif
+#if STAGE_LOADING_ENABLED
             int16_t camera_before_tick_x = st00_camera.world_x;
             int16_t camera_before_tick_y = st00_camera.world_y;
             uint8_t camera_before_tick_substage = st00_camera.substage;
@@ -4113,6 +4920,15 @@ int main(void) {
                 camera_diagnostic_last_deadband != camera_diagnostic_deadband;
 #endif
 #endif
+            joypad_buttons_t simulation_pressed =
+                player_simulation_scheduler_pressed_for_tick(
+                    &simulation_scheduler, simulation_tick);
+            joypad_buttons_t simulation_released =
+                player_simulation_scheduler_released_for_tick(
+                    &simulation_scheduler, simulation_tick);
+            stage_entry_controller_filter_edges(
+                &stage_entry, &simulation_pressed, &simulation_released,
+                NULL, NULL, NULL);
             player_simulation_input_t simulation_input = {
                 .selected_character = selected_character,
                 .facing_left = facing_left,
@@ -4128,10 +4944,8 @@ int main(void) {
                     ? pending_zero_dpad_dash_requested : 0,
                 .zero_dpad_dash_direction = pending_zero_dpad_dash_direction,
                 .held = buttons,
-                .pressed = player_simulation_scheduler_pressed_for_tick(
-                    &simulation_scheduler, simulation_tick),
-                .released = player_simulation_scheduler_released_for_tick(
-                    &simulation_scheduler, simulation_tick),
+                .pressed = simulation_pressed,
+                .released = simulation_released,
                 .vblank_count = simulation_vblank_count,
 #if STAGE_LOADING_ENABLED
                 .camera = &st00_camera,
@@ -4374,9 +5188,6 @@ int main(void) {
                         hitstop_request(&hitstop);
                     }
                 }
-            }
-            if (st00_collision_ready) {
-                stage_objects_simulation_tick(&st00_objects);
             }
 #if STAGE_SUBSTAGE == 0
 #if STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
@@ -4744,6 +5555,19 @@ int main(void) {
             last_simulation_vblank_ticks = simulation_vblank_ticks;
             player_simulation_scheduler_consume(&simulation_scheduler,
                                                 simulation_ticks);
+#if STAGE_READY_RUNTIME_DIAGNOSTIC
+            if (stage_ready_diag_enabled_for_frame() &&
+                stage_ready_diag_take_scheduler_line()) {
+                debugf("readydiag: scheduler-consume outer=%u owed=%u "
+                       "debt_before=%u debt_after=%u consumed=%u serial=%u\n",
+                       (unsigned)stage_ready_diag_outer_frame,
+                       (unsigned)simulation_ticks,
+                       (unsigned)stage_ready_diag_debt_before,
+                       (unsigned)simulation_scheduler.tick_debt,
+                       (unsigned)simulation_ticks,
+                       (unsigned)simulation_scheduler.simulation_tick_serial);
+            }
+#endif
             pending_dpad_dash_requested = 0;
             pending_dpad_dash_direction = 0;
             pending_zero_dpad_dash_requested = 0;
@@ -5615,6 +6439,11 @@ int main(void) {
         uint32_t framebuffer_acquisition_start_ticks = TICKS_READ();
  #endif
         surface_t *disp = display_get();
+#if STAGE_READY_PRODUCTION_RENDER_DIAGNOSTIC && \
+    STAGE_READY_PRESENTATION_ENABLED
+        stage_ready_production_render_diag_begin_frame(
+            disp, display_vblank_count);
+#endif
 #if STAGE_LOADING_ENABLED && STAGE_SUBSTAGE == 0 && \
     STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
         stage_enemy_framebuffer_diagnostic_begin_frame(
@@ -5665,6 +6494,15 @@ int main(void) {
         } else {
             rdpq_clear((color_t){0, 0, 0, 0});
         }
+#if STAGE_READY_RUNTIME_DIAGNOSTIC
+        stage_ready_render_diag_frame(stage_ready_diag_outer_frame,
+                                      stage_ready_diag_enabled_for_frame());
+        stage_ready_diag_render_boundary(
+            "frame_begin", &stage_entry, &stage_ready, &stage_entry_beam,
+            st00_renderer_ready, player_x_fp, player_y_fp,
+            st00_camera.world_x, st00_camera.world_y,
+            render_queue_count(&player_render_queue));
+#endif
 
 #if STAGE_LOADING_ENABLED
         /* Destruction changed CPU-side collision immediately.  Consume the
@@ -5719,6 +6557,28 @@ int main(void) {
         }
 #endif
 
+#if STAGE_READY_PRESENTATION_ENABLED
+#if STAGE_READY_RUNTIME_DIAGNOSTIC
+        stage_ready_diag_render_boundary(
+            "before_beam", &stage_entry, &stage_ready, &stage_entry_beam,
+            st00_renderer_ready, player_x_fp, player_y_fp,
+            st00_camera.world_x, st00_camera.world_y,
+            render_queue_count(&player_render_queue));
+#endif
+        if (stage_entry_beam_in_draw_active(&stage_entry_beam)) {
+            stage_entry_beam_draw(
+                &stage_entry_beam, &player_render_queue, selected_character,
+                player_x, player_y, player_width, player_height, facing_left);
+#if STAGE_READY_RUNTIME_DIAGNOSTIC
+            stage_ready_diag_render_boundary(
+                "after_beam_queue", &stage_entry, &stage_ready,
+                &stage_entry_beam, st00_renderer_ready, player_x_fp, player_y_fp,
+                st00_camera.world_x, st00_camera.world_y,
+                render_queue_count(&player_render_queue));
+#endif
+        } else
+#endif
+        if (stage_entry_controller_player_visible(&stage_entry)) {
 #if FOURTH_ARMOR_COMPONENT_DIAGNOSTIC_MODE
         fourth_component_diagnostic_active =
             selected_character == CHARACTER_FOURTH_ARMOR;
@@ -6635,8 +7495,20 @@ int main(void) {
                 normal_x_full_ring_frames,
                 camera_world_x, camera_world_y);
         }
+        }
 
-        render_queue_flush(&player_render_queue, emit_player_render_item, NULL);
+        if (!stage_ready_production_render_diag_suppress_subsequent()) {
+            render_queue_flush(&player_render_queue, emit_player_render_item, NULL);
+        }
+        stage_ready_production_render_diag_boundary(
+            "after_player_beam_queue");
+#if STAGE_READY_RUNTIME_DIAGNOSTIC
+        stage_ready_diag_render_boundary(
+            "after_player_queue", &stage_entry, &stage_ready,
+            &stage_entry_beam, st00_renderer_ready, player_x_fp, player_y_fp,
+            st00_camera.world_x, st00_camera.world_y,
+            render_queue_count(&player_render_queue));
+#endif
 #if G6_PLAYER_DAMAGE_DIAGNOSTICS
         g6_damage_log_hurt_no_submission();
 #endif
@@ -6646,7 +7518,8 @@ int main(void) {
         if (st00_renderer_ready &&
             !stage_enemy_framebuffer_diagnostic_skip_post_player()) {
 #else
-        if (st00_renderer_ready) {
+        if (st00_renderer_ready &&
+            !stage_ready_production_render_diag_suppress_subsequent()) {
 #endif
 #if STAGE_RUNTIME_DIAGNOSTICS || STAGE_RENDERER_FRAME_PROFILING || \
     STAGE_RENDERER_DIAGNOSTIC_PATH
@@ -6663,9 +7536,36 @@ int main(void) {
 #endif
         }
 #endif
+        stage_ready_production_render_diag_boundary("after_post_player");
+
+#if STAGE_READY_PRESENTATION_ENABLED
+#if STAGE_READY_RUNTIME_DIAGNOSTIC
+        stage_ready_diag_render_boundary(
+            "stage_complete_before_ready", &stage_entry, &stage_ready,
+            &stage_entry_beam, st00_renderer_ready, player_x_fp, player_y_fp,
+            st00_camera.world_x, st00_camera.world_y,
+            render_queue_count(&player_render_queue));
+        stage_ready_diag_render_boundary(
+            "ready_begin", &stage_entry, &stage_ready, &stage_entry_beam,
+            st00_renderer_ready, player_x_fp, player_y_fp,
+            st00_camera.world_x, st00_camera.world_y,
+            render_queue_count(&player_render_queue));
+#endif
+        stage_ready_draw(&stage_ready);
+#if STAGE_READY_RUNTIME_DIAGNOSTIC
+        stage_ready_diag_render_boundary(
+            "ready_end", &stage_entry, &stage_ready, &stage_entry_beam,
+            st00_renderer_ready, player_x_fp, player_y_fp,
+            st00_camera.world_x, st00_camera.world_y,
+            render_queue_count(&player_render_queue));
+#endif
+#endif
+        stage_ready_production_render_diag_boundary(
+            "after_ready_post_player");
 
 #if STAGE_LOADING_ENABLED
-        if (st00_renderer_ready) {
+        if (st00_renderer_ready &&
+            !stage_ready_production_render_diag_suppress_subsequent()) {
 #if STAGE_SUBSTAGE == 0
             stage_searchlight_draw_lane(
                 &st00_searchlight, STAGE_SEARCHLIGHT_ORDERING_SLOT_3);
@@ -6708,7 +7608,6 @@ int main(void) {
 #endif
         }
 #endif
-
 #if FOURTH_ARMOR_COMPONENT_DIAGNOSTIC_MODE
         if (fourth_component_diagnostic_active) {
             debugf("fourth component diagnostic: submitted=%u immediate=%u "
@@ -6721,10 +7620,38 @@ int main(void) {
         }
 #endif
 
-        player_health_hud_runtime_draw(
-            &player_health_hud_runtime, &player_health);
+        if (!stage_ready_production_render_diag_suppress_subsequent()) {
+            player_health_hud_runtime_draw(
+                &player_health_hud_runtime, &player_health);
+        }
+        stage_ready_production_render_diag_boundary("after_effects_hud");
+
+#if STAGE_READY_RENDER_ISOLATION_DIAGNOSTIC && STAGE_READY_PRESENTATION_ENABLED
+        /* Phase 6N only: overlay the actual packaged READY sprites after the
+         * complete normal frame.  The diagnostic clears the framebuffer for
+         * isolated cases internally; production builds compile this call out. */
+        stage_ready_render_isolation_draw(
+            stage_ready_blue_sprites, stage_ready_shadow_sprites,
+            display_vblank_count);
+#endif
+#if STAGE_READY_TEXTURE_PACKAGING_DIAGNOSTIC && STAGE_READY_PRESENTATION_ENABLED
+        stage_ready_render_packaging_draw(
+            stage_ready_blue_sprites, stage_ready_packaging_standard_sprites,
+            stage_ready_packaging_known_good_sprite, display_vblank_count);
+#endif
+#if STAGE_READY_PALETTE_ISOLATION_DIAGNOSTIC && STAGE_READY_PRESENTATION_ENABLED
+        stage_ready_render_palette_isolation_draw(
+            stage_ready_blue_sprites, stage_ready_shadow_sprites,
+            display_vblank_count);
+#endif
 
         rdpq_detach_show();
+#if STAGE_READY_PALETTE_ISOLATION_DIAGNOSTIC && STAGE_READY_PRESENTATION_ENABLED
+        if ((display_vblank_count % 60u) == 0u) {
+            debugf("readyviso: display_submission outer=%u api=rdpq_detach_show "
+                   "completed=1\n", (unsigned)display_vblank_count);
+        }
+#endif
 #if STAGE_LOADING_ENABLED && STAGE_SUBSTAGE == 0 && \
     STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
         stage_enemy_framebuffer_diagnostic_end_frame();
