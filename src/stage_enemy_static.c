@@ -938,15 +938,23 @@ size_t stage_enemy_static_pool_apply_attack(
     stage_enemy_static_pool_t *pool, combat_effect_system_t *effects,
     const combat_attack_t *attack)
 {
-    size_t accepted = 0;
+    return stage_enemy_static_pool_apply_attack_outcome(
+        pool, effects, attack).accepted_count;
+}
+
+stage_enemy_static_attack_outcome_t stage_enemy_static_pool_apply_attack_outcome(
+    stage_enemy_static_pool_t *pool, combat_effect_system_t *effects,
+    const combat_attack_t *attack)
+{
+    stage_enemy_static_attack_outcome_t aggregate = { 0 };
 
     if (!pool || !attack) {
-        return 0;
+        return aggregate;
     }
     for (uint32_t index = 0;
          index < STAGE_TRAIN_SOLDIER_PLACEMENT_COUNT; index++) {
         stage_enemy_static_t *enemy = &pool->actors[index];
-        combat_hit_result_t result;
+        combat_contact_outcome_t outcome;
 #if ZERO_SABER_RUNTIME_DIAGNOSTIC
         int hp_before;
         uint32_t last_hit_token_before;
@@ -962,8 +970,7 @@ size_t stage_enemy_static_pool_apply_attack(
         last_hit_token_before = enemy->hurtbox.last_hit_token;
         had_last_hit_token = enemy->hurtbox.has_last_hit_token;
 #endif
-        if (!combat_attack_intersects(attack, &enemy->hurtbox) ||
-            combat_target_damage(&enemy->hurtbox, attack) == 0) {
+        if (!combat_attack_intersects(attack, &enemy->hurtbox)) {
 #if ZERO_SABER_RUNTIME_DIAGNOSTIC
             zero_saber_runtime_diagnostic_target(
                 "train", index, attack, &enemy->hurtbox,
@@ -973,18 +980,22 @@ size_t stage_enemy_static_pool_apply_attack(
 #endif
             continue;
         }
-        result = combat_apply_target_hit(&enemy->hurtbox, attack);
+        outcome = combat_apply_target_hit_outcome(&enemy->hurtbox, attack);
+        aggregate.hitstop_requested |= outcome.hitstop_requested;
 #if ZERO_SABER_RUNTIME_DIAGNOSTIC
         zero_saber_runtime_diagnostic_target(
             "train", index, attack, &enemy->hurtbox,
-            combat_target_damage(&enemy->hurtbox, attack), result, hp_before,
+            combat_target_damage(&enemy->hurtbox, attack), outcome.result,
+            hp_before,
             enemy->hurtbox.hp, had_last_hit_token, last_hit_token_before);
 #endif
-        if (result == COMBAT_HIT_REJECTED || result == COMBAT_HIT_NONE) {
+        if (outcome.result == COMBAT_HIT_REJECTED ||
+            outcome.result == COMBAT_HIT_NONE ||
+            outcome.result == COMBAT_HIT_IMMUNE) {
             continue;
         }
         enemy->accepted_hit_count++;
-        if (result == COMBAT_HIT_DESTROYED) {
+        if (outcome.result == COMBAT_HIT_DESTROYED) {
             enemy->destroyed = true;
             enemy->active = false;
             enemy->destruction_count++;
@@ -999,12 +1010,12 @@ size_t stage_enemy_static_pool_apply_attack(
                     (int16_t)enemy->hurtbox.y, 0);
             }
         }
-        accepted++;
+        aggregate.accepted_count++;
         if (attack->consumes_on_hit) {
             break;
         }
     }
-    return accepted;
+    return aggregate;
 }
 
 bool stage_enemy_static_pool_contact_attack_at(

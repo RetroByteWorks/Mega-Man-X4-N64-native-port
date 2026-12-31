@@ -37,6 +37,7 @@
 #include "player_wall_logic.h"
 #include "player_simulation.h"
 #include "player_simulation_scheduler.h"
+#include "hitstop.h"
 #include "zero_dash_saber_transition.h"
 #include "zero_saber.h"
 #include "zero_saber_runtime_diagnostic.h"
@@ -687,6 +688,14 @@ static const char *stage_camera_diagnostic_deadband_label(int status)
 #ifndef MMX4_LIVE_CHARACTER_SWITCHING
 #define MMX4_LIVE_CHARACTER_SWITCHING 0
 #endif
+
+#ifndef HITSTOP_RUNTIME_DIAGNOSTIC
+#define HITSTOP_RUNTIME_DIAGNOSTIC 0
+#endif
+
+#define HITSTOP_RUNTIME_DIAGNOSTIC_FRAME_LIMIT 600u
+#define HITSTOP_RUNTIME_DIAGNOSTIC_TICK_LIMIT 2048u
+#define HITSTOP_RUNTIME_DIAGNOSTIC_EVENT_LIMIT 64u
 
 #if MMX4_STARTUP_CHARACTER != 0 && MMX4_STARTUP_CHARACTER != 2
 #error "MMX4_STARTUP_CHARACTER must select Normal X (0) or Zero (2)"
@@ -3056,6 +3065,19 @@ int main(void) {
            "Sky Lagoon intro resources ready\n",
            (unsigned)TICKS_TO_US(TICKS_DISTANCE(gameplay_init_start_ticks,
                                                 TICKS_READ())));
+#if HITSTOP_RUNTIME_DIAGNOSTIC
+#if STAGE_LOADING_ENABLED
+    debugf("hsdiag: stage-init-complete selected=%u stage_asset=%u "
+           "collision=%u renderer=%u palette=%u camera=(%d,%d)\n",
+           (unsigned)selected_character, stage_asset_ready ? 1u : 0u,
+           st00_collision_ready ? 1u : 0u, st00_renderer_ready ? 1u : 0u,
+           st00_palette_animator_ready ? 1u : 0u,
+           (int)st00_camera.world_x, (int)st00_camera.world_y);
+#else
+    debugf("hsdiag: stage-init-complete selected=%u stage_loading=0\n",
+           (unsigned)selected_character);
+#endif
+#endif
 
     /* Wall assets are lazy-loaded by the active character path.  Normal X's
      * wall poses use the dedicated authentic-raster atlas.  The previously
@@ -3340,6 +3362,25 @@ int main(void) {
     player_simulation_scheduler_t simulation_scheduler;
     player_simulation_scheduler_init(&simulation_scheduler,
                                      display_vblank_count);
+    hitstop_state_t hitstop;
+    hitstop_init(&hitstop);
+#if HITSTOP_RUNTIME_DIAGNOSTIC
+    uint32_t hitstop_diag_outer_frame = 0;
+    uint32_t hitstop_diag_tick_logs = 0;
+    uint32_t hitstop_diag_event_logs = 0;
+    debugf("hsdiag: stage-entry selected=%u live_switching=%u "
+           "outer_frame=0 scheduler_debt=%u hitstop_pending=%u "
+           "hitstop_countdown=%u zero_active=%u zero_weapon_active=%u "
+           "player=(%d,%d)\n",
+           (unsigned)selected_character,
+           (unsigned)MMX4_LIVE_CHARACTER_SWITCHING,
+           (unsigned)simulation_scheduler.tick_debt,
+           hitstop.pending_request ? 1u : 0u,
+           (unsigned)hitstop.countdown,
+           zero_saber_state.active ? 1u : 0u,
+           zero_saber_state.weapon_active ? 1u : 0u,
+           player_x_fp / PHYSICS_ONE, player_y_fp / PHYSICS_ONE);
+#endif
     uint32_t reported_b_event_overflow_count = 0;
 #if STAGE_LOADING_ENABLED
     int16_t previous_simulation_camera_x = st00_camera.world_x;
@@ -3417,6 +3458,13 @@ int main(void) {
                                                simulation_vblank_count);
         player_simulation_scheduler_capture_with_held_b(
             &simulation_scheduler, pressed, released, buttons.b);
+#if HITSTOP_RUNTIME_DIAGNOSTIC
+        uint32_t hitstop_diag_frame = hitstop_diag_outer_frame++;
+        uint32_t hitstop_diag_debt_before_consume =
+            simulation_scheduler.tick_debt;
+        bool hitstop_diag_frame_log =
+            hitstop_diag_frame < HITSTOP_RUNTIME_DIAGNOSTIC_FRAME_LIMIT;
+#endif
 #if STAGE_LOADING_ENABLED && STAGE_SUBSTAGE == 0 && \
     STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
         stage_enemy_framebuffer_diagnostic_freeze_scene(
@@ -3471,6 +3519,30 @@ int main(void) {
         int move_left = stick_left || dpad_left_held;
         int move_right = stick_right || dpad_right_held;
         int moving = move_left || move_right;
+#if HITSTOP_RUNTIME_DIAGNOSTIC
+        if (hitstop_diag_frame_log) {
+            debugf("hsdiag: frame frame=%u owed=%u debt_before_consume=%u "
+                   "selected=%u input=(left=%u right=%u moving=%u) "
+                   "held=(b=%u) pressed=(a=%u b=%u z=%u) "
+                   "released=(a=%u b=%u z=%u) player=(%d,%d) "
+                   "hitstop_pending=%u hitstop_countdown=%u "
+                   "zero_active=%u zero_weapon_active=%u\n",
+                   (unsigned)hitstop_diag_frame,
+                   (unsigned)simulation_ticks,
+                   (unsigned)hitstop_diag_debt_before_consume,
+                   (unsigned)selected_character,
+                   move_left ? 1u : 0u, move_right ? 1u : 0u,
+                   moving ? 1u : 0u, buttons.b ? 1u : 0u,
+                   pressed.a ? 1u : 0u, pressed.b ? 1u : 0u,
+                   pressed.z ? 1u : 0u, released.a ? 1u : 0u,
+                   released.b ? 1u : 0u, released.z ? 1u : 0u,
+                   player_x_fp / PHYSICS_ONE, player_y_fp / PHYSICS_ONE,
+                   hitstop.pending_request ? 1u : 0u,
+                   (unsigned)hitstop.countdown,
+                   zero_saber_state.active ? 1u : 0u,
+                   zero_saber_state.weapon_active ? 1u : 0u);
+        }
+#endif
         directional_input_t normal_x_directional_input = { 0 };
         if (selected_character == CHARACTER_NORMAL_X) {
             if (!normal_x_directional_input_initialized) {
@@ -3941,7 +4013,56 @@ int main(void) {
              * retains its first one-tick frame until the next tick. */
             rejection_feedback_effects_update(&rejection_effects);
 #endif
-            player_health_simulation_tick(&player_health);
+#if HITSTOP_RUNTIME_DIAGNOSTIC
+            uint8_t hitstop_diag_pending_before =
+                hitstop.pending_request ? 1u : 0u;
+            uint8_t hitstop_diag_countdown_before = hitstop.countdown;
+#endif
+            bool hitstop_frozen = hitstop_begin_tick(&hitstop);
+#if HITSTOP_RUNTIME_DIAGNOSTIC
+            bool hitstop_diag_tick_log =
+                hitstop_diag_tick_logs < HITSTOP_RUNTIME_DIAGNOSTIC_TICK_LIMIT;
+            if (hitstop_diag_tick_log) {
+                hitstop_diag_tick_logs++;
+                debugf("hsdiag: tick-gate frame=%u tick=%u/%u owed=%u "
+                       "gate=%s pending=%u->%u countdown=%u->%u "
+                       "scheduler_debt=%u player=(%d,%d) "
+                       "input=(left=%u right=%u moving=%u) "
+                       "zero_active=%u zero_weapon_active=%u\n",
+                       (unsigned)hitstop_diag_frame,
+                       (unsigned)simulation_tick,
+                       (unsigned)simulation_ticks,
+                       (unsigned)simulation_ticks,
+                       hitstop_frozen ? "frozen" : "gameplay",
+                       (unsigned)hitstop_diag_pending_before,
+                       hitstop.pending_request ? 1u : 0u,
+                       (unsigned)hitstop_diag_countdown_before,
+                       (unsigned)hitstop.countdown,
+                       (unsigned)simulation_scheduler.tick_debt,
+                       player_x_fp / PHYSICS_ONE, player_y_fp / PHYSICS_ONE,
+                       move_left ? 1u : 0u, move_right ? 1u : 0u,
+                       moving ? 1u : 0u,
+                       zero_saber_state.active ? 1u : 0u,
+                       zero_saber_state.weapon_active ? 1u : 0u);
+            }
+#endif
+            if (!hitstop_frozen) {
+#if HITSTOP_RUNTIME_DIAGNOSTIC
+                if (hitstop_diag_tick_log) {
+                    debugf("hsdiag: gameplay-enter frame=%u tick=%u/%u "
+                           "player=(%d,%d) selected=%u\n",
+                           (unsigned)hitstop_diag_frame,
+                           (unsigned)simulation_tick,
+                           (unsigned)simulation_ticks,
+                           player_x_fp / PHYSICS_ONE,
+                           player_y_fp / PHYSICS_ONE,
+                           (unsigned)selected_character);
+                }
+#endif
+                /* Input is still sampled and scheduler debt is still consumed
+                 * below.  No transient edge is replayed because the scheduler
+                 * assigns it to this owed tick and consume() retires it. */
+                player_health_simulation_tick(&player_health);
 #if G6_PLAYER_DAMAGE_DIAGNOSTICS
             g6_damage_log_runtime_state(
                 selected_character, &player_health,
@@ -4199,14 +4320,59 @@ int main(void) {
                         &enemy_attack);
                 }
 #endif
-                (void)stage_objects_apply_zero_saber_attack(
+                combat_contact_outcome_t core_contact =
+                    stage_objects_apply_zero_saber_attack_outcome(
                     &st00_objects, &st00_stage,
                     zero_combat_origin_x, zero_combat_origin_y,
                     facing_left != 0, weapon_animation_index, weapon_step,
                     slash_instance);
+                if (core_contact.hitstop_requested) {
+#if HITSTOP_RUNTIME_DIAGNOSTIC
+                    if (hitstop_diag_event_logs <
+                        HITSTOP_RUNTIME_DIAGNOSTIC_EVENT_LIMIT) {
+                        hitstop_diag_event_logs++;
+                        debugf("hsdiag: request frame=%u tick=%u/%u "
+                               "source=core weapon=0x%02X result=%u kind=%d "
+                               "position=(%d,%d) pending_before=%u "
+                               "countdown=%u\n",
+                               (unsigned)hitstop_diag_frame,
+                               (unsigned)simulation_tick,
+                               (unsigned)simulation_ticks,
+                               (unsigned)(0x18 + weapon_animation_index),
+                               (unsigned)core_contact.result,
+                               (int)core_contact.collision_kind,
+                               zero_combat_origin_x, zero_combat_origin_y,
+                               hitstop.pending_request ? 1u : 0u,
+                               (unsigned)hitstop.countdown);
+                    }
+#endif
+                    hitstop_request(&hitstop);
+                }
                 if (have_saber_attack) {
-                    (void)stage_enemy_static_pool_apply_attack(
+                    stage_enemy_static_attack_outcome_t enemy_contact =
+                        stage_enemy_static_pool_apply_attack_outcome(
                         &st00_train_soldiers, &combat_effects, &enemy_attack);
+                    if (enemy_contact.hitstop_requested) {
+#if HITSTOP_RUNTIME_DIAGNOSTIC
+                        if (hitstop_diag_event_logs <
+                            HITSTOP_RUNTIME_DIAGNOSTIC_EVENT_LIMIT) {
+                            hitstop_diag_event_logs++;
+                            debugf("hsdiag: request frame=%u tick=%u/%u "
+                                   "source=train weapon=0x%02X "
+                                   "accepted=%u position=(%d,%d) "
+                                   "pending_before=%u countdown=%u\n",
+                                   (unsigned)hitstop_diag_frame,
+                                   (unsigned)simulation_tick,
+                                   (unsigned)simulation_ticks,
+                                   (unsigned)enemy_attack.weapon_id,
+                                   (unsigned)enemy_contact.accepted_count,
+                                   enemy_attack.x, enemy_attack.y,
+                                   hitstop.pending_request ? 1u : 0u,
+                                   (unsigned)hitstop.countdown);
+                        }
+#endif
+                        hitstop_request(&hitstop);
+                    }
                 }
             }
             if (st00_collision_ready) {
@@ -4283,15 +4449,6 @@ int main(void) {
                 shoot_release_pending = 0;
                 pending_shot_charge_ticks = 0;
                 shoot_charge_ticks = 0;
-            }
-#endif
-#if STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
-            if (!stage_enemy_framebuffer_diagnostic_freeze_environment()) {
-#endif
-            stage_searchlight_simulation_tick(&st00_searchlight,
-                                              st00_camera.world_x,
-                                              st00_camera.world_y);
-#if STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
             }
 #endif
 #endif
@@ -4479,36 +4636,6 @@ int main(void) {
             current_simulation_camera_y = st00_camera.world_y;
             simulation_camera_substage = st00_camera.substage;
             camera_interpolation_valid = true;
-#if STAGE_SUBSTAGE == 0
-            if (st00_palette_animator_ready
-#if STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
-                && !stage_enemy_framebuffer_diagnostic_freeze_environment()
-#endif
-                ) {
-#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
-                stage_renderer_integrity_checkpoint(
-                    st00_renderer,
-                    STAGE_RENDERER_INTEGRITY_CHECK_PALETTE_BEFORE);
-#endif
-                stage_palette_animator_update(&st00_palette_animator);
-#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
-                stage_renderer_integrity_checkpoint(
-                    st00_renderer,
-                    STAGE_RENDERER_INTEGRITY_CHECK_PALETTE_AFTER);
-#endif
-#if GAMEPLAY_CLOCK_TRACE
-                for (uint32_t animator_index = 0;
-                     animator_index < STAGE_PALETTE_ANIMATOR_COUNT;
-                     animator_index++) {
-                    const stage_palette_animator_state_t *state =
-                        &st00_palette_animator.states[animator_index];
-                    gameplay_clock_trace_palette(
-                        simulation_tick, simulation_ticks, animator_index,
-                        state->frame, state->timer);
-                }
-#endif
-            }
-#endif
 #endif
 
             int tick_dash_animation =
@@ -4554,7 +4681,55 @@ int main(void) {
             } else {
                 normal_x_low_idle_cursor.active = false;
             }
+#if HITSTOP_RUNTIME_DIAGNOSTIC
+            if (hitstop_diag_tick_log) {
+                debugf("hsdiag: gameplay-complete frame=%u tick=%u/%u "
+                       "player=(%d,%d) selected=%u zero_active=%u "
+                       "zero_weapon_active=%u\n",
+                       (unsigned)hitstop_diag_frame,
+                       (unsigned)simulation_tick,
+                       (unsigned)simulation_ticks,
+                       player_x_fp / PHYSICS_ONE, player_y_fp / PHYSICS_ONE,
+                       (unsigned)selected_character,
+                       zero_saber_state.active ? 1u : 0u,
+                       zero_saber_state.weapon_active ? 1u : 0u);
+            }
+#endif
         }
+#if STAGE_LOADING_ENABLED
+#if STAGE_SUBSTAGE == 0
+        if (st00_palette_animator_ready) {
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+            stage_renderer_integrity_checkpoint(
+                st00_renderer, STAGE_RENDERER_INTEGRITY_CHECK_PALETTE_BEFORE);
+#endif
+            stage_palette_animator_update(&st00_palette_animator);
+#if STAGE_RENDERER_INTEGRITY_DIAGNOSTIC
+            stage_renderer_integrity_checkpoint(
+                st00_renderer, STAGE_RENDERER_INTEGRITY_CHECK_PALETTE_AFTER);
+#endif
+#if GAMEPLAY_CLOCK_TRACE
+            for (uint32_t animator_index = 0;
+                 animator_index < STAGE_PALETTE_ANIMATOR_COUNT;
+                 animator_index++) {
+                const stage_palette_animator_state_t *state =
+                    &st00_palette_animator.states[animator_index];
+                gameplay_clock_trace_palette(
+                    simulation_tick, simulation_ticks, animator_index,
+                    state->frame, state->timer);
+            }
+#endif
+        }
+        stage_searchlight_simulation_tick(&st00_searchlight,
+                                          st00_camera.world_x,
+                                          st00_camera.world_y);
+#endif
+#endif
+        }
+
+        /* Execute each owed tick above, then retire the complete batch once.
+         * Keeping consumption outside the per-tick loop prevents catch-up
+         * debt from being subtracted repeatedly. */
         if (simulation_ticks != 0) {
 #if NORMAL_X_DASH_INPUT_DIAGNOSTICS
             if (selected_character == CHARACTER_NORMAL_X &&
@@ -4574,6 +4749,28 @@ int main(void) {
             pending_zero_dpad_dash_requested = 0;
             pending_zero_dpad_dash_direction = 0;
         }
+#if HITSTOP_RUNTIME_DIAGNOSTIC
+        if (hitstop_diag_frame_log) {
+            debugf("hsdiag: simulation-complete frame=%u owed=%u consumed=%u "
+                   "debt=%u->%u serial=%u hitstop_pending=%u "
+                   "hitstop_countdown=%u gameplay_active=%u "
+                   "selected=%u player=(%d,%d) zero_active=%u "
+                   "zero_weapon_active=%u\n",
+                   (unsigned)hitstop_diag_frame,
+                   (unsigned)simulation_ticks,
+                   (unsigned)(simulation_ticks != 0 ? simulation_ticks : 0),
+                   (unsigned)hitstop_diag_debt_before_consume,
+                   (unsigned)simulation_scheduler.tick_debt,
+                   (unsigned)simulation_scheduler.simulation_tick_serial,
+                   hitstop.pending_request ? 1u : 0u,
+                   (unsigned)hitstop.countdown,
+                   hitstop_is_active(&hitstop) ? 0u : 1u,
+                   (unsigned)selected_character,
+                   player_x_fp / PHYSICS_ONE, player_y_fp / PHYSICS_ONE,
+                   zero_saber_state.active ? 1u : 0u,
+                   zero_saber_state.weapon_active ? 1u : 0u);
+        }
+#endif
 
 #if STAGE_LOADING_ENABLED
 #if STAGE_SUBSTAGE == 0 && STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
@@ -4756,11 +4953,13 @@ int main(void) {
         }
         if (st00_collision_ready &&
             !stage_enemy_framebuffer_diagnostic_freeze_environment() &&
-            !player_death_sequence_is_active(&player_death_sequence)) {
+            !player_death_sequence_is_active(&player_death_sequence) &&
+            !hitstop_is_active(&hitstop)) {
 #else
         combat_effects_update(&combat_effects);
         if (st00_collision_ready &&
-            !player_death_sequence_is_active(&player_death_sequence)) {
+            !player_death_sequence_is_active(&player_death_sequence) &&
+            !hitstop_is_active(&hitstop)) {
 #endif
             stage_objects_update(&st00_objects, &st00_stage);
 #if GAMEPLAY_CLOCK_TRACE
@@ -4822,6 +5021,7 @@ int main(void) {
                     (void)spawned;
 #endif
                 }
+
             }
 #if GAMEPLAY_CLOCK_TRACE
             uint32_t active_effect_count = 0;

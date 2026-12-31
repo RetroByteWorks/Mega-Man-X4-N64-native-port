@@ -35,6 +35,12 @@ typedef struct {
      * back to combat_attack_t.damage for simple synthetic/future targets. */
     const uint8_t *damage_by_weapon;
     uint8_t damage_table_count;
+    /* Optional PS1 collision-kind bytes, indexed by the same weapon ID as the
+     * damage table.  The original tables use signed bytes: -1 is an immune
+     * contact that still participates in hitstop classification, 2 is an
+     * explicit rejection, and 0 is ordinary damage processing. */
+    const int8_t *collision_kind_by_weapon;
+    uint8_t collision_kind_table_count;
     uint32_t last_hit_token;
     bool has_last_hit_token;
 } combat_hurtbox_t;
@@ -46,6 +52,12 @@ typedef enum {
     COMBAT_HIT_DESTROYED = 3,
     COMBAT_HIT_IMMUNE = 4,
 } combat_hit_result_t;
+
+typedef struct {
+    combat_hit_result_t result;
+    int8_t collision_kind;
+    bool hitstop_requested;
+} combat_contact_outcome_t;
 
 combat_box_t combat_world_box(int origin_x, int origin_y,
                               combat_box_t local_box, bool facing_left);
@@ -67,7 +79,11 @@ int combat_target_damage(const combat_hurtbox_t *target,
                          const combat_attack_t *attack);
 combat_hit_result_t combat_apply_target_hit(combat_hurtbox_t *target,
                                             const combat_attack_t *attack);
-combat_hit_result_t combat_apply_target_contact(
+combat_contact_outcome_t combat_apply_target_hit_outcome(
     combat_hurtbox_t *target, const combat_attack_t *attack);
+combat_contact_outcome_t combat_apply_target_contact(
+    combat_hurtbox_t *target, const combat_attack_t *attack);
+
+bool combat_weapon_hitstop_eligible(uint8_t weapon_id);
 
 #endif

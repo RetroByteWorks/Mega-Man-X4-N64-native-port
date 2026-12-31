@@ -92,6 +92,12 @@ void stage_objects_simulation_tick(stage_objects_t *objects);
 
 void stage_objects_update(stage_objects_t *objects, stage_asset_t *stage);
 
+/* Return the contact classification and hitstop request from the first fixed
+ * combat boundary.  The bool wrapper below remains for projectile callers. */
+combat_contact_outcome_t stage_objects_apply_attack_outcome(
+    stage_objects_t *objects, stage_asset_t *stage,
+    const combat_attack_t *attack);
+
 /* Return true when an accepted projectile hit consumes the projectile. */
 bool stage_objects_apply_attack(stage_objects_t *objects,
                                 stage_asset_t *stage,
@@ -148,6 +154,11 @@ bool stage_zero_saber_build_combat_attack(
  * slash_instance and increments it only when a new saber object/slash starts;
  * the event value remains the PS1 per-window repeat-hit key. */
 bool stage_objects_apply_zero_saber_attack(
+    stage_objects_t *objects, stage_asset_t *stage,
+    int player_x, int player_y, bool facing_left,
+    int animation_index, int weapon_step, uint32_t slash_instance);
+
+combat_contact_outcome_t stage_objects_apply_zero_saber_attack_outcome(
     stage_objects_t *objects, stage_asset_t *stage,
     int player_x, int player_y, bool facing_left,
     int animation_index, int weapon_step, uint32_t slash_instance);

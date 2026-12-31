@@ -145,6 +145,11 @@ typedef struct {
     bool loaded;
 } stage_enemy_static_pool_t;
 
+typedef struct {
+    size_t accepted_count;
+    bool hitstop_requested;
+} stage_enemy_static_attack_outcome_t;
+
 void stage_enemy_static_init(stage_enemy_static_t *enemy);
 bool stage_enemy_static_load(stage_enemy_static_t *enemy);
 void stage_enemy_static_simulation_tick(stage_enemy_static_t *enemy);
@@ -209,6 +214,9 @@ size_t stage_enemy_static_pool_submit(const stage_enemy_static_pool_t *pool,
                                       int camera_world_x,
                                       int camera_world_y);
 size_t stage_enemy_static_pool_apply_attack(
+    stage_enemy_static_pool_t *pool, combat_effect_system_t *effects,
+    const combat_attack_t *attack);
+stage_enemy_static_attack_outcome_t stage_enemy_static_pool_apply_attack_outcome(
     stage_enemy_static_pool_t *pool, combat_effect_system_t *effects,
     const combat_attack_t *attack);
 bool stage_enemy_static_pool_contact_attack_at(

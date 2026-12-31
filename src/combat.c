@@ -115,34 +115,77 @@ int combat_target_damage(const combat_hurtbox_t *target,
 combat_hit_result_t combat_apply_target_hit(combat_hurtbox_t *target,
                                             const combat_attack_t *attack)
 {
-    return combat_apply_hit(target, attack, combat_target_damage(target,
-                                                                  attack));
+    return combat_apply_target_hit_outcome(target, attack).result;
 }
 
-combat_hit_result_t combat_apply_target_contact(
+bool combat_weapon_hitstop_eligible(uint8_t weapon_id)
+{
+    /* Phase 5E currently implements only the three Zero saber IDs that the
+     * PS1 hitstop switch classifies in this port. */
+    return weapon_id >= 0x1A && weapon_id <= 0x1C;
+}
+
+static int8_t combat_collision_kind(const combat_hurtbox_t *target,
+                                    const combat_attack_t *attack)
+{
+    if (target && attack && target->collision_kind_by_weapon &&
+        attack->weapon_id < target->collision_kind_table_count) {
+        return target->collision_kind_by_weapon[attack->weapon_id];
+    }
+    return 0;
+}
+
+combat_contact_outcome_t combat_apply_target_hit_outcome(
     combat_hurtbox_t *target, const combat_attack_t *attack)
 {
-    int damage;
+    combat_contact_outcome_t outcome = {
+        .result = COMBAT_HIT_NONE,
+        .collision_kind = 0,
+        .hitstop_requested = false,
+    };
 
     if (!target || !attack || !combat_attack_intersects(attack, target)) {
-        return COMBAT_HIT_NONE;
+        return outcome;
     }
-    if (target->has_last_hit_token && target->last_hit_token == attack->token) {
-        return COMBAT_HIT_REJECTED;
+    outcome.collision_kind = combat_collision_kind(target, attack);
+    if (target->has_last_hit_token &&
+        target->last_hit_token == attack->token) {
+        outcome.result = COMBAT_HIT_REJECTED;
+        return outcome;
     }
     target->last_hit_token = attack->token;
     target->has_last_hit_token = true;
-    if (target->hp <= 0) {
-        return COMBAT_HIT_REJECTED;
+    if (outcome.collision_kind == 2) {
+        outcome.result = COMBAT_HIT_REJECTED;
+        return outcome;
     }
-    damage = combat_target_damage(target, attack);
-    if (damage <= 0) {
-        return COMBAT_HIT_IMMUNE;
+    outcome.hitstop_requested = outcome.collision_kind == -1 &&
+        combat_weapon_hitstop_eligible(attack->weapon_id);
+    if (target->hp <= 0) {
+        outcome.result = COMBAT_HIT_REJECTED;
+        outcome.hitstop_requested = false;
+        return outcome;
+    }
+    int damage = combat_target_damage(target, attack);
+    if (damage <= 0 || outcome.collision_kind == -1) {
+        outcome.result = COMBAT_HIT_IMMUNE;
+        return outcome;
     }
     target->hp -= damage;
     if (target->hp <= 0) {
         target->hp = 0;
-        return COMBAT_HIT_DESTROYED;
+        outcome.result = COMBAT_HIT_DESTROYED;
+    } else {
+        outcome.result = COMBAT_HIT_ACCEPTED;
     }
-    return COMBAT_HIT_ACCEPTED;
+    if (combat_weapon_hitstop_eligible(attack->weapon_id)) {
+        outcome.hitstop_requested = true;
+    }
+    return outcome;
+}
+
+combat_contact_outcome_t combat_apply_target_contact(
+    combat_hurtbox_t *target, const combat_attack_t *attack)
+{
+    return combat_apply_target_hit_outcome(target, attack);
 }

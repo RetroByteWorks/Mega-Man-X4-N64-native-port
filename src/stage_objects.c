@@ -185,17 +185,23 @@ static void core_destroy(stage_objects_t *objects, stage_asset_t *stage,
     objects->terrain_revision++;
 }
 
-bool stage_objects_apply_attack(stage_objects_t *objects,
-                                stage_asset_t *stage,
-                                const combat_attack_t *attack)
+combat_contact_outcome_t stage_objects_apply_attack_outcome(
+    stage_objects_t *objects, stage_asset_t *stage,
+    const combat_attack_t *attack)
 {
+    combat_contact_outcome_t aggregate = {
+        .result = COMBAT_HIT_NONE,
+        .collision_kind = 0,
+        .hitstop_requested = false,
+    };
+
     if (!objects || !attack) {
-        return false;
+        return aggregate;
     }
     for (int index = 0; index < ST00_DESTRUCTIBLE_CORE_COUNT; index++) {
         stage_destructible_core_t *core = &objects->cores[index];
         int damage;
-        combat_hit_result_t result;
+        combat_contact_outcome_t outcome;
 #if ZERO_SABER_RUNTIME_DIAGNOSTIC
         int diagnostic_hp_before = core->hurtbox.hp;
         uint32_t last_hit_token_before = core->hurtbox.last_hit_token;
@@ -220,20 +226,26 @@ bool stage_objects_apply_attack(stage_objects_t *objects,
 #if GAMEPLAY_CLOCK_TRACE
         int state_before = core->state;
 #endif
-        result = combat_apply_target_contact(&core->hurtbox, attack);
+        outcome = combat_apply_target_contact(&core->hurtbox, attack);
+        bool prior_hitstop_request = aggregate.hitstop_requested;
+        aggregate = outcome;
+        aggregate.hitstop_requested = prior_hitstop_request ||
+                                      outcome.hitstop_requested;
 #if ZERO_SABER_RUNTIME_DIAGNOSTIC
         zero_saber_runtime_diagnostic_target(
-            "core", (uint32_t)index, attack, &core->hurtbox, damage, result,
+            "core", (uint32_t)index, attack, &core->hurtbox, damage,
+            outcome.result,
             diagnostic_hp_before, core->hurtbox.hp, had_last_hit_token,
             last_hit_token_before);
 #endif
-        if (result == COMBAT_HIT_IMMUNE &&
-            attack->weapon_id >= 0x18 && attack->weapon_id <= 0x1B) {
+        if (outcome.result == COMBAT_HIT_IMMUNE &&
+            outcome.collision_kind == -1) {
             stage_objects_push_rejection_event(objects, attack, core);
             continue;
         }
-        if (result == COMBAT_HIT_NONE || result == COMBAT_HIT_REJECTED ||
-            result == COMBAT_HIT_IMMUNE) {
+        if (outcome.result == COMBAT_HIT_NONE ||
+            outcome.result == COMBAT_HIT_REJECTED ||
+            outcome.result == COMBAT_HIT_IMMUNE) {
             continue;
         }
         /* The PS1 routine writes the flash palette on the impact frame and
@@ -249,20 +261,30 @@ bool stage_objects_apply_attack(stage_objects_t *objects,
          * accumulated health once per update, rather than writing once per
          * accepted attack. */
         core->palette_write_pending = true;
-        if (result == COMBAT_HIT_DESTROYED) {
+        if (outcome.result == COMBAT_HIT_DESTROYED) {
             core_destroy(objects, stage, core);
         }
 #if GAMEPLAY_CLOCK_TRACE
         gameplay_clock_trace_core_attack(
-            (uint32_t)index, attack->token, damage, result, hp_before,
+            (uint32_t)index, attack->token, damage, outcome.result, hp_before,
             core->hurtbox.hp, state_before, core->state,
             core->destruction_timer);
 #endif
         if (attack->consumes_on_hit) {
-            return true;
+            return aggregate;
         }
     }
-    return false;
+    return aggregate;
+}
+
+bool stage_objects_apply_attack(stage_objects_t *objects,
+                                stage_asset_t *stage,
+                                const combat_attack_t *attack)
+{
+    combat_contact_outcome_t outcome = stage_objects_apply_attack_outcome(
+        objects, stage, attack);
+    return outcome.result == COMBAT_HIT_ACCEPTED ||
+           outcome.result == COMBAT_HIT_DESTROYED;
 }
 
 void stage_objects_simulation_tick(stage_objects_t *objects)
@@ -522,12 +544,26 @@ bool stage_objects_apply_zero_saber_attack(
     int player_x, int player_y, bool facing_left,
     int animation_index, int weapon_step, uint32_t slash_instance)
 {
-    combat_attack_t attack;
+    combat_contact_outcome_t outcome =
+        stage_objects_apply_zero_saber_attack_outcome(
+            objects, stage, player_x, player_y, facing_left, animation_index,
+            weapon_step, slash_instance);
+    return outcome.result == COMBAT_HIT_ACCEPTED ||
+           outcome.result == COMBAT_HIT_DESTROYED;
+}
 
+combat_contact_outcome_t stage_objects_apply_zero_saber_attack_outcome(
+    stage_objects_t *objects, stage_asset_t *stage,
+    int player_x, int player_y, bool facing_left,
+    int animation_index, int weapon_step, uint32_t slash_instance)
+{
+    combat_attack_t attack;
     if (!stage_zero_saber_build_combat_attack(
             player_x, player_y, facing_left, animation_index, weapon_step,
             slash_instance, &attack)) {
-        return false;
+        return (combat_contact_outcome_t){
+            .result = COMBAT_HIT_NONE,
+        };
     }
-    return stage_objects_apply_attack(objects, stage, &attack);
+    return stage_objects_apply_attack_outcome(objects, stage, &attack);
 }
