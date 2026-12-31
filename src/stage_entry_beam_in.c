@@ -151,7 +151,9 @@ void stage_entry_beam_in_fixed_tick(
         beam->ground_top_fp = ground_top_fp;
     }
     int previous_top = *player_top_fp;
-    *player_top_fp += 8 * 256;
+    if (beam->phase == 1) {
+        *player_top_fp += 8 * 256;
+    }
     beam->player_top_fp = *player_top_fp;
 
     const beam_animation_step_t *step = current_step(beam);
@@ -238,14 +240,27 @@ bool stage_entry_beam_in_bounds(uint8_t character, uint8_t frame,
         else if (frame == 57 || frame == 58 || frame == 59 ||
                  frame == 60 || frame == 247) { x0 = -30; y0 = -38; x1 = 34; y1 = 26; }
         else return false;
-    } else if (frame >= 126 && frame <= 137) {
-        x0 = -8; y0 = -8; x1 = 8; y1 = 8;
+    } else if (frame == 126) {
+        x0 = -8; y0 = -56; x1 = 8; y1 = 24;
+    } else if (frame == 127) {
+        x0 = -16; y0 = -40; x1 = 16; y1 = 24;
+    } else if (frame == 128) {
+        x0 = -34; y0 = -9; x1 = 30; y1 = 23;
+    } else if (frame == 129 || frame == 130 || frame == 131 ||
+               frame == 132 || frame == 134) {
+        x0 = -34; y0 = -25; x1 = 30; y1 = 39;
+    } else if (frame == 133) {
+        x0 = -26; y0 = -17; x1 = 22; y1 = 31;
+    } else if (frame == 135 || frame == 136) {
+        x0 = -18; y0 = -25; x1 = 30; y1 = 23;
+    } else if (frame == 137) {
+        x0 = -19; y0 = -25; x1 = 29; y1 = 23;
     } else if (frame == 138 || frame == 139) {
-        x0 = -20; y0 = -33; x1 = 20; y1 = 23;
+        x0 = -12; y0 = -33; x1 = 20; y1 = 31;
     } else if (frame == 140) {
-        x0 = -8; y0 = -8; x1 = 8; y1 = 8;
+        x0 = -32; y0 = -24; x1 = 36; y1 = 24;
     } else if (frame == 141) {
-        x0 = -19; y0 = -21; x1 = 29; y1 = 23;
+        x0 = -34; y0 = -25; x1 = 35; y1 = 23;
     } else if (frame == 142) {
         x0 = -19; y0 = -25; x1 = 29; y1 = 23;
     } else return false;
@@ -254,4 +269,10 @@ bool stage_entry_beam_in_bounds(uint8_t character, uint8_t frame,
     if (width) *width = x1 - x0;
     if (height) *height = y1 - y0;
     return true;
+}
+
+int stage_entry_beam_in_draw_y(int player_y, int player_height,
+                               int collision_bottom_offset, int min_y)
+{
+    return player_y + player_height - collision_bottom_offset + min_y;
 }

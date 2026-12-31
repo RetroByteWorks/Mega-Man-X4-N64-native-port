@@ -58,4 +58,9 @@ bool stage_entry_beam_in_bounds(uint8_t character, uint8_t frame,
                                 int *min_x, int *min_y,
                                 int *width, int *height);
 
+/* Convert a PS1 descriptor-relative vertical offset from the N64 player
+ * rectangle bottom to the original player-object origin. */
+int stage_entry_beam_in_draw_y(int player_y, int player_height,
+                               int collision_bottom_offset, int min_y);
+
 #endif

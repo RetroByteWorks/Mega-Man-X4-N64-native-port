@@ -2138,23 +2138,33 @@ static bool stage_entry_ground_probe(int previous_player_top,
                                      void *context)
 {
     stage_entry_ground_probe_context_t *probe = context;
-    int surface_y;
+    int previous_player_top_px = previous_player_top / PHYSICS_ONE;
+    int player_top_px = player_top / PHYSICS_ONE;
+    int surface_y = -1;
     uint8_t attribute;
+    bool contact = false;
     if (probe) {
         probe->last_probe_hit = false;
     }
-    if (!probe || !probe->stage || !probe->bounds || !surface_top ||
-        !stage_collision_find_ground(
-            probe->stage, probe->player_left, previous_player_top,
-            player_top, probe->player_width, probe->player_height,
-            probe->bounds, true, &surface_y, &attribute)) {
-        return false;
+    if (probe && probe->stage && probe->bounds && surface_top) {
+        /* stage_collision_find_ground() consumes pixel-space top coordinates;
+         * the beam owns the player position in 8.8 fixed point.  Keep the
+         * existing signed C conversion convention used by the gameplay path,
+         * including truncation toward zero for negative coordinates. */
+        contact = stage_collision_find_ground(
+            probe->stage, probe->player_left, previous_player_top_px,
+            player_top_px, probe->player_width, probe->player_height,
+            probe->bounds, true, &surface_y, &attribute);
     }
-    *surface_top = (surface_y + STAGE_COLLISION_VISUAL_FOOT_OFFSET -
-                    probe->player_height) * 256;
-    probe->last_probe_hit = true;
-    probe->last_surface_top_fp = *surface_top;
-    return true;
+    if (contact) {
+        /* The collision routine returns a pixel-space surface.  Preserve the
+         * established fixed-point conversion at this boundary. */
+        *surface_top = (surface_y + STAGE_COLLISION_VISUAL_FOOT_OFFSET -
+                        probe->player_height) * 256;
+        probe->last_probe_hit = true;
+        probe->last_surface_top_fp = *surface_top;
+    }
+    return contact;
 }
 
 static sprite_t *stage_ready_blue_sprites[4];
@@ -2213,7 +2223,8 @@ static void stage_entry_beam_draw(const stage_entry_beam_in_t *beam,
                                   render_queue_t *queue, int character,
                                   int player_x, int player_y,
                                   int player_width, int player_height,
-                                  int facing_left)
+                                  int facing_left,
+                                  const stage_collision_bounds_t *collision_bounds)
 {
     uint8_t frame = stage_entry_beam_in_frame(beam);
     int min_x, min_y, width, height;
@@ -2224,6 +2235,12 @@ static void stage_entry_beam_draw(const stage_entry_beam_in_t *beam,
                                                &width, &height)) {
         return;
     }
+    int collision_bottom_offset = collision_bounds
+        ? collision_bounds->y_offset + collision_bounds->half_height
+        : 0;
+    int origin_x = player_x + player_width / 2;
+    int origin_y = stage_entry_beam_in_draw_y(
+        player_y, player_height, collision_bottom_offset, 0);
 #if STAGE_READY_RUNTIME_DIAGNOSTIC
     static uint8_t stage_ready_diag_beam_frames_logged[256];
     if (!stage_ready_diag_beam_frames_logged[frame]) {
@@ -2237,14 +2254,11 @@ static void stage_entry_beam_draw(const stage_entry_beam_in_t *beam,
                "draw=(%d,%d) flip=%u upload=render_queue\n",
                (unsigned)stage_ready_diag_outer_frame, (unsigned)frame,
                min_x, min_y, width, height,
-               player_x + player_width / 2 + min_x,
-               player_y + player_height + min_y,
+               origin_x + min_x, origin_y + min_y,
                facing_left ? 1u : 0u);
     }
 #endif
     SpriteRect rect = { 0, 0, width, height };
-    int origin_x = player_x + player_width / 2;
-    int origin_y = player_y + player_height;
     queue_player_sprite_crop(queue, sprite, &rect, 0,
                              origin_x + min_x, origin_y + min_y,
                              facing_left != 0);
@@ -6568,7 +6582,8 @@ int main(void) {
         if (stage_entry_beam_in_draw_active(&stage_entry_beam)) {
             stage_entry_beam_draw(
                 &stage_entry_beam, &player_render_queue, selected_character,
-                player_x, player_y, player_width, player_height, facing_left);
+                player_x, player_y, player_width, player_height, facing_left,
+                &collision_bounds);
 #if STAGE_READY_RUNTIME_DIAGNOSTIC
             stage_ready_diag_render_boundary(
                 "after_beam_queue", &stage_entry, &stage_ready,
