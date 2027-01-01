@@ -23,6 +23,7 @@
 #include "death_retry_lifecycle.h"
 #include "gameplay_clock_trace.h"
 #include "stage_objects.h"
+#include "health_pickups.h"
 #include "stage_enemy_static.h"
 #if STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
 #include "stage_enemy_framebuffer_diagnostic.h"
@@ -59,6 +60,20 @@
 
 #ifndef STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
 #define STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC 0
+#endif
+
+/* The PS1 refill sound implementation remains loaded and callable, but its
+ * source mapping is not yet verified for the N64 audio path.  Keep playback
+ * muted until that audit is complete. */
+#ifndef HEALTH_PICKUP_REFILL_SOUND_ENABLED
+#define HEALTH_PICKUP_REFILL_SOUND_ENABLED 0
+#endif
+
+/* Set to 1 only for temporary ISViewer pickup collision tracing.  The
+ * diagnostic observes the production collection call and never changes its
+ * collision, lifecycle, or healing decisions. */
+#ifndef HEALTH_PICKUP_RUNTIME_DIAGNOSTICS
+#define HEALTH_PICKUP_RUNTIME_DIAGNOSTICS 0
 #endif
 
 #ifndef STAGE_READY_PRESENTATION_ENABLED
@@ -276,6 +291,264 @@ static bool stage_apply_train_soldier_contact_damage(
 #endif
     }
     return false;
+}
+
+#if HEALTH_PICKUPS_ENABLED
+#if HEALTH_PICKUP_RUNTIME_DIAGNOSTICS
+static uint32_t health_pickup_diag_tick;
+
+static int health_pickup_diag_abs(int value)
+{
+    return value < 0 ? -value : value;
+}
+
+static uint32_t health_pickup_diag_active_mask(
+    const health_pickup_pool_t *pool)
+{
+    uint32_t mask = 0;
+    for (size_t i = 0; pool && i < HEALTH_PICKUP_POOL_CAPACITY; i++) {
+        if (pool->items[i].active) {
+            mask |= 1u << i;
+        }
+    }
+    return mask;
+}
+
+static const char *health_pickup_diag_phase(
+    const stage_entry_controller_t *stage_entry)
+{
+    switch (stage_entry_controller_phase(stage_entry)) {
+    case STAGE_ENTRY_READY:
+        return "ready";
+    case STAGE_ENTRY_READY_COMPLETE:
+        return "ready_complete";
+    case STAGE_ENTRY_BEAM_IN:
+        return "beam_in";
+    case STAGE_ENTRY_LANDING:
+        return "landing";
+    case STAGE_ENTRY_ACTIVE:
+        return "active";
+    case STAGE_ENTRY_INACTIVE:
+    default:
+        return "inactive";
+    }
+}
+
+static void health_pickup_diag_log_probe(
+    const health_pickup_pool_t *pool, uint8_t character_id,
+    int player_x, int player_y, int32_t player_x_fp, int32_t player_y_fp,
+    int player_width, int player_height,
+    int camera_world_x, int camera_world_y,
+    bool player_collision_eligible,
+    const stage_entry_controller_t *stage_entry,
+    const player_health_state_t *health,
+    bool collection_result, bool collection_call_reached,
+    uint8_t hp_before, uint32_t active_before, bool refill_before)
+{
+    combat_box_t diagnostic_player_box;
+    int anchor_x;
+    int anchor_y;
+    bool player_box_valid = player_health_world_pickup_box(
+        character_id, player_x, player_y, player_width, player_height, true,
+        &diagnostic_player_box);
+    bool any_nearby = false;
+    bool any_overlap = false;
+    uint32_t active_after = 0;
+
+    player_health_combat_origin_offset(character_id, &anchor_x, &anchor_y);
+
+    for (size_t i = 0; pool && i < HEALTH_PICKUP_POOL_CAPACITY; i++) {
+        const health_pickup_t *item = &pool->items[i];
+        combat_box_t item_box;
+        int item_x;
+        int item_y;
+        if (!item->active || !health_pickup_world_box(item, &item_box)) {
+            continue;
+        }
+        item_x = item->x_fp / 256;
+        item_y = item->y_fp / 256;
+        if (health_pickup_diag_abs(item_x - player_x) > 160 ||
+            health_pickup_diag_abs(item_y - player_y) > 128) {
+            continue;
+        }
+        any_nearby = true;
+        if (player_box_valid && combat_boxes_overlap(
+                diagnostic_player_box, item_box)) {
+            any_overlap = true;
+        }
+    }
+    if (!any_nearby) {
+        return;
+    }
+    for (size_t i = 0; pool && i < HEALTH_PICKUP_POOL_CAPACITY; i++) {
+        if (pool->items[i].active) {
+            active_after |= 1u << i;
+        }
+    }
+    bool should_log = (health_pickup_diag_tick % 15u) == 0u ||
+                      collection_result || active_before != active_after;
+    for (size_t i = 0; pool && i < HEALTH_PICKUP_POOL_CAPACITY; i++) {
+        const health_pickup_t *item = &pool->items[i];
+        combat_box_t item_box;
+        int item_x;
+        int item_y;
+        bool overlap;
+        if (!item->active || !health_pickup_world_box(item, &item_box)) {
+            continue;
+        }
+        item_x = item->x_fp / 256;
+        item_y = item->y_fp / 256;
+        if (health_pickup_diag_abs(item_x - player_x) > 160 ||
+            health_pickup_diag_abs(item_y - player_y) > 128) {
+            continue;
+        }
+        overlap = player_box_valid && combat_boxes_overlap(
+            diagnostic_player_box, item_box);
+        if (should_log) {
+            debugf("health-pickup-diag: player=(%d,%d) fp=(%ld,%ld) "
+                   "camera=(%d,%d) screen=(%d,%d) character=%u "
+                   "anchor=(%d,%d) "
+                   "eligible=%u entry=%s phase=%u player_box_valid=%u "
+                   "player_aabb=(%d,%d,%u,%u) hp=%u/%u refill=%u "
+                   "call_reached=%u pickup_index=%u world=(%d,%d) "
+                   "fp=(%ld,%ld) subtype=%u source=%u active=%u "
+                   "pickup_aabb=(%d,%d,%u,%u) overlap=%u\n",
+                   player_x, player_y, (long)player_x_fp, (long)player_y_fp,
+                   camera_world_x, camera_world_y,
+                   player_x - camera_world_x, player_y - camera_world_y,
+                   (unsigned)character_id,
+                   anchor_x, anchor_y,
+                   player_collision_eligible ? 1u : 0u,
+                   health_pickup_diag_phase(stage_entry),
+                   (unsigned)stage_entry_controller_phase(stage_entry),
+                   player_box_valid ? 1u : 0u,
+                   (int)diagnostic_player_box.x, (int)diagnostic_player_box.y,
+                   (unsigned)diagnostic_player_box.width,
+                   (unsigned)diagnostic_player_box.height,
+                   health ? (unsigned)player_health_current(health) : 0u,
+                   health ? (unsigned)player_health_max(health) : 0u,
+                   refill_before ? 1u : 0u,
+                   collection_call_reached ? 1u : 0u,
+                   (unsigned)i, item_x, item_y, (long)item->x_fp,
+                   (long)item->y_fp, (unsigned)item->subtype,
+                   (unsigned)item->source, item->active ? 1u : 0u,
+                   (int)item_box.x, (int)item_box.y,
+                   (unsigned)item_box.width, (unsigned)item_box.height,
+                   overlap ? 1u : 0u);
+        }
+    }
+    if (should_log || collection_result || active_before != active_after) {
+        const char *reason = "production_rejection";
+        if (!player_collision_eligible) {
+            reason = "player_collision_ineligible";
+        } else if (refill_before) {
+            reason = "refill_active";
+        } else if (!health || player_health_current(health) == 0) {
+            reason = "player_hp_zero";
+        } else if (!any_overlap) {
+            reason = "no_strict_overlap";
+        } else if (health && player_health_current(health) >=
+                   player_health_max(health)) {
+            reason = "full_health_consumed";
+        }
+        debugf("health-pickup-diag: collection result=%u reason=%s "
+               "hp_before=%u hp_after=%u active_before=0x%08lX "
+               "active_after=0x%08lX refill_before=%u refill_after=%u\n",
+               collection_result ? 1u : 0u, reason, (unsigned)hp_before,
+               health ? (unsigned)player_health_current(health) : 0u,
+               (unsigned long)active_before, (unsigned long)active_after,
+               refill_before ? 1u : 0u,
+               pool && health_pickup_pool_refill_active(pool) ? 1u : 0u);
+    }
+}
+#endif
+
+static bool stage_try_collect_health_pickup(
+    health_pickup_pool_t *pool, uint8_t selected_character,
+    int player_x, int player_y, bool facing_left,
+    int player_width, int player_height,
+    bool player_collision_eligible,
+    int32_t player_x_fp, int32_t player_y_fp,
+    int camera_world_x, int camera_world_y,
+    const stage_entry_controller_t *stage_entry,
+    player_health_state_t *health)
+{
+    combat_box_t player_box;
+    bool result;
+    uint8_t character_id = player_health_character_for_selection(
+        selected_character);
+
+    (void)facing_left;
+#if HEALTH_PICKUP_RUNTIME_DIAGNOSTICS
+    health_pickup_diag_tick++;
+#else
+    (void)player_x_fp;
+    (void)player_y_fp;
+    (void)camera_world_x;
+    (void)camera_world_y;
+    (void)stage_entry;
+#endif
+    if (!player_health_world_pickup_box(
+            character_id, player_x, player_y,
+            player_width, player_height,
+            player_collision_eligible, &player_box)) {
+#if HEALTH_PICKUP_RUNTIME_DIAGNOSTICS
+        health_pickup_diag_log_probe(
+            pool, character_id, player_x, player_y, player_x_fp, player_y_fp,
+            player_width, player_height,
+            camera_world_x, camera_world_y, player_collision_eligible,
+            stage_entry, health, false, false,
+            health ? player_health_current(health) : 0u,
+            health_pickup_diag_active_mask(pool),
+            health_pickup_pool_refill_active(pool));
+#endif
+        return false;
+    }
+    {
+#if HEALTH_PICKUP_RUNTIME_DIAGNOSTICS
+        uint32_t active_before = 0;
+        uint8_t hp_before = health ? player_health_current(health) : 0u;
+        bool refill_before = health_pickup_pool_refill_active(pool);
+        for (size_t i = 0; pool && i < HEALTH_PICKUP_POOL_CAPACITY; i++) {
+            if (pool->items[i].active) {
+                active_before |= 1u << i;
+            }
+        }
+#endif
+        result = health_pickup_pool_try_collect(pool, health, player_box);
+#if HEALTH_PICKUP_RUNTIME_DIAGNOSTICS
+        health_pickup_diag_log_probe(
+            pool, character_id, player_x, player_y, player_x_fp, player_y_fp,
+            player_width, player_height,
+            camera_world_x, camera_world_y, player_collision_eligible,
+            stage_entry, health, result, true, hp_before, active_before,
+            refill_before);
+#endif
+    }
+    return result;
+}
+#endif
+
+static void stage_spawn_train_soldier_drop(
+    health_pickup_pool_t *pool,
+    stage_enemy_static_attack_outcome_t outcome)
+{
+#if HEALTH_PICKUPS_ENABLED
+    if (!pool || !outcome.destroyed) {
+        return;
+    }
+    for (size_t i = 0; i < outcome.destroyed_count; i++) {
+        (void)health_pickup_spawn_enemy_drop(
+            pool, STAGE_TRAIN_SOLDIER_OBJECT_ID,
+            HEALTH_PICKUP_TRAIN_SOLDIER_DROP_TABLE,
+            health_pickup_pool_next_drop_roll(pool),
+            outcome.destroyed_world_x[i] * PHYSICS_ONE,
+            outcome.destroyed_world_y[i] * PHYSICS_ONE);
+    }
+#else
+    (void)pool;
+    (void)outcome;
+#endif
 }
 
 #if STAGE_LOADING_ENABLED && STAGE_SUBSTAGE == 0
@@ -3126,6 +3399,7 @@ int main(void) {
     stage_camera_init(&st00_camera, STAGE_SUBSTAGE);
     stage_asset_t st00_stage;
     stage_objects_t st00_objects;
+    health_pickup_pool_t st00_health_pickups;
 #if STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
     stage_enemy_static_t st00_train_soldier;
 #else
@@ -3155,6 +3429,14 @@ int main(void) {
     bool st00_renderer_ready = false;
     bool st00_collision_ready = false;
     stage_objects_init(&st00_objects, 0);
+    health_pickup_pool_init(&st00_health_pickups);
+#if HEALTH_PICKUPS_ENABLED
+    (void)health_pickup_pool_activate_stage_records(
+        &st00_health_pickups, STAGE_SUBSTAGE);
+#endif
+    if (!health_pickup_pool_load_assets(&st00_health_pickups)) {
+        debugf("health pickups: runtime assets unavailable; pool remains empty\n");
+    }
 #if STAGE_TRAIN_SOLDIER_FRAMEBUFFER_DIAGNOSTIC
     stage_enemy_static_init(&st00_train_soldier);
 #else
@@ -4000,7 +4282,7 @@ int main(void) {
         320 - player_width;
 #endif
     int player_y_fp = ground_y_fp;
-    const int retry_spawn_x_fp = player_x_fp;
+    int retry_spawn_x_fp = player_x_fp;
     const int retry_spawn_y_fp = ground_y_fp;
 #if STAGE_LOADING_ENABLED
     stage_camera_set_player_reference(&st00_camera,
@@ -4194,7 +4476,23 @@ int main(void) {
     uint32_t stage_core_override_outer_frame = 0;
 #endif
 
+#if HEALTH_PICKUPS_ENABLED
+#define RESET_HEALTH_PICKUPS() do { \
+        health_pickup_pool_reset_runtime(&st00_health_pickups); \
+        (void)health_pickup_pool_activate_stage_records( \
+            &st00_health_pickups, STAGE_SUBSTAGE); \
+    } while (0)
+#else
+#define RESET_HEALTH_PICKUPS() do { \
+        health_pickup_pool_reset_runtime(&st00_health_pickups); \
+    } while (0)
+#endif
+
 #define RESET_RETRY_RUNTIME() do { \
+        uint8_t retry_checkpoint = st00_camera.checkpoint; \
+        retry_spawn_x_fp = \
+            (stage_camera_checkpoint_player_x(&st00_camera, \
+                retry_checkpoint) - player_width / 2) * PHYSICS_ONE; \
         player_x_fp = retry_spawn_x_fp; \
         player_y_fp = retry_spawn_y_fp; \
         vertical_velocity_fp = 0; \
@@ -4295,12 +4593,15 @@ int main(void) {
         stage_camera_init(&st00_camera, STAGE_SUBSTAGE); \
         stage_camera_set_player_reference(&st00_camera, \
             retry_spawn_y_fp / PHYSICS_ONE); \
+        stage_camera_reconstruct_checkpoint(&st00_camera, \
+                                            retry_checkpoint); \
         stage_searchlight_init(&st00_searchlight); \
         stage_searchlight_set_camera(&st00_searchlight, \
             st00_camera.world_x, st00_camera.world_y); \
         stage_palette_animator_reset(&st00_palette_animator); \
         stage_asset_reset_tile_overrides(&st00_stage); \
-        stage_objects_init(&st00_objects, 0); \
+        stage_objects_init(&st00_objects, retry_checkpoint); \
+        RESET_HEALTH_PICKUPS(); \
         stage_enemy_static_pool_reset_runtime(&st00_train_soldiers, \
             st00_camera.world_x, st00_camera.world_y, st00_camera.checkpoint); \
         stage_renderer_reset_tile_effects(ST00_RENDERER_HANDLE); \
@@ -4977,6 +5278,33 @@ int main(void) {
             bool hitstop_frozen = hitstop_begin_tick(&hitstop);
             bool stage_entry_locked =
                 stage_entry_controller_begin_tick(&stage_entry);
+            bool health_refill_frozen = false;
+#if HEALTH_PICKUPS_ENABLED
+            if (!hitstop_frozen && !stage_entry_locked &&
+                health_pickup_pool_refill_active(&st00_health_pickups)) {
+#if HEALTH_PICKUP_RUNTIME_DIAGNOSTICS
+                uint8_t health_before_refill =
+                    player_health_current(&player_health);
+#endif
+                if (health_pickup_pool_refill_tick(
+                        &st00_health_pickups, &player_health)) {
+#if HEALTH_PICKUP_RUNTIME_DIAGNOSTICS
+                    debugf("health-pickup-diag: healing event hp=%u->%u "
+                           "max=%u refill_active=%u\n",
+                           (unsigned)health_before_refill,
+                           (unsigned)player_health_current(&player_health),
+                           (unsigned)player_health_max(&player_health),
+                           health_pickup_pool_refill_active(
+                               &st00_health_pickups) ? 1u : 0u);
+#endif
+#if HEALTH_PICKUP_REFILL_SOUND_ENABLED
+                    rejection_feedback_audio_play_health_pickup(
+                        &rejection_audio);
+#endif
+                }
+                health_refill_frozen = true;
+            }
+#endif
 #if STAGE_READY_PRESENTATION_ENABLED
             if (stage_entry_locked) {
                 stage_entry_beam_in_fixed_tick(
@@ -5025,7 +5353,8 @@ int main(void) {
                        zero_saber_state.weapon_active ? 1u : 0u);
             }
 #endif
-            if (!hitstop_frozen && !stage_entry_locked) {
+            if (!hitstop_frozen && !stage_entry_locked &&
+                !health_refill_frozen) {
 #if HITSTOP_RUNTIME_DIAGNOSTIC
                 if (hitstop_diag_tick_log) {
                     debugf("hsdiag: gameplay-enter frame=%u tick=%u/%u "
@@ -5349,6 +5678,8 @@ int main(void) {
                     stage_enemy_static_attack_outcome_t enemy_contact =
                         stage_enemy_static_pool_apply_attack_outcome(
                         &st00_train_soldiers, &combat_effects, &enemy_attack);
+                    stage_spawn_train_soldier_drop(
+                        &st00_health_pickups, enemy_contact);
                     if (enemy_contact.hitstop_requested) {
 #if HITSTOP_RUNTIME_DIAGNOSTIC
                         if (hitstop_diag_event_logs <
@@ -5383,8 +5714,26 @@ int main(void) {
                 &st00_train_soldiers, camera_before_tick_x,
                 camera_before_tick_y, st00_camera.world_x,
                 st00_camera.world_y, st00_camera.checkpoint);
+            health_pickup_pool_simulation_tick(
+                &st00_health_pickups, &st00_stage, st00_collision_ready,
+                st00_camera.world_x, st00_camera.world_y);
             bool contact_damage_hit_facing = false;
+#if HEALTH_PICKUPS_ENABLED
+            bool health_pickup_collected = stage_try_collect_health_pickup(
+                &st00_health_pickups, selected_character,
+                player_x_fp / PHYSICS_ONE, player_y_fp / PHYSICS_ONE,
+                facing_left != 0,
+                player_width, player_height,
+                stage_entry_controller_player_collision_eligible(
+                    &stage_entry),
+                player_x_fp, player_y_fp,
+                st00_camera.world_x, st00_camera.world_y, &stage_entry,
+                &player_health);
+            if (!health_pickup_collected &&
+                stage_apply_train_soldier_contact_damage(
+#else
             if (stage_apply_train_soldier_contact_damage(
+#endif
                     &st00_train_soldiers, player_x_fp / PHYSICS_ONE,
                     player_y_fp / PHYSICS_ONE, facing_left != 0,
                     player_health_character_for_selection(selected_character),
@@ -5498,9 +5847,12 @@ int main(void) {
                                 projectile, &attack)) {
                             continue;
                         }
-                        if (stage_enemy_static_pool_apply_attack(
-                                &st00_train_soldiers, &combat_effects,
-                                &attack) != 0) {
+                        stage_enemy_static_attack_outcome_t attack_outcome =
+                            stage_enemy_static_pool_apply_attack_outcome(
+                                &st00_train_soldiers, &combat_effects, &attack);
+                        stage_spawn_train_soldier_drop(
+                            &st00_health_pickups, attack_outcome);
+                        if (attack_outcome.accepted_count != 0) {
                             projectile->active = 0;
                         }
                     }
@@ -6762,6 +7114,9 @@ int main(void) {
                 &st00_train_soldiers, &player_render_queue,
                 render_camera_world_x, render_camera_world_y);
 #endif
+            (void)health_pickup_pool_submit(
+                &st00_health_pickups, &player_render_queue,
+                render_camera_world_x, render_camera_world_y);
         }
 #endif
 

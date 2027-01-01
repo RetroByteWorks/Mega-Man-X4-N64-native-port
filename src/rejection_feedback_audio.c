@@ -9,6 +9,7 @@
 #define STAGE_ENTRY_NORMAL_X_BEAM_PATH \
     "rom:/audio/stage_entry_normal_x_beam.wav64"
 #define STAGE_ENTRY_ZERO_BEAM_PATH "rom:/audio/stage_entry_zero_beam.wav64"
+#define HEALTH_PICKUP_AUDIO_PATH "rom:/audio/health_pickup.wav64"
 
 enum {
     STAGE_ENTRY_AUDIO_CHARACTER_X = 0,
@@ -28,10 +29,22 @@ bool rejection_feedback_audio_init(rejection_feedback_audio_t *audio)
     wav64_open(&audio->normal_x_beam_sound,
                STAGE_ENTRY_NORMAL_X_BEAM_PATH);
     wav64_open(&audio->zero_beam_sound, STAGE_ENTRY_ZERO_BEAM_PATH);
+    wav64_open(&audio->health_pickup_sound, HEALTH_PICKUP_AUDIO_PATH);
     audio->sound_ready = true;
     audio->stage_entry_sounds_ready = true;
+    audio->health_pickup_sound_ready = true;
     mixer_ch_set_vol(STAGE_ENTRY_AUDIO_CHANNEL, 1.0f, 1.0f);
     return true;
+}
+
+void rejection_feedback_audio_play_health_pickup(
+    rejection_feedback_audio_t *audio)
+{
+    if (!audio || !audio->health_pickup_sound_ready ||
+        !audio->runtime.initialized) {
+        return;
+    }
+    wav64_play(&audio->health_pickup_sound, REJECTION_FEEDBACK_AUDIO_CHANNEL);
 }
 
 void rejection_feedback_audio_service(rejection_feedback_audio_t *audio)
@@ -132,6 +145,10 @@ void rejection_feedback_audio_shutdown(rejection_feedback_audio_t *audio)
         wav64_close(&audio->normal_x_beam_sound);
         wav64_close(&audio->ready_sound);
         audio->stage_entry_sounds_ready = false;
+    }
+    if (audio->health_pickup_sound_ready) {
+        wav64_close(&audio->health_pickup_sound);
+        audio->health_pickup_sound_ready = false;
     }
     if (audio->sound_ready) {
         wav64_close(&audio->sound);

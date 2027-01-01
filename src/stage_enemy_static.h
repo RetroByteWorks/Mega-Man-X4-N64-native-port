@@ -116,6 +116,9 @@ typedef struct {
     combat_hurtbox_t hurtbox;
     uint32_t accepted_hit_count;
     uint32_t destruction_count;
+    int32_t spawn_world_x_fp;
+    int32_t spawn_world_y_fp;
+    bool spawn_facing_left;
     int32_t world_x_fp;
     int32_t world_y_fp;
     uint32_t patrol_ticks;
@@ -148,6 +151,10 @@ typedef struct {
 typedef struct {
     size_t accepted_count;
     bool hitstop_requested;
+    bool destroyed;
+    size_t destroyed_count;
+    int16_t destroyed_world_x[STAGE_TRAIN_SOLDIER_PLACEMENT_COUNT];
+    int16_t destroyed_world_y[STAGE_TRAIN_SOLDIER_PLACEMENT_COUNT];
 } stage_enemy_static_attack_outcome_t;
 
 void stage_enemy_static_init(stage_enemy_static_t *enemy);

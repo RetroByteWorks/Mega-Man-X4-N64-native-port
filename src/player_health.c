@@ -1,6 +1,7 @@
 #include <stddef.h>
 
 #include "player_health.h"
+#include "stage_collision.h"
 
 /* The PS1 Unk_unk68 layout is { local_x, local_y, width, height }.  These
  * values are copied from player_common.c/player_animations.c and
@@ -82,6 +83,15 @@ bool player_health_is_low(const player_health_state_t *state)
 {
     return state && state->max_hp != 0 &&
            state->hp < (uint8_t)(state->max_hp / 3u);
+}
+
+bool player_health_restore_one(player_health_state_t *state)
+{
+    if (!state || state->hp == 0 || state->hp >= state->max_hp) {
+        return false;
+    }
+    state->hp++;
+    return true;
 }
 
 player_health_damage_result_t player_health_apply_damage(
@@ -198,5 +208,50 @@ bool player_health_world_hurtbox(uint8_t character_id, uint8_t descriptor_id,
     }
     *world_box_out = combat_world_box(origin_x, origin_y, *local_box,
                                       facing_left);
+    return true;
+}
+
+bool player_health_world_pickup_box(uint8_t character_id,
+                                    int player_x, int player_y,
+                                    int player_canvas_width,
+                                    int player_canvas_height,
+                                    bool collision_eligible,
+                                    combat_box_t *world_box_out)
+{
+    int origin_x;
+    int origin_y;
+    int center_y;
+    int half_width;
+    const int half_height = 19;
+
+    if (!collision_eligible || !world_box_out ||
+        !player_health_is_supported_character(character_id)) {
+        return false;
+    }
+
+    /* PS1 player_common.c assigns Unk_unk68 as center offset plus half
+     * extents.  These are the active pickup-collision bounds for Normal X and
+     * Zero, rather than the animation-specific hurtbox tables above. */
+    if (character_id == PLAYER_HEALTH_CHARACTER_NORMAL_X) {
+        center_y = 2;
+        half_width = 11;
+    } else {
+        center_y = 3;
+        half_width = 10;
+    }
+
+    /* The N64 player coordinate is the top-left of the reusable canvas.  PS1
+     * pickup collision receives the player object's origin: the canvas center
+     * horizontally and the terrain-aligned collision foot vertically.  The
+     * latter retains the established two-pixel visual foot bridge and removes
+     * the active collision half-extent from the canvas bottom. */
+    origin_x = player_x + player_canvas_width / 2;
+    origin_y = player_y + player_canvas_height -
+               STAGE_COLLISION_VISUAL_FOOT_OFFSET -
+               (center_y + half_height);
+    world_box_out->x = origin_x - half_width;
+    world_box_out->y = origin_y + center_y - half_height;
+    world_box_out->width = (uint16_t)(half_width * 2);
+    world_box_out->height = (uint16_t)(half_height * 2);
     return true;
 }

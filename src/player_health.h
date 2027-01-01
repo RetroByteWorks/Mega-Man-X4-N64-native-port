@@ -54,6 +54,7 @@ uint8_t player_health_current(const player_health_state_t *state);
 uint8_t player_health_max(const player_health_state_t *state);
 uint8_t player_health_character(const player_health_state_t *state);
 bool player_health_is_low(const player_health_state_t *state);
+bool player_health_restore_one(player_health_state_t *state);
 
 player_health_damage_result_t player_health_apply_damage(
     player_health_state_t *state, uint8_t damage);
@@ -78,5 +79,17 @@ const combat_box_t *player_health_default_hurtbox(uint8_t character_id);
 bool player_health_world_hurtbox(uint8_t character_id, uint8_t descriptor_id,
                                  int origin_x, int origin_y, bool facing_left,
                                  combat_box_t *world_box_out);
+
+/* Pickup collection uses the PS1 player's active collision bounds, not the
+ * animation hurtbox descriptor used by generic combat.  The runtime player
+ * position is the top-left of the character canvas; convert it to the PS1
+ * object origin using the same center/terrain anchor used by rendering and
+ * terrain collision, then return an N64 AABB. */
+bool player_health_world_pickup_box(uint8_t character_id,
+                                    int player_x, int player_y,
+                                    int player_canvas_width,
+                                    int player_canvas_height,
+                                    bool collision_eligible,
+                                    combat_box_t *world_box_out);
 
 #endif

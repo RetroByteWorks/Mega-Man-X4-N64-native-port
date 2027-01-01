@@ -271,7 +271,15 @@ static void stage_enemy_static_reset_attack(stage_enemy_static_t *enemy)
     enemy->attack_release_attempted = false;
 }
 
-static void stage_enemy_static_reset_combat(stage_enemy_static_t *enemy)
+static bool stage_enemy_static_is_permanent_subtype(uint8_t subtype)
+{
+    /* This is the existing PS1 record-class rule used by the offscreen
+     * lifecycle: subtype 0x09 is the reusable exception in the >= 0x06
+     * range. */
+    return subtype >= 6 && subtype != 9;
+}
+
+static void stage_enemy_static_reset_hurtbox(stage_enemy_static_t *enemy)
 {
     if (!enemy) {
         return;
@@ -290,6 +298,14 @@ static void stage_enemy_static_reset_combat(stage_enemy_static_t *enemy)
         .damage_by_weapon = train_soldier_damage_by_weapon,
         .damage_table_count = sizeof(train_soldier_damage_by_weapon),
     };
+}
+
+static void stage_enemy_static_reset_combat(stage_enemy_static_t *enemy)
+{
+    if (!enemy) {
+        return;
+    }
+    stage_enemy_static_reset_hurtbox(enemy);
     enemy->destroyed = false;
     enemy->accepted_hit_count = 0;
     enemy->destruction_count = 0;
@@ -332,6 +348,9 @@ void stage_enemy_static_init(stage_enemy_static_t *enemy)
     enemy->world_y_fp = STAGE_TRAIN_SOLDIER_WORLD_Y * 256;
     enemy->patrol_enabled = true;
 #endif
+    enemy->spawn_world_x_fp = enemy->world_x_fp;
+    enemy->spawn_world_y_fp = enemy->world_y_fp;
+    enemy->spawn_facing_left = enemy->facing_left;
     stage_enemy_static_reset_combat(enemy);
     enemy->loaded = false;
 }
@@ -416,6 +435,9 @@ void stage_enemy_static_pool_init(stage_enemy_static_pool_t *pool)
         enemy->world_x_fp = placement->world_x * 256;
         enemy->world_y_fp = placement->world_y * 256;
         enemy->patrol_enabled = placement->subtype == STAGE_TRAIN_SOLDIER_SUBTYPE;
+        enemy->spawn_world_x_fp = enemy->world_x_fp;
+        enemy->spawn_world_y_fp = enemy->world_y_fp;
+        enemy->spawn_facing_left = enemy->facing_left;
         stage_enemy_static_select_base_animation(enemy);
         enemy->active = false;
         enemy->loaded = false;
@@ -494,6 +516,22 @@ static void stage_enemy_static_pool_reset_body_animation(
     stage_enemy_static_pool_update_body_frame(pool, enemy);
 }
 
+static void stage_enemy_static_pool_restore_spawn_state(
+    stage_enemy_static_pool_t *pool, stage_enemy_static_t *enemy)
+{
+    if (!pool || !enemy) {
+        return;
+    }
+    enemy->world_x_fp = enemy->spawn_world_x_fp;
+    enemy->world_y_fp = enemy->spawn_world_y_fp;
+    enemy->facing_left = enemy->spawn_facing_left;
+    stage_enemy_static_reset_attack(enemy);
+    stage_enemy_static_reset_hurtbox(enemy);
+    enemy->destroyed = false;
+    stage_enemy_static_pool_reset_body_animation(pool, enemy);
+    stage_enemy_static_sync_combat_position(enemy);
+}
+
 void stage_enemy_static_pool_bind_resources(stage_enemy_static_pool_t *pool,
                                             sprite_t *normal_frame,
                                             sprite_t *alternate_frame)
@@ -562,15 +600,21 @@ static bool stage_enemy_static_inside_scan(const stage_enemy_static_t *enemy,
                                            int left, int right, int top,
                                            int bottom, uint8_t checkpoint)
 {
-    if (!enemy || enemy->permanently_despawned || enemy->destroyed ||
+    int32_t world_x_fp;
+    int32_t world_y_fp;
+
+    if (!enemy || enemy->permanently_despawned ||
         (enemy->record_flags & 0x81u) != 0 ||
         enemy->checkpoint > checkpoint) {
         return false;
     }
-    return left < enemy->world_x_fp / 256 &&
-           enemy->world_x_fp / 256 < right &&
-           top < enemy->world_y_fp / 256 &&
-           enemy->world_y_fp / 256 < bottom;
+    /* A destroyed reusable record is reintroduced at its original PS1
+     * placement.  Test that placement for strip entry even though its live
+     * world coordinates still contain the last combat position. */
+    world_x_fp = enemy->destroyed ? enemy->spawn_world_x_fp : enemy->world_x_fp;
+    world_y_fp = enemy->destroyed ? enemy->spawn_world_y_fp : enemy->world_y_fp;
+    return left < world_x_fp / 256 && world_x_fp / 256 < right &&
+           top < world_y_fp / 256 && world_y_fp / 256 < bottom;
 }
 
 static void stage_enemy_static_activate_scan(stage_enemy_static_pool_t *pool,
@@ -586,8 +630,15 @@ static void stage_enemy_static_activate_scan(stage_enemy_static_pool_t *pool,
         if (stage_enemy_static_inside_scan(enemy, left, right, top, bottom,
                                            checkpoint)) {
             if (!enemy->active) {
-                stage_enemy_static_reset_attack(enemy);
-                stage_enemy_static_pool_reset_body_animation(pool, enemy);
+                if (enemy->destroyed) {
+                    stage_enemy_static_pool_restore_spawn_state(pool, enemy);
+                } else {
+                    /* Preserve the established living-enemy offscreen path:
+                     * it re-enters at its current world position with a clean
+                     * attack cursor, rather than reconstructing the record. */
+                    stage_enemy_static_reset_attack(enemy);
+                    stage_enemy_static_pool_reset_body_animation(pool, enemy);
+                }
             }
             enemy->active = true;
             enemy->record_flags |= 1u;
@@ -849,6 +900,25 @@ static bool stage_enemy_static_projectile_spawn(
     return true;
 }
 
+static void stage_enemy_static_pool_despawn_owned_projectiles(
+    stage_enemy_static_pool_t *pool, uint8_t owner_record_index)
+{
+    if (!pool) {
+        return;
+    }
+    for (uint32_t index = 0;
+         index < STAGE_TRAIN_SOLDIER_PROJECTILE_POOL_CAPACITY; index++) {
+        stage_enemy_static_projectile_t *projectile = &pool->projectiles[index];
+        if (!projectile->active ||
+            projectile->owner_record_index != owner_record_index) {
+            continue;
+        }
+        projectile->active = false;
+        projectile->state = STAGE_TRAIN_SOLDIER_PROJECTILE_INACTIVE;
+        pool->projectile_despawn_count++;
+    }
+}
+
 static bool stage_enemy_static_horizontal_attack(const stage_enemy_static_t *enemy)
 {
     return enemy && (enemy->subtype == 0x02 || enemy->subtype == 0x05);
@@ -1046,6 +1116,25 @@ stage_enemy_static_attack_outcome_t stage_enemy_static_pool_apply_attack_outcome
             enemy->active = false;
             enemy->destruction_count++;
             stage_enemy_static_reset_attack(enemy);
+            stage_enemy_static_pool_despawn_owned_projectiles(
+                pool, enemy->record_index);
+            if (stage_enemy_static_is_permanent_subtype(enemy->subtype)) {
+                enemy->permanently_despawned = true;
+                enemy->record_flags |= 0x80u;
+            } else {
+                /* Clear the active-record bit so this same stable pool slot
+                 * can be found by a later camera-strip entry. */
+                enemy->record_flags &= (uint8_t)~1u;
+            }
+            aggregate.destroyed = true;
+            if (aggregate.destroyed_count <
+                STAGE_TRAIN_SOLDIER_PLACEMENT_COUNT) {
+                aggregate.destroyed_world_x[aggregate.destroyed_count] =
+                    (int16_t)enemy->hurtbox.x;
+                aggregate.destroyed_world_y[aggregate.destroyed_count] =
+                    (int16_t)enemy->hurtbox.y;
+                aggregate.destroyed_count++;
+            }
             /* The PS1 death path emits one explosion and five debris objects.
              * The native effect system owns the shared blast/smoke resources;
              * use it once here and keep the projectile/enemy presentation
@@ -1119,7 +1208,7 @@ void stage_enemy_static_pool_despawn(stage_enemy_static_pool_t *pool,
     enemy = &pool->actors[index];
     enemy->active = false;
     stage_enemy_static_reset_attack(enemy);
-    if (enemy->subtype >= 6 && enemy->subtype != 9) {
+    if (stage_enemy_static_is_permanent_subtype(enemy->subtype)) {
         enemy->permanently_despawned = true;
         enemy->record_flags |= 0x80u;
     } else {

@@ -29,6 +29,14 @@ static const stage_camera_checkpoint_t st01_checkpoints[] = {
     { 3936, 3856, 4528, 256, 256 },
 };
 
+static const int st00_checkpoint_player_x[] = {
+    200, 1360, 3328,
+};
+
+static const int st01_checkpoint_player_x[] = {
+    144, 1616, 3936,
+};
+
 /* These are the verified effect-00 scripts from
  * effect_00_camera_trigger.c.  target_min_y/target_max_y correspond to PS1
  * unk2A/unk28; -1 means that field is not changed by the script. */
@@ -143,29 +151,30 @@ static int approach_bound(int current, int target)
     return current;
 }
 
-static void apply_checkpoint_profile(stage_camera_t *camera,
-                                     const stage_camera_checkpoint_t *profile)
+static const stage_camera_checkpoint_t *checkpoint_profiles(int substage,
+                                                            int *count)
 {
-    camera->target_min_x = profile->min_x;
-    camera->target_max_x = profile->max_x;
-    camera->target_min_y = profile->min_y;
-    camera->target_max_y = profile->max_y;
+    if (substage == 0) {
+        *count = (int)(sizeof(st00_checkpoints) /
+                       sizeof(st00_checkpoints[0]));
+        return st00_checkpoints;
+    }
+    *count = (int)(sizeof(st01_checkpoints) /
+                   sizeof(st01_checkpoints[0]));
+    return st01_checkpoints;
 }
 
-static void update_checkpoint_profile(stage_camera_t *camera,
-                                      int substage,
-                                      int player_center_world_x)
+static void update_checkpoint_index(stage_camera_t *camera,
+                                     int substage,
+                                     int player_center_world_x)
 {
-    const stage_camera_checkpoint_t *checkpoints = substage == 0
-        ? st00_checkpoints : st01_checkpoints;
-    const int checkpoint_count = substage == 0
-        ? (int)(sizeof(st00_checkpoints) / sizeof(st00_checkpoints[0]))
-        : (int)(sizeof(st01_checkpoints) / sizeof(st01_checkpoints[0]));
+    int checkpoint_count;
+    const stage_camera_checkpoint_t *checkpoints = checkpoint_profiles(
+        substage, &checkpoint_count);
 
     while (camera->checkpoint < checkpoint_count &&
            player_center_world_x >=
                checkpoints[camera->checkpoint].trigger_x) {
-        apply_checkpoint_profile(camera, &checkpoints[camera->checkpoint]);
         camera->checkpoint++;
     }
 }
@@ -286,8 +295,8 @@ void stage_camera_update(stage_camera_t *camera,
     }
     player_world_y = stage_camera_player_origin_y(camera, player_world_y);
 
-    update_checkpoint_profile(camera, camera->substage,
-                              player_center_world_x);
+    update_checkpoint_index(camera, camera->substage,
+                            player_center_world_x);
 
     update_camera_triggers(camera, player_center_world_x, player_world_y);
 
@@ -335,6 +344,68 @@ void stage_camera_release_after_core(stage_camera_t *camera)
     camera->max_x = STAGE_CAMERA_CORE_RELEASE_X;
     camera->target_max_x = STAGE_CAMERA_CORE_RELEASE_X;
     camera->trigger_mask |= 1u;
+}
+
+void stage_camera_reconstruct_checkpoint(stage_camera_t *camera,
+                                         uint8_t checkpoint)
+{
+    int checkpoint_count;
+    const stage_camera_checkpoint_t *checkpoints;
+    int min_x = 0;
+    int max_x = camera && camera->substage == 0 ? 2976 : 4528;
+    int min_y = STAGE_CAMERA_WORLD_Y;
+    int max_y = STAGE_CAMERA_WORLD_Y;
+
+    if (!camera) {
+        return;
+    }
+    checkpoints = checkpoint_profiles(camera->substage, &checkpoint_count);
+    if (checkpoint > (uint8_t)checkpoint_count) {
+        checkpoint = (uint8_t)checkpoint_count;
+    }
+    for (uint8_t index = 0; index < checkpoint; index++) {
+        min_x = checkpoints[index].min_x;
+        max_x = checkpoints[index].max_x;
+        min_y = checkpoints[index].min_y;
+        max_y = checkpoints[index].max_y;
+    }
+
+    camera->checkpoint = checkpoint;
+    camera->min_x = (int16_t)min_x;
+    camera->max_x = (int16_t)max_x;
+    camera->target_min_x = (int16_t)min_x;
+    camera->target_max_x = (int16_t)max_x;
+    camera->active_min_y = (int16_t)min_y;
+    camera->active_max_y = (int16_t)max_y;
+    camera->target_min_y = (int16_t)min_y;
+    camera->target_max_y = (int16_t)max_y;
+    camera->world_x = (int16_t)(checkpoint == 0 ?
+        (camera->substage == 0 ? 40 : 0) : min_x);
+    camera->world_y = (int16_t)STAGE_CAMERA_WORLD_Y;
+    camera->player_checkpoint_y = (int16_t)STAGE_CAMERA_WORLD_Y;
+    camera->previous_player_world_y = (int16_t)STAGE_CAMERA_WORLD_Y;
+    camera->trigger_mask = 0;
+}
+
+int stage_camera_checkpoint_player_x(const stage_camera_t *camera,
+                                     uint8_t checkpoint)
+{
+    const int *positions;
+    size_t count;
+
+    if (!camera || camera->substage != 0) {
+        positions = st01_checkpoint_player_x;
+        count = sizeof(st01_checkpoint_player_x) /
+                sizeof(st01_checkpoint_player_x[0]);
+    } else {
+        positions = st00_checkpoint_player_x;
+        count = sizeof(st00_checkpoint_player_x) /
+                sizeof(st00_checkpoint_player_x[0]);
+    }
+    if (checkpoint >= count) {
+        checkpoint = (uint8_t)(count - 1);
+    }
+    return positions[checkpoint];
 }
 
 int stage_camera_world_to_screen_x(const stage_camera_t *camera, int world_x)

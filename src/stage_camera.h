@@ -58,6 +58,15 @@ void stage_camera_init(stage_camera_t *camera, int substage);
 void stage_camera_set_player_reference(stage_camera_t *camera,
                                        int settled_player_world_y);
 
+/* Rebuild the active camera state for a PS1 retry checkpoint.  Live
+ * checkpoint activation intentionally does not call this function. */
+void stage_camera_reconstruct_checkpoint(stage_camera_t *camera,
+                                         uint8_t checkpoint);
+
+/* Return the PS1 player-origin X for a retry checkpoint. */
+int stage_camera_checkpoint_player_x(const stage_camera_t *camera,
+                                     uint8_t checkpoint);
+
 /* Convert an N64 physics/canvas top-left Y into the PS1 player-origin Y. */
 int stage_camera_player_origin_y(const stage_camera_t *camera,
                                 int player_world_y);
