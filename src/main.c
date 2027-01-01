@@ -4082,6 +4082,9 @@ int main(void) {
     stage_entry_controller_t stage_entry;
     stage_entry_controller_init(&stage_entry,
                                 stage_entry_presentation_enabled);
+    /* Establish a fresh one-shot boundary for stage restart/re-entry while
+     * retaining the single gameplay audio/mixer owner. */
+    rejection_feedback_audio_reset_stage_entry(&rejection_audio);
     stage_ready_presentation_t stage_ready;
     stage_ready_presentation_init(&stage_ready,
                                   stage_entry_presentation_enabled);
@@ -4786,13 +4789,21 @@ int main(void) {
             stage_ready_diag_tick_index = simulation_tick;
 #endif
 #if STAGE_READY_PRESENTATION_ENABLED
+            bool ready_text_was_visible =
+                stage_ready_presentation_text_visible(&stage_ready, 0);
             stage_ready_presentation_fixed_tick(&stage_ready, &stage_entry);
+            if (!ready_text_was_visible &&
+                stage_ready_presentation_text_visible(&stage_ready, 0)) {
+                rejection_feedback_audio_play_ready(&rejection_audio);
+            }
             if (stage_entry_controller_phase(&stage_entry) ==
                     STAGE_ENTRY_READY_COMPLETE) {
                 stage_entry_beam_in_start(
                     &stage_entry_beam, &stage_entry, &player_y_fp,
                     ground_y_fp);
                 if (stage_entry_beam_in_active(&stage_entry_beam)) {
+                    rejection_feedback_audio_play_beam(
+                        &rejection_audio, stage_entry_beam.character);
                     grounded = 0;
                     vertical_velocity_fp = 0;
                 }
