@@ -460,6 +460,11 @@ bool stage_renderer_refresh(stage_renderer_t *renderer);
 bool stage_renderer_sync_tile_effects(stage_renderer_t *renderer,
                                       uint8_t effect_mask);
 
+/* Drop mutable dynamic-tile metadata and visibility/residency decisions after
+ * a retry restores the stage overlay.  Static metadata and immutable assets
+ * remain resident; this is not a full cache rebuild or a synchronization wait. */
+void stage_renderer_reset_tile_effects(stage_renderer_t *renderer);
+
 /* Replace one active bank from a PS1 little-endian BGR555+STP frame. */
 bool stage_renderer_set_active_palette_bank_ps1(stage_renderer_t *renderer,
                                                 uint8_t palette_bank,

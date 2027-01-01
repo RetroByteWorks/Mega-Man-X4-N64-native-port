@@ -423,6 +423,52 @@ void stage_enemy_static_pool_init(stage_enemy_static_pool_t *pool)
     }
 }
 
+void stage_enemy_static_pool_reset_runtime(stage_enemy_static_pool_t *pool,
+                                           int camera_world_x,
+                                           int camera_world_y,
+                                           uint8_t checkpoint)
+{
+    if (!pool) {
+        return;
+    }
+    bool loaded = pool->loaded;
+    sprite_t *normal_frames[STAGE_TRAIN_SOLDIER_FRAME_COUNT];
+    sprite_t *alternate_frames[STAGE_TRAIN_SOLDIER_FRAME_COUNT];
+    memcpy(normal_frames, pool->normal_frames, sizeof(normal_frames));
+    memcpy(alternate_frames, pool->alternate_frames, sizeof(alternate_frames));
+    stage_enemy_static_pool_init(pool);
+    memcpy(pool->normal_frames, normal_frames, sizeof(normal_frames));
+    memcpy(pool->alternate_frames, alternate_frames, sizeof(alternate_frames));
+    pool->normal_frame = normal_frames[STAGE_TRAIN_SOLDIER_IDLE_FRAME];
+    pool->alternate_frame = alternate_frames[STAGE_TRAIN_SOLDIER_IDLE_FRAME];
+    pool->normal_projectile_frame =
+        normal_frames[STAGE_TRAIN_SOLDIER_PROJECTILE_FRAME];
+    pool->alternate_projectile_frame =
+        alternate_frames[STAGE_TRAIN_SOLDIER_PROJECTILE_FRAME];
+    pool->loaded = loaded;
+    for (uint32_t frame = 0; frame < STAGE_TRAIN_SOLDIER_FRAME_COUNT; frame++) {
+        pool->normal_frames[frame] = normal_frames[frame];
+        pool->alternate_frames[frame] = alternate_frames[frame];
+    }
+    for (uint32_t index = 0;
+         index < STAGE_TRAIN_SOLDIER_PLACEMENT_COUNT; index++) {
+        pool->actors[index].loaded = loaded;
+        pool->actors[index].idle_frame = pool->actors[index].palette_clut ==
+            STAGE_TRAIN_SOLDIER_ALTERNATE_CLUT
+            ? pool->alternate_frames[STAGE_TRAIN_SOLDIER_IDLE_FRAME]
+            : pool->normal_frames[STAGE_TRAIN_SOLDIER_IDLE_FRAME];
+        pool->actors[index].body_frame = pool->actors[index].idle_frame;
+        pool->actors[index].guard_frames[0] = pool->actors[index].body_frame;
+    }
+    memset(pool->projectiles, 0, sizeof(pool->projectiles));
+    pool->active_projectile_count = 0;
+    pool->peak_projectile_count = 0;
+    pool->projectile_allocation_failures = 0;
+    pool->projectile_despawn_count = 0;
+    stage_enemy_static_pool_activate_initial(pool, camera_world_x,
+                                             camera_world_y, checkpoint);
+}
+
 static void stage_enemy_static_pool_update_body_frame(
     stage_enemy_static_pool_t *pool, stage_enemy_static_t *enemy)
 {

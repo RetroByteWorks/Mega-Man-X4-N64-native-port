@@ -116,6 +116,10 @@ bool stage_asset_world_tile_is_overridden(const stage_asset_t *asset,
 /* Apply the authoritative ST00_00 effect IDs 0..3. */
 bool stage_asset_apply_tile_effect(stage_asset_t *asset, uint8_t effect_id);
 
+/* Restore the mutable world-tile overlay to the immutable loaded STG0 data.
+ * The loaded asset and its decoded source sections remain resident. */
+void stage_asset_reset_tile_overrides(stage_asset_t *asset);
+
 /** Return one original little-endian Entry 7 u32 descriptor. */
 uint32_t stage_asset_descriptor(const stage_asset_t *asset,
                                 uint32_t index);

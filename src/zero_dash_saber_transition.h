@@ -25,6 +25,12 @@ typedef struct {
     uint32_t *last_zero_dash_vblank_count;
 } zero_dash_saber_state_t;
 
+/* Clear Zero's independent ground-dash presentation cursor after a forced
+ * movement interruption.  The VBlank timestamp is rebased so the next
+ * presentation update cannot consume elapsed time from the old dash. */
+void zero_dash_saber_clear_presentation(
+    zero_dash_saber_state_t *state, uint32_t vblank_count);
+
 /* Transfer grounded dash ownership to the grounded Zero Saber state. */
 void zero_dash_saber_cancel_ground_dash(
     zero_dash_saber_state_t *state, uint32_t vblank_count);

@@ -42,6 +42,10 @@ bool stage_palette_animator_init(stage_palette_animator_t *animator,
 /* Advance each animator once; call once per simulation tick. */
 void stage_palette_animator_update(stage_palette_animator_t *animator);
 
+/* Restore initial animation cursors and palette contents without unloading
+ * the immutable animation resource. */
+void stage_palette_animator_reset(stage_palette_animator_t *animator);
+
 /* Release the raw SP_ARC_30 resource. */
 void stage_palette_animator_shutdown(stage_palette_animator_t *animator);
 

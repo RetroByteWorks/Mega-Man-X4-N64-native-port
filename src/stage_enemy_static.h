@@ -185,6 +185,10 @@ bool stage_enemy_static_submit(const stage_enemy_static_t *enemy,
                                int camera_world_x, int camera_world_y);
 
 void stage_enemy_static_pool_init(stage_enemy_static_pool_t *pool);
+void stage_enemy_static_pool_reset_runtime(stage_enemy_static_pool_t *pool,
+                                           int camera_world_x,
+                                           int camera_world_y,
+                                           uint8_t checkpoint);
 bool stage_enemy_static_pool_load(stage_enemy_static_pool_t *pool);
 void stage_enemy_static_pool_bind_resources(stage_enemy_static_pool_t *pool,
                                             sprite_t *normal_frame,

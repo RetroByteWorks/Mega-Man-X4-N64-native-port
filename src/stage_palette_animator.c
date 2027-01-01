@@ -162,6 +162,20 @@ void stage_palette_animator_update(stage_palette_animator_t *animator)
     }
 }
 
+void stage_palette_animator_reset(stage_palette_animator_t *animator)
+{
+    if (!animator || !animator->initialized) {
+        return;
+    }
+    for (uint32_t index = 0; index < STAGE_PALETTE_ANIMATOR_COUNT; index++) {
+        const stage_palette_animator_definition_t *definition =
+            animator_definition(index);
+        animator->states[index].frame = definition->first_frame;
+        animator->states[index].timer = definition->timer_value;
+        (void)animator_copy_frame(animator, index);
+    }
+}
+
 void stage_palette_animator_shutdown(stage_palette_animator_t *animator)
 {
     if (!animator) {

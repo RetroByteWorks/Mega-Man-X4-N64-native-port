@@ -1,5 +1,19 @@
 #include "zero_dash_saber_transition.h"
 
+void zero_dash_saber_clear_presentation(
+    zero_dash_saber_state_t *state, uint32_t vblank_count)
+{
+    if (!state) {
+        return;
+    }
+
+    *state->zero_dash_animation_id = 0;
+    *state->zero_dash_animation_step = 0;
+    *state->zero_dash_animation_ticks = 0;
+    *state->zero_dash_animation_just_started = 0;
+    *state->last_zero_dash_vblank_count = vblank_count;
+}
+
 void zero_dash_saber_cancel_ground_dash(
     zero_dash_saber_state_t *state, uint32_t vblank_count)
 {
@@ -20,9 +34,5 @@ void zero_dash_saber_cancel_ground_dash(
     *state->last_dash_vblank_count = vblank_count;
     *state->ground_dash_dpad_activation_vblank_count = UINT32_MAX;
 
-    *state->zero_dash_animation_id = 0;
-    *state->zero_dash_animation_step = 0;
-    *state->zero_dash_animation_ticks = 0;
-    *state->zero_dash_animation_just_started = 0;
-    *state->last_zero_dash_vblank_count = vblank_count;
+    zero_dash_saber_clear_presentation(state, vblank_count);
 }

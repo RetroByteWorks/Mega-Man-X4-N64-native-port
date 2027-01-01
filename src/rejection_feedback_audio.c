@@ -113,8 +113,11 @@ void rejection_feedback_audio_reset_stage_entry(
         return;
     }
     mixer_ch_stop(STAGE_ENTRY_AUDIO_CHANNEL);
+    mixer_ch_stop(REJECTION_FEEDBACK_AUDIO_CHANNEL);
     audio->ready_played = false;
     audio->beam_played = false;
+    audio->has_last_token = false;
+    audio->last_token = 0;
 }
 
 void rejection_feedback_audio_shutdown(rejection_feedback_audio_t *audio)

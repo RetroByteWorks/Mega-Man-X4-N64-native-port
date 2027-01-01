@@ -978,6 +978,7 @@ bool title_screen_run(uint32_t *start_ticks_out,
      * the authoritative Character value to character_select_run after title
      * cleanup. */
     (void)selected_character_out;
+    title_screen_debug_font_registered = false;
     const uint32_t init_ticks = TICKS_READ();
     title_command_table_t table;
     title_resources_t resources = { 0 };
@@ -1130,12 +1131,11 @@ bool title_screen_run(uint32_t *start_ticks_out,
     rdpq_detach_show();
     rspq_wait();
 #if STAGE_SEARCHLIGHT_RECORD_ID_DIAGNOSTIC || STAGE_GLASS_BLEND_DIAGNOSTIC
-    /* Transfer the existing title-screen registration to the isolated
-     * gameplay overlays. Do not unregister or load the builtin again:
-     * libdragon keeps the builtin buffer marked loaded after registration. */
+    /* Transfer the existing builtin registration to gameplay diagnostics. */
 #else
-    rdpq_text_unregister_font(TITLE_SCREEN_FONT_ID);
-    title_screen_debug_font_registered = false;
+    /* The gameplay retry/Game Over presentation also reuses this single
+     * title-owned font ID; libdragon does not permit a second builtin load
+     * after cleanup. */
 #endif
     title_table_free(&table);
     title_free_resources(&resources);

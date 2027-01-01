@@ -134,6 +134,7 @@ void stage_ready_presentation_reset(stage_ready_presentation_t *presentation)
     presentation->phase = presentation->enabled
         ? STAGE_READY_PRESENTATION_ACTIVE
         : STAGE_READY_PRESENTATION_INACTIVE;
+    presentation->sweep_complete = false;
     presentation->palette_position = 0;
     presentation->palette_cycle_cursor = 0;
     presentation->palette_cycle_done = false;

@@ -3841,6 +3841,18 @@ bool stage_renderer_set_camera(stage_renderer_t *renderer,
     return true;
 }
 
+void stage_renderer_reset_tile_effects(stage_renderer_t *renderer)
+{
+    if (!renderer || !renderer->initialized) {
+        return;
+    }
+    renderer->dynamic_effect_tile_count = 0;
+    renderer->applied_tile_effects = 0;
+    renderer->dynamic_effects_active = false;
+    renderer->visible_candidates_valid = false;
+    renderer->effective_layer_cameras_valid = false;
+}
+
 bool stage_renderer_set_layer_transform(
     stage_renderer_t *renderer, uint32_t layer,
     const stage_layer_transform_t *transform)

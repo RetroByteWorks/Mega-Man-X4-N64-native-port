@@ -642,6 +642,17 @@ bool stage_asset_apply_tile_effect(stage_asset_t *asset, uint8_t effect_id)
     return true;
 }
 
+void stage_asset_reset_tile_overrides(stage_asset_t *asset)
+{
+    if (!asset || !asset->tile_overrides || !asset->tile_override_valid) {
+        return;
+    }
+    memset(asset->tile_overrides, 0,
+           stage_override_count(asset) * sizeof(*asset->tile_overrides));
+    memset(asset->tile_override_valid, 0,
+           stage_override_count(asset) * sizeof(*asset->tile_override_valid));
+}
+
 uint32_t stage_asset_descriptor(const stage_asset_t *asset,
                                 uint32_t index)
 {

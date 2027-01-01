@@ -61,6 +61,12 @@ void player_simulation_scheduler_init(player_simulation_scheduler_t *scheduler,
     };
 }
 
+void player_simulation_scheduler_reset_at_batch_boundary(
+    player_simulation_scheduler_t *scheduler, uint32_t vblank_count)
+{
+    player_simulation_scheduler_init(scheduler, vblank_count);
+}
+
 void player_simulation_scheduler_capture(
     player_simulation_scheduler_t *scheduler,
     joypad_buttons_t pressed, joypad_buttons_t released)

@@ -17,8 +17,10 @@
 #include "player_health.h"
 #include "player_low_health_idle.h"
 #include "player_health_hud_runtime.h"
+#include "player_lives_hud_runtime.h"
 #include "player_damage_reaction.h"
 #include "player_death_sequence.h"
+#include "death_retry_lifecycle.h"
 #include "gameplay_clock_trace.h"
 #include "stage_objects.h"
 #include "stage_enemy_static.h"
@@ -119,6 +121,19 @@ static uint8_t player_health_character_for_selection(Character character)
     return character == CHARACTER_ZERO
         ? PLAYER_HEALTH_CHARACTER_ZERO
         : PLAYER_HEALTH_CHARACTER_NORMAL_X;
+}
+
+static void death_retry_draw_game_over(void)
+{
+    surface_t *display = display_get();
+    rdpq_attach(display, NULL);
+    rdpq_clear(RGBA32(0, 0, 0, 255));
+    if (title_screen_debug_font_available()) {
+        rdpq_set_mode_standard();
+        rdpq_text_print(NULL, 1, 124, 100, "GAME OVER");
+        rdpq_text_print(NULL, 1, 68, 132, "PRESS START TO RESTART");
+    }
+    rdpq_detach_show();
 }
 
 /* Equivalent of PS1 player_enter_land_or_fall() for the existing N64
@@ -3067,10 +3082,15 @@ int main(void) {
     player_health_hud_runtime_t player_health_hud_runtime;
     player_health_hud_runtime_init(
         &player_health_hud_runtime, player_health_character(&player_health));
+    player_lives_hud_runtime_t player_lives_hud_runtime;
+    player_lives_hud_runtime_init(
+        &player_lives_hud_runtime, player_health_character(&player_health));
     player_damage_reaction_state_t player_damage_reaction;
     player_damage_reaction_init(&player_damage_reaction);
     player_death_sequence_state_t player_death_sequence;
     player_death_sequence_init(&player_death_sequence);
+    death_retry_lifecycle_t death_retry;
+    death_retry_lifecycle_init(&death_retry);
 #if G6_PLAYER_DAMAGE_DIAGNOSTICS
     debugf("g6-damage-init: selected=%u health_character=%u hp=%u/%u "
            "death_active=%u hurt_active=%u immunity=%u\n",
@@ -3980,6 +4000,8 @@ int main(void) {
         320 - player_width;
 #endif
     int player_y_fp = ground_y_fp;
+    const int retry_spawn_x_fp = player_x_fp;
+    const int retry_spawn_y_fp = ground_y_fp;
 #if STAGE_LOADING_ENABLED
     stage_camera_set_player_reference(&st00_camera,
                                       player_y_fp / PHYSICS_ONE);
@@ -4143,6 +4165,7 @@ int main(void) {
     int pending_zero_dpad_dash_direction = 0;
     directional_input_state_t normal_x_directional_input_state = { 0 };
     int normal_x_directional_input_initialized = 0;
+    bool death_completion_pending = false;
 #if NORMAL_X_DASH_INPUT_DIAGNOSTICS
     int normal_x_dash_diag_last_held_direction = 0;
     int normal_x_dash_diag_last_grounded = grounded;
@@ -4170,6 +4193,127 @@ int main(void) {
 #if STAGE_CORE_OVERRIDE_DIAGNOSTICS
     uint32_t stage_core_override_outer_frame = 0;
 #endif
+
+#define RESET_RETRY_RUNTIME() do { \
+        player_x_fp = retry_spawn_x_fp; \
+        player_y_fp = retry_spawn_y_fp; \
+        vertical_velocity_fp = 0; \
+        grounded = 1; \
+        facing_left = 0; \
+        wall_state = WALL_STATE_NONE; \
+        wall_side = 0; \
+        wall_timer = 0; \
+        jump_wall_check_grace_ticks = 0; \
+        air_animation = AIR_ANIMATION_NONE; \
+        air_frame_index = 0; \
+        air_animation_ticks = 0; \
+        ground_dash_active = 0; \
+        ground_dash_direction = 1; \
+        ground_dash_started_with_direction = 0; \
+        dash_animation_state = DASH_ANIMATION_NONE; \
+        dash_animation_step = 0; \
+        dash_animation_ticks = 0; \
+        dash_animation_just_started = 0; \
+        ground_dash_dpad_activation_vblank_count = UINT32_MAX; \
+        ground_dash_velocity_fp = 0; \
+        ground_dash_ticks = 0; \
+        air_dash_momentum_direction = 0; \
+        normal_x_dash_tap_direction = 0; \
+        normal_x_dash_tap_ticks = 0; \
+        normal_x_dash_tap_waiting_for_release = 0; \
+        normal_x_dash_tap_vblank_count = display_vblank_count; \
+        zero_dash_tap_direction = 0; \
+        zero_dash_tap_ticks = 0; \
+        zero_dash_tap_waiting_for_release = 0; \
+        zero_dash_tap_vblank_count = display_vblank_count; \
+        animation_ticks = 0; \
+        was_moving = 0; \
+        idle_frame_index = 0; \
+        walk_frame_index = 0; \
+        walk_animation_step = 0; \
+        walk_animation_ticks = 0; \
+        was_walking_state = 0; \
+        normal_x_attack_variant = NORMAL_X_ATTACK_VARIANT_NONE; \
+        normal_x_attack_animation_step = 0; \
+        normal_x_attack_animation_ticks = 0; \
+        fourth_animation = FOURTH_ANIMATION_IDLE; \
+        fourth_animation_step = 0; \
+        fourth_animation_ticks = 0; \
+        fourth_dash_looping = 0; \
+        fourth_animation_just_started = 1; \
+        last_fourth_animation_vblank_count = display_vblank_count; \
+        fourth_frame_index = 0; \
+        zero_idle_step = 0; \
+        zero_idle_ticks = 0; \
+        zero_idle_just_started = 0; \
+        last_zero_idle_vblank_count = display_vblank_count; \
+        zero_animation_id = 0; \
+        zero_animation_step = 0; \
+        zero_animation_ticks = 0; \
+        zero_dash_animation_id = 0; \
+        zero_dash_animation_step = 0; \
+        zero_dash_animation_ticks = 0; \
+        zero_dash_animation_just_started = 0; \
+        last_zero_dash_vblank_count = display_vblank_count; \
+        zero_was_grounded = 1; \
+        normal_x_was_grounded = 1; \
+        wall_animation_id = 0; \
+        wall_animation_step = 0; \
+        wall_animation_ticks = 0; \
+        last_wall_animation_vblank_count = display_vblank_count; \
+        last_dash_vblank_count = display_vblank_count; \
+        last_fourth_charge_vblank_count = display_vblank_count; \
+        last_fourth_buster_shoot_vblank_count = display_vblank_count; \
+        last_fourth_shoot_input_vblank_count = display_vblank_count; \
+        pending_dpad_dash_requested = 0; \
+        pending_dpad_dash_direction = 0; \
+        pending_zero_dpad_dash_requested = 0; \
+        pending_zero_dpad_dash_direction = 0; \
+        normal_x_directional_input_state = (directional_input_state_t){0}; \
+        normal_x_directional_input_initialized = 0; \
+        normal_x_shooting_init(&normal_x_shooting); \
+        zero_saber_state_init(&zero_saber_state, display_vblank_count); \
+        normal_x_presentation_init(&normal_x_presentation, display_vblank_count); \
+        player_health_reset(&player_health); \
+        player_damage_reaction_init(&player_damage_reaction); \
+        player_death_sequence_init(&player_death_sequence); \
+        combat_effects_init(&combat_effects); \
+        rejection_feedback_effects_init(&rejection_effects); \
+        rejection_feedback_audio_reset_stage_entry(&rejection_audio); \
+        render_queue_reset(&player_render_queue); \
+        hitstop_init(&hitstop); \
+        player_simulation_scheduler_reset_at_batch_boundary( \
+            &simulation_scheduler, display_vblank_count); \
+        last_simulation_vblank_ticks = display_last_vblank_ticks; \
+        death_completion_pending = false; \
+        stage_entry_controller_reset(&stage_entry); \
+        stage_ready_presentation_reset(&stage_ready); \
+        stage_entry_beam_in_reset(&stage_entry_beam, \
+            stage_entry_presentation_enabled, \
+            selected_character == CHARACTER_ZERO \
+                ? STAGE_ENTRY_BEAM_CHARACTER_ZERO : STAGE_ENTRY_BEAM_CHARACTER_X); \
+        stage_camera_init(&st00_camera, STAGE_SUBSTAGE); \
+        stage_camera_set_player_reference(&st00_camera, \
+            retry_spawn_y_fp / PHYSICS_ONE); \
+        stage_searchlight_init(&st00_searchlight); \
+        stage_searchlight_set_camera(&st00_searchlight, \
+            st00_camera.world_x, st00_camera.world_y); \
+        stage_palette_animator_reset(&st00_palette_animator); \
+        stage_asset_reset_tile_overrides(&st00_stage); \
+        stage_objects_init(&st00_objects, 0); \
+        stage_enemy_static_pool_reset_runtime(&st00_train_soldiers, \
+            st00_camera.world_x, st00_camera.world_y, st00_camera.checkpoint); \
+        stage_renderer_reset_tile_effects(ST00_RENDERER_HANDLE); \
+        stage_renderer_set_camera(ST00_RENDERER_HANDLE, \
+            st00_camera.world_x, st00_camera.world_y); \
+        previous_simulation_camera_x = st00_camera.world_x; \
+        previous_simulation_camera_y = st00_camera.world_y; \
+        current_simulation_camera_x = st00_camera.world_x; \
+        current_simulation_camera_y = st00_camera.world_y; \
+        simulation_camera_substage = st00_camera.substage; \
+        camera_interpolation_valid = false; \
+    } while (0)
+
     while (1) {
 #if STAGE_READY_RUNTIME_DIAGNOSTIC
         stage_ready_diag_tick_index = 0;
@@ -4204,6 +4348,16 @@ int main(void) {
         uint32_t simulation_ticks =
             player_simulation_scheduler_update(&simulation_scheduler,
                                                simulation_vblank_count);
+        if (death_retry.game_over) {
+            if (pressed.start && death_retry_lifecycle_restart(&death_retry)) {
+                debugf("death-retry: fresh-start restart character=%u lives=%d\n",
+                       (unsigned)selected_character, death_retry.lives);
+                RESET_RETRY_RUNTIME();
+                continue;
+            }
+            death_retry_draw_game_over();
+            continue;
+        }
 #if STAGE_READY_RUNTIME_DIAGNOSTIC
         stage_ready_diag_outer_frame++;
         stage_ready_diag_simulation_ticks = simulation_ticks;
@@ -4910,6 +5064,10 @@ int main(void) {
                  * movement, attacks, contact scans and stage-object updates.
                  * The bounded orb pool remains simulation-owned here. */
                 player_death_sequence_tick(&player_death_sequence);
+                if (player_death_sequence_take_completed(
+                        &player_death_sequence)) {
+                    death_completion_pending = true;
+                }
                 continue;
             }
 #if STAGE_LOADING_ENABLED
@@ -5267,6 +5425,14 @@ int main(void) {
                 dash_animation_step = 0;
                 dash_animation_ticks = 0;
                 dash_animation_just_started = 0;
+                if (selected_character == CHARACTER_ZERO) {
+                    /* Contact damage is an authoritative interruption of
+                     * Zero's grounded dash.  Movement state is reset above;
+                     * retire the separate 0x10/0x11 presentation cursor here
+                     * so hurt recovery cannot resume a stale dash pose. */
+                    zero_dash_saber_clear_presentation(
+                        &zero_dash_saber_state, display_vblank_count);
+                }
                 wall_state = WALL_STATE_NONE;
                 wall_side = 0;
                 wall_timer = 0;
@@ -5597,6 +5763,23 @@ int main(void) {
             pending_dpad_dash_direction = 0;
             pending_zero_dpad_dash_requested = 0;
             pending_zero_dpad_dash_direction = 0;
+        }
+        if (death_completion_pending) {
+            death_completion_pending = false;
+            death_retry_action_t action = death_retry_lifecycle_complete_death(
+                &death_retry);
+            debugf("death-retry: completion character=%u action=%u lives=%d\n",
+                   (unsigned)selected_character, (unsigned)action,
+                   death_retry.lives);
+            if (action == DEATH_RETRY_RECONSTRUCT) {
+                death_retry.completion_consumed = false;
+                RESET_RETRY_RUNTIME();
+                continue;
+            }
+            if (action == DEATH_RETRY_GAME_OVER) {
+                RESET_RETRY_RUNTIME();
+                continue;
+            }
         }
 #if HITSTOP_RUNTIME_DIAGNOSTIC
         if (hitstop_diag_frame_log) {
@@ -7649,6 +7832,12 @@ int main(void) {
         if (!stage_ready_production_render_diag_suppress_subsequent()) {
             player_health_hud_runtime_draw(
                 &player_health_hud_runtime, &player_health);
+            /* PS1 addPrims prepends HUD primitives to the ordering table:
+             * func_80024E70 calls the life digit before the health frame, but
+             * the life digit executes on top.  N64 submits immediately, so
+             * preserve that visible ordering by drawing the life digit last. */
+            player_lives_hud_runtime_draw(
+                &player_lives_hud_runtime, &death_retry);
         }
         stage_ready_production_render_diag_boundary("after_effects_hud");
 
